@@ -60,7 +60,7 @@ a scan yet. Scan with the vendor's own software, then open the export here with
 | Revopoint POP 4 | `2207:110c` | 🚧 **In development.** Scans in infrared mode: lights, exposure, factory calibration, tracking, live mesh. Still to come: blue-laser scanning, marker tracking, and more reliable tracking and depth on dark or plain objects. |
 | Revopoint POP / POP 2 / POP 3 / MINI / RANGE | vendor `2207` | ❌ **Not working yet.** Not tested; no protocol work done. |
 | Creality CR-Scan Otter | `2bc5:06da` | ❌ **Not working yet.** Recognised on USB; no capture protocol. |
-| Creality CR-Scan Pika | `2bc5:0c0b` | ❌ **Not working yet.** Recognised on USB. Its control protocol has been read and its projector lit from Linux by a probe tool (`tools/probe_pika_protocol.py`, findings in `docs/protocol/RE_NOTES.md`), but the app has no depth decoder or calibration for it, so it cannot take a scan. |
+| Creality CR-Scan Pika | `2bc5:0c0b` | ❌ **Not working yet.** Recognised on USB. Its control protocol has been read and its projector lit from Linux (`tools/probe_pika_protocol.py`), and it now streams whole infrared and colour frames with the device's own per-frame metadata (`tools/pika_capture.py`) — findings in `docs/protocol/RE_NOTES.md`. But the app has no depth decoder or calibration for it, so it cannot take a scan. |
 | Creality CR-Scan Ferret / Ferret Pro / Raptor | vendor `2bc5` | ❌ **Not working yet.** Recognised on USB; no capture protocol. |
 | Einstar Rockit | `2207:2001`\* | ❌ **Not working yet.** Recognised on USB. It is not a camera like the POP 4 (USB networking, a HID command channel and a vendor data stream), so it needs protocol work of its own. |
 
@@ -187,7 +187,7 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 | `third_party/PoissonRecon/` | C++ | Fits a surface through a cloud that has no depth views behind it |
 | `third_party/nlohmann/` | C++ (header-only) | Reads `resources/devices.json` and the pipeline worker's JSON. Vendored (MIT), so no system package is needed |
 | `tools/re_probe/` | Python | USB, extension-unit and HID protocol analysis and replay tools |
-| `tools/probe_pika_protocol.py`, `tools/capture_pika.sh` | Python, bash | Protocol work on the Creality Pika: speaks its vendor extension-unit protocol and lights its projector. A probe, not a driver — not in the app's capture path |
+| `tools/probe_pika_protocol.py`, `tools/pika_capture.py`, `tools/capture_pika.sh` | Python, bash | Protocol and capture work on the Creality Pika: speaks its vendor extension-unit protocol, lights its projector, and streams frames plus device metadata from its V4L2 nodes. Probes, not a driver — not in the app's capture path |
 | `docs/` | | [`WORK_LOG.md`](docs/WORK_LOG.md), [`protocol/RE_NOTES.md`](docs/protocol/RE_NOTES.md), [`HARDWARE_SUPPORT.md`](docs/HARDWARE_SUPPORT.md) |
 
 STEP export uses OpenCASCADE, through the `cadquery-ocp` wheel.

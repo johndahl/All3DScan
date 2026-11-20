@@ -1,4 +1,5 @@
 import importlib.util
+import ctypes
 import json
 import os
 import struct
@@ -525,6 +526,96 @@ class PikaReplyMatchingTests(unittest.TestCase):
         got = t.transceive(self.pika.build_get_property(3), retries=1)
         self.assertIn("error", got)
         self.assertIn("payload", got)
+
+
+class PikaCaptureTests(unittest.TestCase):
+    """tools/pika_capture.py: which UVC function is which, the V4L2 ABI it
+    assumes, and the metadata packet layout measured on a live Pika. None of
+    this needs a scanner attached."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cap = load_module("pika_capture", ROOT / "tools" / "pika_capture.py")
+
+    def test_card_names_say_which_function_is_infrared_and_which_is_colour(self):
+        # Both functions share one device, serial and bus address, so the card
+        # string is the only thing that tells them apart.
+        self.assertEqual(self.cap.role_of("Creality Pika: Creality Pika De"), "de")
+        self.assertEqual(self.cap.role_of("Creality Pika: Creality Pika RG"), "rg")
+        # Anything else stays unknown rather than being guessed at.
+        self.assertIsNone(self.cap.role_of("Creality Pika: Creality Pika"))
+        self.assertIsNone(self.cap.role_of(None))
+
+    def test_function_is_chosen_by_role_not_by_interface_number(self):
+        nodes = {2: {"capture": "/dev/video4", "metadata": "/dev/video5"},
+                 0: {"capture": "/dev/video2", "metadata": "/dev/video3"}}
+        cards = {"/dev/video2": "Creality Pika: Creality Pika De",
+                 "/dev/video4": "Creality Pika: Creality Pika RG"}
+        original = self.cap.card_name
+        self.addCleanup(setattr, self.cap, "card_name", original)
+        self.cap.card_name = lambda node: cards.get(node)
+
+        interface, pair, role = self.cap.pick_function(nodes, "de")
+        self.assertEqual((interface, role), (0, "de"))
+        self.assertEqual(pair["capture"], "/dev/video2")
+        self.assertEqual(self.cap.pick_function(nodes, "rg")[0], 2)
+
+    def test_a_function_that_is_not_on_the_bus_is_a_lookup_error(self):
+        original = self.cap.card_name
+        self.addCleanup(setattr, self.cap, "card_name", original)
+        self.cap.card_name = lambda node: "Some Other Camera: Capture"
+        with self.assertRaises(LookupError):
+            self.cap.pick_function({0: {"capture": "/dev/video2"}}, "de")
+
+    def test_v4l2_structs_match_the_kernel_abi_they_are_built_for(self):
+        # The ioctl numbers are derived from these sizes, so a struct that has
+        # drifted from <linux/videodev2.h> would make every call fail with
+        # ENOTTY. v4l2_format's union is pointer-aligned and so starts at 8.
+        self.assertEqual(ctypes.sizeof(self.cap.PixFormat), 48)
+        self.assertEqual(ctypes.sizeof(self.cap.Format), 208)
+        self.assertEqual(getattr(self.cap.Format, "raw").offset, 8)
+        self.assertEqual(ctypes.sizeof(self.cap.RequestBuffers), 20)
+        self.assertEqual(ctypes.sizeof(self.cap.Buffer), 88)
+        self.assertEqual(ctypes.sizeof(self.cap.StreamParm), 204)
+        self.assertEqual(getattr(self.cap.StreamParm, "raw").offset, 4)
+        self.assertEqual(ctypes.sizeof(self.cap.CaptureParm), 40)
+        self.assertEqual(ctypes.sizeof(self.cap.Capability), 104)
+
+    def test_fourcc_round_trips(self):
+        self.assertEqual(self.cap.fourcc_name(self.cap.fourcc("GREY")), "GREY")
+        self.assertEqual(self.cap.fourcc_name(self.cap.fourcc("YUYV")), "YUYV")
+
+    def test_metadata_packet_splits_into_22_byte_records(self):
+        first = (12345).to_bytes(8, "little") + struct.pack(
+            "<7H", 702, 3340, 46083, 14912, 50082, 4112, 701)
+        second = (54321).to_bytes(8, "little") + struct.pack("<7H", 1, 2, 3, 4, 5, 0, 6)
+        packet = first + second + b"\xaa" * 10  # a fragment too short for a record
+        records = self.cap.split_meta_records(packet)
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["offset"], 0)
+        self.assertEqual(records[1]["offset"], 22)
+        # The clock is nanoseconds: it reads 37580798253239 where the kernel's
+        # timestamp for the same frame reads 37580.797742 s.
+        self.assertEqual(records[0]["device_clock_ns"], 12345)
+        self.assertEqual(records[0]["fields"],
+                         [702, 3340, 46083, 14912, 50082, 4112, 701])
+
+    def test_manifest_offsets_track_variable_sized_frames(self):
+        # MJPG frames differ in size, so a reader needs the offsets rather than
+        # arithmetic on a fixed frame size.
+        frames = [(1, b'a' * 10, 100), (2, b'b' * 250, 200), (3, b'c' * 7, 300)]
+        entries = self.cap._frame_records(frames, [None, None, None])
+        self.assertEqual([e['offset'] for e in entries], [0, 10, 260])
+        self.assertEqual([e['bytes'] for e in entries], [10, 250, 7])
+        self.assertEqual([e['metadata'] for e in entries], [None, None, None])
+
+    def test_record_stride_matches_the_packet_sizes_seen_on_the_device(self):
+        # A live Pika returned packets of 220, 242 and 286 bytes.
+        for size, records in ((220, 10), (242, 11), (286, 13)):
+            self.assertEqual(len(self.cap.split_meta_records(b"\x00" * size)), records)
+        # A fragment shorter than one record must not become one.
+        self.assertEqual(
+            self.cap.split_meta_records(b"\x00" * (self.cap.META_RECORD_BYTES - 1)), [])
 
 
 if __name__ == "__main__":

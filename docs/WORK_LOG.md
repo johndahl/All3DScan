@@ -10,6 +10,65 @@ the application around it.
 
 ---
 
+## 2026-11-20 — The Pika's frames come off the bus: whole infrared frames, and the device's own metadata
+
+The capture path was the open item from the entry below. It exists now as
+`tools/pika_capture.py`, measured against the physical scanner.
+
+**What it does.** Picks the infrared (`De`) or colour (`RG`) function by the
+kernel's card string, negotiates a format and frame rate, streams the video
+queue and its paired metadata queue from one loop so the two stay correlated,
+and writes `frames.raw` plus a `manifest.json` carrying per-frame offsets,
+kernel timestamps, and the device's metadata records verbatim. It talks V4L2
+directly — mmap'd buffers, no `v4l2-ctl` — because driving two external
+processes cannot keep the two queues in step.
+
+**Measured.** The De camera delivers whole 1228800-byte GREY buffers at 30, 60
+and 120 fps — and it delivers *two* of them per frame period, ~3.1 ms apart,
+the pair period being the negotiated frame period (3.1 + 30.2 ms at 30 fps,
+3.1 + 13.5 ms at 60, 3.1 + 5.2 ms at 120). Every buffer of a run hashed
+distinct, so they are not duplicates; with the emitters off the two buffers of
+a pair are indistinguishable, so whether a pair is two exposures is not settled.
+The RG camera's YUYV is a trap: the
+device accepts the format, declares 2457600 bytes a frame, and delivers
+44011–300000 byte payloads that are neither JPEG nor whole frames. MJPG on the
+same node delivers complete 1280x960 JPEGs, so MJPG is the default there and
+short frames on uncompressed formats are now reported instead of written out
+quietly.
+
+**Measured — the metadata is bursts of 22-byte records, not one per frame.** The
+metadata node carries `UVCH` packets that are runs of fixed 22-byte records,
+each opening with a nanosecond clock on the *same clock as the kernel's*, to the
+microsecond. They arrive in bursts of a few to about a dozen, and the count
+attached to a buffer is not stable across rates (11 at 30 fps, 4 at 60, 11–12 at
+120) nor is the rate constant. So a record count is neither a frame counter nor
+a pattern counter — the record clock is the only sound link. Nothing has been
+assumed about the seven 16-bit fields after the clock: they are stored unnamed
+rather than guessed at, which is the difference between a finding and a fiction.
+
+**Cost time, so it is pinned.** `v4l2_format`'s union is pointer-aligned and
+sits at offset 8, not 4; writing at offset 4 makes `S_FMT` report success while
+returning a shifted struct (`1280x1280`, a fourcc of `\x03\x00\x00`).
+`v4l2_streamparm`'s union is at offset 4 — the two differ because one contains
+a pointer. `VIDIOC_G_PARM`/`S_PARM` are 21/22, not 22/23. Restarting a capture
+within about a second of the last one fails with `EBUSY` and succeeds a moment
+later. Every struct size the ioctl numbers are derived from is now asserted, so
+a struct that drifts from the kernel header fails at import instead of showing
+up as an unexplained `ENOTTY` at 3 a.m.
+
+**Pinned by tests.** `tests/test_python_tools.py` gained 8 tests, no scanner
+required: role detection from the card string, function selection by role
+rather than interface number, the ABI sizes and union offsets, fourcc round
+tripping, the 22-byte record split against the packet sizes seen on the device,
+and manifest offsets for variable-sized frames. Suite is 35 tests, 2 skipped
+(numpy/opencv not installed), all passing.
+
+**Still not built.** Nothing decodes these frames to depth, and no calibration
+has been read from the device. The app still keeps the Pika out of `DRIVABLE`.
+The next milestone is the pattern sequence and a depth decoder.
+
+---
+
 ## 2026-11-20 — A second scanner on the bench: the Creality Pika is recognised, and its projector answers
 
 A Creality Pika (`2bc5:0c0b`) was plugged in and worked on. The protocol

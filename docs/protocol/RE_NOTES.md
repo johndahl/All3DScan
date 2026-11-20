@@ -91,6 +91,66 @@ than a transport bug, so it is worth stating plainly.
 `--set-parm` the device falls back to its lowest discrete interval and the
 projector does not behave as it does at 30 fps.
 
+**Observed — which UVC function is which comes from the kernel's card string,
+not from topology.** Both functions share one device, one serial and one bus
+address, and the interface numbers say nothing. `VIDIOC_QUERYCAP` returns
+`"Creality Pika: Creality Pika De"` and `"Creality Pika: Creality Pika RG"`;
+`De` is the infrared camera, `RG` the colour one. Nothing else on the bus
+distinguishes them.
+
+**Observed — the De camera streams whole frames at every rate tried, two
+buffers per frame period.** GREY 1280x960, exactly 1228800 bytes a buffer, at
+30, 60 and 120 fps. Consecutive kernel timestamps alternate a ~3.1 ms gap and a
+longer one, and the **pair** period equals the negotiated frame period:
+3.1 + 30.2 ms at 30 fps, 3.1 + 13.5 ms at 60 fps, 3.1 + 5.2 ms at 120 fps. So
+the De function delivers two full buffers per frame period at every rate —
+about 240 buffers a second at 120 fps — not one. Every buffer of a test run
+hashed distinct, so they are not duplicates. With the emitters off the two
+buffers of a pair are indistinguishable (mean 15.96–16.11, max 17), so whether
+a pair is two exposures is *not* established; settling it needs a lit run, and
+it decides how a pattern sequence has to be counted.
+
+**Observed — the RG camera's YUYV is negotiable and unusable.** It accepts
+YUYV 1280x960 and declares `sizeimage` 2457600, then delivers payloads of
+44011 to 300000 bytes that are not JPEG and are not whole frames. MJPG on the
+same node delivers complete 1280x960 JPEGs — SOI `ffd8ffe0` through EOI `ffd9`,
+SOF0 saying 1280x960 — of 45884 to 458841 bytes. So MJPG is the default for
+this camera, and the tool now reports short frames for uncompressed formats
+rather than writing out truncated data silently.
+
+**Observed — the metadata node carries 22-byte records, in bursts, not one per
+frame.** Format `UVCH`; packets of 66 to 418 bytes — 3 to 19 records — differing
+between buffers at a stride of exactly 22 bytes. Each record opens with a u64
+clock in **nanoseconds**, and it is the *same clock as the kernel's*: a record
+reading 38512717588269 sits on a buffer whose kernel timestamp reads
+38512717587 µs — the same instant to the microsecond. Records arrive in bursts
+of a few to about a dozen spanning 2–4 ms, gaps inside a burst of 0.03–1 ms and
+gaps between bursts up to ~30 ms. The count attached to a buffer is not stable
+across rates (11 at 30 fps, 4 at 60 fps, 11–12 at 120 fps) and the overall rate
+is not constant either (212/s, 530/s and 231/s over three runs). So a record
+count is neither a frame counter nor a pattern counter, and correlating records
+to buffers by count is unsound — the record clock is the only trustworthy link,
+which is why the tool stores the records verbatim with their clocks. The seven
+u16s after the clock are unnamed on purpose: the first and last track each
+other (the first leading, stepping roughly once per record — 775, 776, 776,
+777…) and the sixth reads 4111/4112 here and 0 in other states, but none of
+that is a measurement.
+
+**Observed — restarting a capture within about a second of the last one fails
+with EBUSY** on `VIDIOC_REQBUFS`, and succeeds a moment later; the kernel is
+still tearing the previous stream down. Retried now, because otherwise a second
+run of the tool looks broken.
+
+**Observed — `v4l2_format`'s union is pointer-aligned, so it sits at offset 8,
+not 4.** Writing the pixel format at offset 4 makes `S_FMT` appear to succeed
+while returning a shifted struct (`1280x1280`, a fourcc of `\x03\x00\x00`).
+`v4l2_streamparm`'s union, by contrast, is at offset 4. The two differ because
+`v4l2_window` contains a pointer. Both offsets are now asserted in the tool and
+pinned in `tests/test_python_tools.py` (`PikaCaptureTests`), along with every
+struct size the ioctl numbers are derived from — a struct that drifts from
+`<linux/videodev2.h>` otherwise shows up as an unexplained `ENOTTY`. (Related:
+`VIDIOC_G_PARM`/`VIDIOC_S_PARM` are 21/22, not 22/23.)
+
 **Derived — activation sequence.** Read every gate/modifier, zero the ones that
 are on, write the chosen gate/modifier combination, keep the device alive
 (heartbeat/keep-alive property 225), then stream and discard the first ~8
@@ -111,11 +171,16 @@ state becomes the baseline and the scanner stays lit.
 - Whether the 0.2 s settling is constant across units and temperatures is
   untested — one unit, one session.
 
-**What is not built.** `tools/probe_pika_protocol.py` is a probe, not a driver.
-The app still cannot scan with a Pika: it is recognised and named, and
-`gui_python/scanners.py` correctly keeps it out of `DRIVABLE`. The next
-milestone is a capture path (IR stream → decoder → calibration), not more
-projector work.
+**What is not built.** `tools/probe_pika_protocol.py` and
+`tools/pika_capture.py` are probes, not a driver. The capture path now exists
+as a tool — it negotiates a format, streams the De or RG function with its
+metadata, and writes `frames.raw` plus a `manifest.json` with per-frame offsets,
+kernel timestamps and the raw metadata records. What it does not do is turn
+those frames into depth: there is no decoder, no calibration read from the
+device, and nothing in the app calls any of it. The app still cannot scan with a
+Pika: it is recognised and named, and `gui_python/scanners.py` correctly keeps
+it out of `DRIVABLE`. The next milestone is the pattern sequence and a depth
+decoder, not more projector work and not more capture plumbing.
 
 ## The vendor's tracking is geometry, on the host; markers are not tracked here (2026-10-31)
 
