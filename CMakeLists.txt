@@ -52,6 +52,12 @@ endif()
 find_package(Qt5 REQUIRED COMPONENTS Widgets OpenGL Network)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBUSB REQUIRED libusb-1.0)
+# nlohmann/json is not packaged on every distribution this is built on, so the
+# vendored copy in third_party/ is offered to find_package before the system is
+# (see third_party/nlohmann/NOTICE.md). Without this the configure step fails
+# with "Could not find a package configuration file provided by nlohmann_json"
+# unless nlohmann_json_DIR is passed by hand.
+list(APPEND CMAKE_PREFIX_PATH "${CMAKE_SOURCE_DIR}/third_party/nlohmann/cmake")
 find_package(nlohmann_json REQUIRED)
 find_package(OpenGL REQUIRED)
 

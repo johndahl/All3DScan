@@ -33,6 +33,10 @@ fn main() {
     // Screened Poisson reconstruction, for clouds with no depth views behind
     // them. Header-only: an include path is the whole of it.
     let poisson = root.join("third_party/PoissonRecon/Src");
+    // nlohmann/json, header-only. src/usb/UsbDevice.cpp includes it, and it is
+    // not packaged on every distro, so a vendored copy is used (see
+    // third_party/nlohmann/NOTICE.md).
+    let nlohmann = root.join("third_party/nlohmann/include");
     cxx_build::bridges(["src/hw.rs", "src/fusion.rs", "src/mesh.rs"])
         .file(hw_cpp.join("src/MockDepthSensor.cpp"))
         .file(hw_cpp.join("src/Pop4Presence.cpp"))
@@ -94,6 +98,7 @@ fn main() {
         .flag("-fopenmp")
         .include(hw_cpp.join("include"))
         .include(&legacy)
+        .include(&nlohmann)
         .includes(&libusb.include_paths)
         .file(hw_cpp.join("src/Pop4Sensor.cpp"))
         .files(
