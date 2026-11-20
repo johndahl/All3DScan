@@ -1,22 +1,25 @@
 {
-  "_comment": "USB IDs of consumer structured-light 3D scanners, for naming them when plugged in. Omit productId (or set it to \"*\") to match every product from a vendor; an entry naming the exact product wins over a vendor-wide one. Entries with \"enabled\": false are ignored. Vendor 2207 is Rockchip's, the chip maker's: Revopoint and Einstar scanners both use it.",
+  "_comment": "USB IDs of consumer structured-light 3D scanners, for naming them when plugged in. Omit productId (or set it to \"*\") to match every product from a vendor; an entry naming the exact product wins over a vendor-wide one. Entries with \"enabled\": false are ignored. \"model\" is the short name shown in the scanner list; leave it out when the model is not actually known. \"label\" is a provenance note for whoever maintains this file, not display text. Vendor 2207 is Rockchip's, the chip maker's: Revopoint and Einstar scanners both use it.",
   "devices": [
     {
       "vendor": "Revopoint",
       "vendorId": "2207",
       "productId": "110c",
+      "model": "Revopoint POP 4",
       "label": "Revopoint POP 4 (Chishine3d ZXProduct, confirmed 2026-07-16)"
     },
     {
       "vendor": "Einstar",
       "vendorId": "2207",
       "productId": "2001",
+      "model": "Einstar Rockit",
       "label": "Einstar Rockit (seen on a live unit by a contributor, issue #3; not verified here)"
     },
     {
       "vendor": "Einstar",
       "vendorId": "2207",
       "productId": "001f",
+      "model": "Einstar Rockit",
       "label": "Einstar Rockit (the id Einstar's EXStar Hub 1.1.3-10 looks for, issue #3; not seen on hardware)"
     },
     {
@@ -30,7 +33,15 @@
       "vendor": "Creality",
       "vendorId": "2bc5",
       "productId": "06da",
+      "model": "Creality CR-Scan Otter",
       "label": "Creality CR-Scan Otter (Orbbec module, confirmed via dmesg 2bc5:06da)"
+    },
+    {
+      "vendor": "Creality",
+      "vendorId": "2bc5",
+      "productId": "0c0b",
+      "model": "Creality Pika",
+      "label": "Creality Pika (Orbbec module, confirmed via lsusb 2bc5:0c0b, 2x UVC + HID)"
     },
     {
       "vendor": "Creality",

@@ -38,6 +38,7 @@ class Scanner:
     product_id: str
     vendor: str
     label: str
+    model: str = ""
 
     @property
     def key(self) -> str:
@@ -52,12 +53,18 @@ class Scanner:
         """What to call it in the scanner list."""
         if self.drivable:
             return f"{DRIVABLE[(self.vendor_id, self.product_id)]} (USB)"
+        # Name the model when devices.json knows it: "Creality Pika" reads far
+        # better than "Creality 0c0b", and the id is still in why_not() for
+        # anyone filing a hardware support issue.
+        if self.model:
+            return f"{self.model} — cannot scan yet"
         return f"{self.vendor} {self.product_id} — cannot scan yet"
 
     def why_not(self) -> str:
         """What can be done with a scanner this cannot drive."""
+        who = f"{self.model} ({self.key})" if self.model else f"{self.vendor} {self.key}"
         return (
-            f"{self.vendor} {self.key} is plugged in, and All3DScan recognises it, but "
+            f"{who} is plugged in, and All3DScan recognises it, but "
             f"nobody has worked out how to take a scan from this model on Linux yet — "
             f"that needs its USB protocol reverse-engineered with the scanner in hand.\n\n"
             f"What does work today: scan with the vendor's own software, export the "
@@ -124,5 +131,6 @@ def plugged_in(sysfs: Path | None = None, devices: Path | None = None) -> list[S
         if entry is not None:
             found[(vendor_id, product_id)] = Scanner(vendor_id, product_id,
                                                      entry.get("vendor", "Unknown"),
-                                                     entry.get("label", ""))
+                                                     entry.get("label", ""),
+                                                     entry.get("model", ""))
     return sorted(found.values(), key=lambda s: (not s.drivable, s.vendor, s.product_id))

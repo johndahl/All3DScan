@@ -1344,7 +1344,8 @@ class ScannerListTests(unittest.TestCase):
     DEVICES = {"devices": [
         {"vendor": "Revopoint", "vendorId": "2207", "productId": "110c", "label": "POP4"},
         {"vendor": "Revopoint", "vendorId": "2207", "productId": "*", "label": "any Revopoint"},
-        {"vendor": "Creality", "vendorId": "2bc5", "productId": "06da", "label": "CR-Scan Otter"},
+        {"vendor": "Creality", "vendorId": "2bc5", "productId": "06da",
+         "model": "Creality CR-Scan Otter", "label": "CR-Scan Otter"},
         {"vendor": "Einstar", "vendorId": "2231", "productId": "*", "enabled": False,
          "label": "unconfirmed"},
     ]}
@@ -1385,6 +1386,28 @@ class ScannerListTests(unittest.TestCase):
         why = found[0].why_not()
         self.assertIn("File → Open scan", why, "it has to say what does work")
         self.assertIn("2bc5:06da", why)
+
+    def test_a_scanner_it_cannot_drive_is_named_by_model_when_known(self):
+        # "Creality 06da" is what the id alone gives, which reads like a
+        # failure. The list knows the model, so say it — and keep the id in
+        # the explanation, since that is what a hardware issue needs.
+        found = self.found(("2bc5", "06da"))
+        self.assertEqual(found[0].name, "Creality CR-Scan Otter — cannot scan yet")
+        self.assertIn("Creality CR-Scan Otter", found[0].why_not())
+        self.assertIn("2bc5:06da", found[0].why_not())
+
+    def test_a_model_the_list_does_not_name_is_not_invented(self):
+        # The vendor-wide 2bc5 line covers models nobody has confirmed which
+        # one is on the bus. Better the bare id than a confident wrong name.
+        listing = {"devices": [
+            {"vendor": "Creality", "vendorId": "2bc5", "productId": "*",
+             "label": "perhaps a Ferret, perhaps a Raptor"},
+        ]}
+        path = self.listing()
+        path.write_text(json.dumps(listing))
+        found = scanners.plugged_in(sysfs=self.bus(("2bc5", "0c0b")), devices=path)
+        self.assertEqual(found[0].name, "Creality 0c0b — cannot scan yet")
+        self.assertIn("2bc5:0c0b", found[0].why_not())
 
     def test_the_ones_it_can_drive_come_first(self):
         found = self.found(("2bc5", "06da"), ("2207", "110c"))

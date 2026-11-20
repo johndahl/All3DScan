@@ -10,6 +10,64 @@ the application around it.
 
 ---
 
+## 2026-11-20 — A second scanner on the bench: the Creality Pika is recognised, and its projector answers
+
+A Creality Pika (`2bc5:0c0b`) was plugged in and worked on. The protocol
+findings are in [`protocol/RE_NOTES.md`](protocol/RE_NOTES.md) (2026-11-20);
+this entry is about where it landed in the application.
+
+**What is wired in.** The scanner is in `resources/devices.json` and is
+recognised on USB. `gui_python/scanners.py` lists it and deliberately keeps it
+out of `DRIVABLE`, so the app says so in plain language instead of offering a
+scanner it cannot drive: *"Creality Pika (2bc5:0c0b) is plugged in, and
+All3DScan recognises it, but nobody has worked out how to take a scan from this
+model on Linux yet."* Verified against the physical device.
+
+Listing it as "Creality 0c0b" read like a fault rather than a model, so
+`devices.json` gained a `model` field for the short display name — the Otter,
+the Rockit and the POP 4 have one too. The `label` field stays what it always
+was: a provenance note for whoever maintains the file. Where the list genuinely
+does not know which model it is — vendor-wide lines like 2bc5, which could be a
+Ferret or a Raptor — there is no `model`, and the app falls back to the bare id
+rather than guessing. The vid:pid stays in the explanation, because that is what
+a hardware support issue needs.
+
+**What is not.** No depth decoder, no calibration reader, nothing in the
+capture path. Lighting the projector is not scanning, and the app does not
+claim otherwise. `README.md` and `docs/HARDWARE_SUPPORT.md` were corrected to
+say the same thing — the previous wording implied the Pika shared the POP 4's
+control channel, which measurement has now disproved.
+
+**The tool.** `tools/probe_pika_protocol.py` speaks the Pika's vendor protocol
+and measures what the infrared camera sees. It reads its V4L2 nodes from sysfs
+rather than assuming `/dev/video2..5`, since the numbers move on every
+re-enumeration. `tools/capture_pika.sh` had the same hardcoded node assumption
+and the same wrong "same pattern as Revopoint POP 4" claim; both are fixed.
+Two earlier scripts that guessed at the protocol are retired.
+
+**Pinned by tests, because the hard parts read like they should be obvious.**
+`tests/test_python_tools.py` gained 15 tests, no scanner required: the framed
+request/response layout and the fact that the size field counts the payload
+only; sysfs node discovery against a fake sysfs tree; and reply matching by
+`requestId`. That last one was a live bug found while testing — a failed
+transfer leaves its reply in the device's queue, and the next read returns it,
+so a property silently reports another property's value. It had left the IR
+exposure at 2000 after runs, and made a restore pass print
+`restore 158 1000 -> 0`. The scanner is left clean: gates 0, exposure 1000.
+
+**Also found on the way.** `third_party/nlohmann/` was vendored but unrecorded:
+no `NOTICE.md`, not mentioned in `README.md`, and `find_package(nlohmann_json)`
+only resolved because `nlohmann_json_DIR` had been passed by hand once into the
+build cache — a fresh clone could not configure. It now has a `NOTICE.md`
+(MIT, v3.12.0, single header) and `CMakeLists.txt` offers the vendored copy on
+`CMAKE_PREFIX_PATH`. A clean configure into a fresh directory succeeds.
+
+**Open.** The next Pika milestone is a capture path — IR stream, decoder,
+calibration — not more projector work. Which gate drives which emitter is still
+not established; only that `mixed-blue` measures bright.
+
+---
+
 ## 2026-10-30 — Beads, and depth that was rounded to whole millimetres
 
 **The beads had two causes in the renderer, both mine.** Eye-dome lighting

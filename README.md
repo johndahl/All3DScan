@@ -31,10 +31,13 @@ plane and cylinder fitting, STEP — whether or not its live protocol is
 implemented. **File → Open scan** (Ctrl+O), **File → Save scan as** (Ctrl+S).
 
 Third-party code lives in `third_party/`, each with its own licence and a
-`NOTICE.md` saying where it came from and what has been checked. There is
-one: a subset of [PoissonRecon](https://github.com/mkazhdan/PoissonRecon)
+`NOTICE.md` saying where it came from and what has been checked. There are
+two: a subset of [PoissonRecon](https://github.com/mkazhdan/PoissonRecon)
 (BSD-3-Clause), which fits a surface through a point cloud that has no depth
-views behind it.
+views behind it, and the single header of
+[nlohmann/json](https://github.com/nlohmann/json) (MIT), which reads
+`resources/devices.json` and the pipeline worker's JSON — vendored because it
+is not packaged on every distribution this builds on.
 
 **Live capture** is per-device, because each vendor's USB protocol has to be
 reverse-engineered with the hardware in hand. Device IDs live in
@@ -57,6 +60,7 @@ a scan yet. Scan with the vendor's own software, then open the export here with
 | Revopoint POP 4 | `2207:110c` | 🚧 **In development.** Scans in infrared mode: lights, exposure, factory calibration, tracking, live mesh. Still to come: blue-laser scanning, marker tracking, and more reliable tracking and depth on dark or plain objects. |
 | Revopoint POP / POP 2 / POP 3 / MINI / RANGE | vendor `2207` | ❌ **Not working yet.** Not tested; no protocol work done. |
 | Creality CR-Scan Otter | `2bc5:06da` | ❌ **Not working yet.** Recognised on USB; no capture protocol. |
+| Creality CR-Scan Pika | `2bc5:0c0b` | ❌ **Not working yet.** Recognised on USB. Its control protocol has been read and its projector lit from Linux by a probe tool (`tools/probe_pika_protocol.py`, findings in `docs/protocol/RE_NOTES.md`), but the app has no depth decoder or calibration for it, so it cannot take a scan. |
 | Creality CR-Scan Ferret / Ferret Pro / Raptor | vendor `2bc5` | ❌ **Not working yet.** Recognised on USB; no capture protocol. |
 | Einstar Rockit | `2207:2001`\* | ❌ **Not working yet.** Recognised on USB. It is not a camera like the POP 4 (USB networking, a HID command channel and a vendor data stream), so it needs protocol work of its own. |
 
@@ -181,7 +185,9 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 | `fusion_cpp/`, `mesh_cpp/` | C++ | Frame alignment and surface reconstruction, wrapping `src/processing` and `src/geometry` |
 | `src/` | C++ | The older Qt app (below). The engine reuses its scanner backend (`src/usb`, `src/protocol`, `src/decoder`) and its reconstruction |
 | `third_party/PoissonRecon/` | C++ | Fits a surface through a cloud that has no depth views behind it |
+| `third_party/nlohmann/` | C++ (header-only) | Reads `resources/devices.json` and the pipeline worker's JSON. Vendored (MIT), so no system package is needed |
 | `tools/re_probe/` | Python | USB, extension-unit and HID protocol analysis and replay tools |
+| `tools/probe_pika_protocol.py`, `tools/capture_pika.sh` | Python, bash | Protocol work on the Creality Pika: speaks its vendor extension-unit protocol and lights its projector. A probe, not a driver — not in the app's capture path |
 | `docs/` | | [`WORK_LOG.md`](docs/WORK_LOG.md), [`protocol/RE_NOTES.md`](docs/protocol/RE_NOTES.md), [`HARDWARE_SUPPORT.md`](docs/HARDWARE_SUPPORT.md) |
 
 STEP export uses OpenCASCADE, through the `cadquery-ocp` wheel.
@@ -198,7 +204,7 @@ Build it on Ubuntu or Debian:
 
 ```sh
 sudo apt-get install -y build-essential cmake qtbase5-dev qt5-qmake \
-    libqt5opengl5-dev libusb-1.0-0-dev catch2 nlohmann-json3-dev
+    libqt5opengl5-dev libusb-1.0-0-dev catch2
 cmake -B build -S .
 cmake --build build -j
 ./build/all3dscan                         # the POP 4
