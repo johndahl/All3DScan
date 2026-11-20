@@ -6,6 +6,117 @@ Status: **Phase B in progress.** Device identified and enumerated
 "Step 1" and "Step 3" below. This changes the implementation plan (see
 bottom of this doc).
 
+## Creality Pika: the projector answers, over an Orbbec protocol that is not the POP 4's (2026-11-20)
+
+First protocol work on a second scanner. A Creality Pika (`2bc5:0c0b`) was
+attached and driven from Linux. Nothing here transfers to the POP 4, and
+nothing here is wired into the app yet — see "What is not built" at the end.
+
+**Observed — the scanner.** `lsusb` reports `2bc5:0c0b` "Orbbec 3D Technology
+International, Inc Creality Pika": two UVC capture functions plus their
+metadata pairs, and a HID interface. sysfs lays it out as interface 0 →
+`/dev/video2` (capture, `index 0`) + `/dev/video3` (metadata, `index 1`), and
+interface 2 → `/dev/video4` + `/dev/video5`. Those numbers are not stable
+across re-enumeration, so they are read from sysfs (`device/uevent`'s
+`PRODUCT=`, `index`, and the `<busid>:<config>.<interface>` device directory).
+Note sysfs writes the ids without leading zeros — `2bc5/c0b/419`, not
+`2bc5/0c0b/419` — which silently breaks string matching that assumes four
+digits.
+
+**Observed — the control channel is a framed Orbbec packet, not the POP 4's
+selectors.** The vendor XU (unit 4, selector 2, on the interface-0 capture
+node, payload length negotiated to 64 bytes) carries:
+
+    request  : magic 'MG' (0x4D47), sizeInHalfWords, opcode, requestId, payload
+    response : magic 'BR' (0x4252), sizeInHalfWords, opcode, requestId, errorCode
+
+Opcodes seen working: 1 GET_PROPERTY, 2 SET_PROPERTY, 5 heartbeat, 0xFE
+protocol version. GET's payload is the uint32 property id; SET's is property id
++ int32 value; a GET reply carries current, max, min, default and step as five
+int32s.
+
+**Observed — the framing detail that cost the most time.** `sizeInHalfWords`
+counts the **payload only**: 2 for a GET, 4 for a SET, 0 for a heartbeat.
+Counting the whole frame (6 and 8) makes every request come back
+`INVALID_REQUEST`. It reads like the correct thing to do, and it was the single
+blocker. It is now pinned in `tests/test_python_tools.py`
+(`PikaProtocolTests`) so it cannot come back — the same role
+`tests/test_pop4_protocol.cpp` plays for the POP 4.
+
+**Observed — POP 4 selectors are inert here.** Writing XU selectors 1, 2, 3, 7
+and 10 (the POP 4's enable/settings/lights selectors) is accepted and changes
+nothing observable. The two scanners share a UVC transport and nothing else.
+
+**Observed — this firmware is v1: there is no "start stream" property.**
+`OB_PROP_START_DEPTH_STREAM` (126) and `OB_PROP_START_IR_STREAM` (127) answer
+`INVALID_REQUEST`. Activation is not a stream-start command; it is writing the
+illumination properties.
+
+**Observed — the illumination properties.** Gates (0/1): 3, 6, 152, 153, 156,
+157, 158, 219, 221. Modifiers: 98, 178, 179, 192 (192 takes 0..6). IR exposure
+is property 2026, reported by the device as 10..3000, step 10, default 1000.
+Writing a property to the value it already holds answers `DEVICE_BUSY`, so
+redundant writes must be skipped — they are not harmless.
+
+**Observed — the projector lights up, measured.** With preset `mixed-blue`
+(192=4, 3=1, 152=1, 158=1) and exposure 2000, at 1280x960 GREY @ 30 fps:
+mean 36.8, max 175–255, ~137 000 pixels above 50. Local pattern contrast
+(std of the image minus its own 5x5 box mean — the measure that ignores
+auto-exposure drift) is **5.9–6.0 lit against 0.5–1.1 dark**, a 5–10x
+separation. Laser lines and a speckle grid are visible in the frame.
+
+**Observed — settling is symmetric and it is measured from stream start, not
+from the write.** Writing the gates and then streaming gives this per-frame
+sequence over 30 frames: frames 0–3 still show the *previous* state (the
+emitters persist ~0.15 s after being cleared), frames 4–7 dip to dark
+(contrast 0.5–3.6), and from frame 8 on it is rock steady (mean 36.8–37.9,
+contrast 5.9–6.0). So: skip the first ~8 frames of any capture, and expect a
+similar blind window after turning the projector off. Capturing only ~12
+frames straddles the dip and gives a misleading median — that mistake produced
+a "the projector did not light" reading during this session which was an
+artefact of the sample window, not a device fault.
+
+**Observed — replies must be matched on requestId, not just read.** A UVC XU
+transfer that fails after the request has reached the device leaves that
+request's reply sitting in the device's out queue. The next `GET_CUR` reads
+*that* reply and reports some other property's value, with no error at all. It
+showed up as a restore pass printing `restore 158 1000 -> 0` — the 1000 being
+the exposure, not gate 158 — and as the exposure silently not being restored.
+Matching the reply's `requestId` against the request's and draining until they
+line up fixes it; `PikaReplyMatchingTests` covers it with the ioctl layer
+stubbed. This is the kind of fault that reads as a wrong property table rather
+than a transport bug, so it is worth stating plainly.
+
+**Observed — the frame rate must be negotiated.** Without an explicit
+`--set-parm` the device falls back to its lowest discrete interval and the
+projector does not behave as it does at 30 fps.
+
+**Derived — activation sequence.** Read every gate/modifier, zero the ones that
+are on, write the chosen gate/modifier combination, keep the device alive
+(heartbeat/keep-alive property 225), then stream and discard the first ~8
+frames. Put everything back on exit, and put the emitters to 0 rather than to
+"what was found" if a previous run died mid-session — otherwise the dirty
+state becomes the baseline and the scanner stays lit.
+
+**Inferred / unknown — say it plainly.**
+- *Which gate is which emitter is not established.* The names (`laser1`,
+  `ir-white`, `rgb-white`, `long-range`) are inherited from the reference
+  project's `illumination.py`. Only `mixed-blue` has been measured bright here.
+  The colour camera has not been used to confirm any colour, so "blue" is a
+  label, not a measurement.
+- *No depth.* Nothing decodes the Pika's images to metric depth, and no
+  calibration has been read from it. Lighting the projector is not scanning.
+- *The HID interface is unexplored* beyond the fact that it exists.
+- *Firmware version and the property table beyond the ones listed are unknown.*
+- Whether the 0.2 s settling is constant across units and temperatures is
+  untested — one unit, one session.
+
+**What is not built.** `tools/probe_pika_protocol.py` is a probe, not a driver.
+The app still cannot scan with a Pika: it is recognised and named, and
+`gui_python/scanners.py` correctly keeps it out of `DRIVABLE`. The next
+milestone is a capture path (IR stream → decoder → calibration), not more
+projector work.
+
 ## The vendor's tracking is geometry, on the host; markers are not tracked here (2026-10-31)
 
 Asked whether the POP 4's "built-in AI" could be retrained for tracking.

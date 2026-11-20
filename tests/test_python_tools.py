@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -298,6 +299,232 @@ class Pop4RectifyFitTests(unittest.TestCase):
         # Compare mapped rows, not raw coefficients (well-conditioned check).
         err = np.abs(fit.mapped_row(coeffs, xs, ys) - fit.mapped_row(truth, xs, ys))
         self.assertLess(float(np.percentile(err[20:-20, 20:-20], 95)), 0.5)
+
+
+class PikaProtocolTests(unittest.TestCase):
+    """Pins the Creality Pika's vendor frame layout, with no scanner attached.
+
+    The framing is the whole of what was hard-won on that scanner: the header's
+    sizeInHalfWords counts the PAYLOAD ONLY, not the frame. Sending the total
+    size (6 for a GET, 8 for a SET) is what made every request come back
+    INVALID_REQUEST, and it reads like the correct thing to do. So it is pinned
+    here rather than left in a comment, the way tests/test_pop4_protocol.cpp
+    pins the POP4's commands.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pika = load_module(
+            "probe_pika_protocol", ROOT / "tools" / "probe_pika_protocol.py"
+        )
+
+    def test_get_property_frame(self):
+        frame = self.pika.build_get_property(3)
+        magic, size_hw, opcode, _req = struct.unpack("<HHHH", frame[:8])
+        self.assertEqual(magic, 0x4D47)  # 'MG'
+        self.assertEqual(opcode, 1)
+        self.assertEqual(size_hw, 2)  # payload only: the uint32 property id
+        self.assertEqual(struct.unpack("<I", frame[8:])[0], 3)
+        self.assertEqual(len(frame), 12)
+
+    def test_set_property_frame(self):
+        frame = self.pika.build_set_property(3, 1)
+        magic, size_hw, opcode, _req = struct.unpack("<HHHH", frame[:8])
+        self.assertEqual(magic, 0x4D47)
+        self.assertEqual(opcode, 2)
+        self.assertEqual(size_hw, 4)  # payload only: property id + int32 value
+        self.assertEqual(struct.unpack("<Ii", frame[8:]), (3, 1))
+        self.assertEqual(len(frame), 16)
+
+    def test_negative_set_value_is_signed(self):
+        frame = self.pika.build_set_property(2026, -1)
+        self.assertEqual(struct.unpack("<Ii", frame[8:]), (2026, -1))
+
+    def test_heartbeat_has_no_payload(self):
+        frame = self.pika.build_heartbeat()
+        _magic, size_hw, opcode, _req = struct.unpack("<HHHH", frame[:8])
+        self.assertEqual(opcode, 5)
+        self.assertEqual(size_hw, 0)
+        self.assertEqual(len(frame), 8)
+
+    def test_size_field_counts_payload_not_frame(self):
+        # The regression this whole test class exists for.
+        for frame in (
+            self.pika.build_get_property(6),
+            self.pika.build_set_property(6, 1),
+            self.pika.build_heartbeat(),
+        ):
+            _magic, size_hw, _opcode, _req = struct.unpack("<HHHH", frame[:8])
+            self.assertEqual(size_hw * 2, len(frame) - 8,
+                             "sizeInHalfWords must cover the payload only")
+
+    def test_request_ids_advance(self):
+        a = self.pika.build_get_property(3)
+        b = self.pika.build_get_property(3)
+        self.assertNotEqual(struct.unpack("<H", a[6:8])[0],
+                            struct.unpack("<H", b[6:8])[0])
+
+    def test_response_is_parsed_by_the_reply_magic(self):
+        # 'BR' then size, opcode, request id, error code, then the payload.
+        reply = struct.pack("<HHHHH", 0x4252, 8, 1, 7, 0)
+        reply += struct.pack("<5i", 1, 3000, 10, 1000, 10)
+        parsed = self.pika.parse_response(reply)
+        self.assertEqual(parsed["magic"], 0x4252)
+        self.assertEqual(parsed["error"], 0)
+        self.assertEqual(struct.unpack("<5i", parsed["payload"][:20]),
+                         (1, 3000, 10, 1000, 10))
+
+    def test_short_reply_is_not_a_response(self):
+        self.assertIsNone(self.pika.parse_response(b"\x00" * 4))
+
+    def test_error_codes_named(self):
+        self.assertEqual(self.pika.describe_error(0x0000), "OK")
+        self.assertEqual(self.pika.describe_error(0x0001), "INVALID_REQUEST")
+        self.assertEqual(self.pika.describe_error(0x0003), "DEVICE_BUSY")
+
+    def test_presets_only_touch_known_illumination_properties(self):
+        # A typo'd property id would silently address some unrelated register.
+        known = set(self.pika.ILLUMINATION_GATES) | set(self.pika.ILLUMINATION_MODIFIERS)
+        for name, preset in self.pika.PRESETS.items():
+            for prop in preset:
+                self.assertIn(prop, known, "preset %r sets unknown prop %r" % (name, prop))
+
+    def test_presets_are_dicts_of_ints(self):
+        for name, preset in self.pika.PRESETS.items():
+            self.assertIsInstance(preset, dict, name)
+            for prop, value in preset.items():
+                self.assertIsInstance(prop, int, name)
+                self.assertIsInstance(value, int, name)
+
+    def test_v2_stream_properties_recorded_as_rejected(self):
+        # Tried, and this firmware refuses them. Recorded so they are not
+        # rediscovered as a "missing" activation step.
+        self.assertIn(126, self.pika.REJECTED_ON_PIKA)
+        self.assertIn(127, self.pika.REJECTED_ON_PIKA)
+
+
+class PikaNodeDiscoveryTests(unittest.TestCase):
+    """The Pika's V4L2 node numbers move every time it re-enumerates, so they
+    are read from sysfs. That parsing is tested against a fake sysfs tree."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pika = load_module(
+            "probe_pika_protocol", ROOT / "tools" / "probe_pika_protocol.py"
+        )
+
+    def _make_sysfs(self, tmp):
+        # .../usb2/2-1/2-1:1.0 is the interface's device directory; the
+        # video4linux entry's `device` link points at it, and `index` says
+        # whether the node is a capture node (0) or its metadata pair (1).
+        for iface, (capture, metadata) in ((0, ("video2", "video3")),
+                                          (2, ("video4", "video5"))):
+            device = tmp / "usb2" / "2-1" / ("2-1:1.%d" % iface)
+            device.mkdir(parents=True)
+            # sysfs writes the ids without leading zeros, which is exactly the
+            # form that broke a first attempt at this matching.
+            (device / "uevent").write_text(
+                "DEVTYPE=usb_interface\nDRIVER=uvcvideo\nPRODUCT=2bc5/c0b/419\n")
+            for name, index in ((capture, 0), (metadata, 1)):
+                entry = tmp / "video4linux" / name
+                entry.mkdir(parents=True)
+                (entry / "index").write_text("%d\n" % index)
+                os.symlink(str(device), str(entry / "device"))
+        # Another scanner on the same machine must not be picked up.
+        other = tmp / "usb2" / "2-2" / "2-2:1.0"
+        other.mkdir(parents=True)
+        (other / "uevent").write_text("PRODUCT=2207/110c/100\n")
+        entry = tmp / "video4linux" / "video9"
+        entry.mkdir(parents=True)
+        (entry / "index").write_text("0\n")
+        os.symlink(str(other), str(entry / "device"))
+
+    def test_finds_capture_and_metadata_nodes_per_interface(self):
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            self._make_sysfs(tmp)
+            found = self.pika.find_pika_nodes(root=str(tmp / "video4linux"))
+        self.assertEqual(found, {
+            0: {"capture": "/dev/video2", "metadata": "/dev/video3"},
+            2: {"capture": "/dev/video4", "metadata": "/dev/video5"},
+        })
+
+    def test_ignores_other_scanners(self):
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            self._make_sysfs(tmp)
+            found = self.pika.find_pika_nodes(vendor_id=0x9999, product_id=0x1111,
+                                              root=str(tmp / "video4linux"))
+        self.assertEqual(found, {})
+
+    def test_missing_sysfs_is_empty_not_an_error(self):
+        self.assertEqual(self.pika.find_pika_nodes(root="/nonexistent/video4linux"), {})
+
+
+class PikaReplyMatchingTests(unittest.TestCase):
+    """A UVC XU transfer that fails after the request reached the device leaves
+    that request's reply in the device's out queue. The next GET_CUR then reads
+    the stale reply and reports some *other* property's value, with no error at
+    all — which is how a restore pass printed `restore 158 1000 -> 0`, the 1000
+    being the exposure. transceive() matches replies on requestId to drain that.
+
+    Tested with the ioctl layer stubbed out, so it needs no scanner."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pika = load_module(
+            "probe_pika_protocol", ROOT / "tools" / "probe_pika_protocol.py"
+        )
+
+    def _transport(self, replies):
+        """An XuTransport whose set_cur/get_cur are fed a canned reply queue."""
+        t = self.pika.XuTransport.__new__(self.pika.XuTransport)
+        t.length = 64
+        queue = list(replies)
+        t.set_cur = lambda payload: queue.append(None) or b''
+        t.get_cur = lambda length=None: (
+            struct.pack("<HHHHH", 0x4252, 0, 1, 0, 0xFFFF) + b'\x00' * 20
+            if not queue else queue.pop(0))
+        return t
+
+    def _reply(self, req_id, value, error=0):
+        return struct.pack("<HHHHH", 0x4252, 4, 1, req_id, error) + struct.pack("<i", value)
+
+    @staticmethod
+    def _req_id(request):
+        return struct.unpack("<H", request[6:8])[0]
+
+    def test_stale_reply_is_drained(self):
+        # The device still holds the reply to an earlier request; this request's
+        # own answer is the one after it.
+        request = self.pika.build_get_property(2026)
+        stale = self._req_id(request) - 1
+        t = self._transport([self._reply(stale, 999), self._reply(self._req_id(request), 42)])
+        got = t.transceive(request, retries=1)
+        self.assertEqual(got["req_id"], self._req_id(request))
+        self.assertEqual(struct.unpack("<i", got["payload"][:4])[0], 42)
+
+    def test_matching_reply_is_returned_directly(self):
+        request = self.pika.build_get_property(3)
+        t = self._transport([self._reply(self._req_id(request), 7)])
+        got = t.transceive(request, retries=1)
+        self.assertEqual(struct.unpack("<i", got["payload"][:4])[0], 7)
+
+    def test_device_busy_is_retried(self):
+        request = self.pika.build_get_property(3)
+        mine = self._req_id(request)
+        t = self._transport([self._reply(mine, 0, error=0x0003), self._reply(mine, 5)])
+        got = t.transceive(request, retries=3)
+        self.assertEqual(got["error"], 0)
+        self.assertEqual(struct.unpack("<i", got["payload"][:4])[0], 5)
+
+    def test_result_is_always_indexable(self):
+        # Callers do r['error'] unconditionally; a None here would be a crash.
+        t = self._transport([])
+        t.get_cur = lambda length=None: b'\x00' * 4
+        got = t.transceive(self.pika.build_get_property(3), retries=1)
+        self.assertIn("error", got)
+        self.assertIn("payload", got)
 
 
 if __name__ == "__main__":

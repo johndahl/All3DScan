@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""
+Activate Creality Pika structured-light projector via the Orbbec vendor protocol
+carried over the UVC Extension Unit (V4L2 XU ioctl).
+
+Protocol (OrbbecSDK_v2 src/device/protocol/Protocol.cpp):
+  Request  : magic 'MG' (0x4d47), sizeInHalfWords, opcode, request_id, payload
+  Response : magic 'BR' (0x4252), sizeInHalfWords, opcode, request_id, error_code
+  sizeInHalfWords counts the PAYLOAD ONLY, not the header:
+      GET_PROPERTY  payload = uint32 propertyId            -> 2 half-words
+      SET_PROPERTY  payload = uint32 propertyId + int32 v  -> 4 half-words
+      HEARTBEAT     no payload                             -> 0 half-words
+  (Using the total frame size 6/8 instead of 2/4 makes the device answer
+   INVALID_REQUEST / UNSUPPORTED -- that was the original blocker.)
+
+Transport: UVC XU via UVCIOC_CTRL_QUERY ioctl on the depth video node.
+  unit=4, selector=2, query: 0x85 GET_LEN / 0x81 GET_CUR / 1 SET_CUR
+  payload length negotiated as 64 bytes
+  (matches dolan-oss/crealityscan-linux-compat src/usb-bridge/control-helper.py
+  and tools/pika-recorder/device.py)
+
+Key property ids (OrbbecSDK_v2 Property.h + InternalProperty.hpp):
+    3  OB_PROP_LASER_BOOL              blue line laser on-off
+    6  OB_PROP_FLOOD_BOOL              IR flood LED on-off
+   62  OB_PROP_FAN_WORK_MODE_INT       fan work mode
+  110  OB_PROP_FAN_WORK_LEVEL_INT      fan speed setting
+   87  OB_PROP_WATCHDOG_BOOL           watchdog enable
+  225  OB_PROP_DEVICE_KEEP_ALIVE_INT   heartbeat keep-alive
+ 2026  IR exposure                     10..3000, step 10, default 1000
+  192  projector line/pattern mode     0..6, default 1
+
+Pika illumination gates (verified against the Pika, reference illumination.py):
+  gates     3, 6, 152, 153, 156, 157, 158, 219, 221   (0/1)
+  modifiers 98, 178, 179, 192                         (192 = 0..6)
+
+Measured on this Pika (fw v1 protocol):
+  * OB_PROP_START_IR_STREAM (127) / OB_PROP_START_DEPTH_STREAM (126) are
+    rejected with INVALID_REQUEST -- the v2 "start stream" properties do not
+    exist on this firmware. The projector is driven by the gates above.
+  * Writing a gate that already holds the requested value returns DEVICE_BUSY;
+    skip redundant writes.
+  * After the gates are written the projector needs ~0.2 s (about 6 frames at
+    30 fps) to spin up. Capturing fewer/earlier frames shows only ambient
+    (mean ~17, max ~50). Settled laser frames measure mean ~36, max 175-255,
+    ~140k pixels > 50 -- matching the reference recorder.
+  * The V4L2 frame rate must be negotiated explicitly; the device otherwise
+    falls back to its lowest discrete interval.
+  * The emitters settle both ways: ~0.2 s to come up after the gates are
+    written, and ~0.15 s to go dark after they are cleared. Frames captured
+    immediately after either change show the previous state, not the new one.
+  * The node numbers move every time the scanner re-enumerates, so they are
+    read from sysfs rather than hard-coded.
+
+This is a probe, not a scanner driver: it proves the projector answers, and
+measures what the infrared camera sees. Nothing here is wired into the app's
+capture path — the Pika has no depth decoder or calibration reader yet.
+
+Usage:
+  python3 tools/probe_pika_protocol.py --list-presets
+  python3 tools/probe_pika_protocol.py --read-only
+  python3 tools/probe_pika_protocol.py --preset mixed-blue --exposure 2000 \
+      --fps 30 --frames 12 --skip 8 --pgm /tmp/laser.pgm
+  python3 tools/probe_pika_protocol.py --preset off --no-capture --force-clean
+"""
+import argparse
+import ctypes
+import os
+import struct
+import subprocess
+import tempfile
+import time
+
+HP_REQUEST_MAGIC = 0x4D47   # 'MG'
+HP_RESPONSE_MAGIC = 0x4252  # 'BR'
+
+OPCODE_GET_PROPERTY = 1
+OPCODE_SET_PROPERTY = 2
+OPCODE_HEARTBEAT_AND_STATE = 5
+OPCODE_GET_PROTOCOL_VERSION = 0xFE
+
+PROP_LASER = 3
+PROP_FLOOD = 6
+PROP_FAN_WORK_MODE = 62
+PROP_FAN_WORK_LEVEL = 110
+PROP_START_DEPTH_STREAM = 126
+PROP_START_IR_STREAM = 127
+PROP_STOP_DEPTH_STREAM = 38
+PROP_STOP_IR_STREAM = 39
+PROP_WATCHDOG = 87
+PROP_KEEP_ALIVE = 225
+PROP_EXPOSURE = 2026
+
+# The v2 "start stream" properties, which this firmware does not have. Listed
+# so a reader knows they were tried and rejected, not overlooked.
+REJECTED_ON_PIKA = (PROP_START_DEPTH_STREAM, PROP_START_IR_STREAM)
+
+# The Pika's own illumination properties, recovered from the reference project
+# (doolan-oss/crealityscan-linux-compat, src/usb-bridge/illumination.py) and
+# confirmed on this unit: the gates are the on/off switches, the modifiers
+# choose how the lit emitters are driven.
+ILLUMINATION_GATES = (3, 6, 152, 153, 156, 157, 158, 219, 221)
+ILLUMINATION_MODIFIERS = (98, 178, 179, 192)
+
+# IR exposure (prop 2026) as the device reports it: 10..3000, step 10, default 1000.
+EXPOSURE_MIN, EXPOSURE_MAX, EXPOSURE_STEP, EXPOSURE_DEFAULT = 10, 3000, 10, 1000
+
+# Illumination presets: gate/modifier id -> value. Named after what the
+# reference project's presets do. Only 'mixed-blue' has been measured bright on
+# hardware; the rest are the reference's combinations, unverified here.
+PRESETS = {
+    'off': {},
+    'laser1': {3: 1},
+    'laser2': {152: 1},
+    'laser3': {153: 1},
+    'laser4': {219: 1},
+    'rgb-white': {156: 1},
+    'ir-white': {157: 1},
+    'ir-blue': {158: 1},
+    'flood': {6: 1},
+    'long-range': {221: 1},
+    'laser-blue': {3: 1, 158: 1},
+    'ir-switch': {98: 1, 3: 1},
+    'ir-work': {179: 1, 3: 1},
+    'ir-mask': {178: 1, 158: 1},
+    'mixed-dual': {192: 4, 3: 1, 152: 1},
+    'mixed-white': {192: 4, 3: 1, 152: 1, 156: 1},
+    'mixed-blue': {192: 4, 3: 1, 152: 1, 158: 1},
+    'marker-laser': {192: 0, 3: 1, 158: 1},
+    'speckle-gate-off': {192: 6},
+}
+for _mode in range(7):
+    PRESETS['line-mode-%d' % _mode] = {192: _mode, 3: 1}
+
+# The projector only shows up this long after the gates are written, measured
+# as ~0.2 s at 30 fps. Frames before this are the spin-up ramp, not signal.
+WARMUP_FRAMES = 8
+
+_request_id = [0]
+
+
+def _next_id():
+    _request_id[0] = (_request_id[0] + 1) & 0xFFFF
+    return _request_id[0]
+
+
+def req_header(opcode, payload_half_words):
+    return struct.pack('<HHHH', HP_REQUEST_MAGIC, payload_half_words, opcode, _next_id())
+
+
+def build_get_property(prop_id):
+    # payload = propertyId (4 bytes) = 2 half-words  (SDK: sizeInHalfWords=2)
+    return req_header(OPCODE_GET_PROPERTY, 2) + struct.pack('<I', prop_id)
+
+
+def build_set_property(prop_id, value):
+    # payload = propertyId + value (8 bytes) = 4 half-words  (SDK: sizeInHalfWords=4)
+    return req_header(OPCODE_SET_PROPERTY, 4) + struct.pack('<Ii', prop_id, value)
+
+
+def build_heartbeat():
+    # no payload  (SDK: sizeInHalfWords=0)
+    return req_header(OPCODE_HEARTBEAT_AND_STATE, 0)
+
+
+def build_protocol_version():
+    return req_header(OPCODE_GET_PROTOCOL_VERSION, 0)
+
+
+def parse_response(data):
+    if len(data) < 10:
+        return None
+    magic, size_hw, opcode, req_id, err = struct.unpack('<HHHHH', data[:10])
+    return {'magic': magic, 'size_hw': size_hw, 'opcode': opcode,
+            'req_id': req_id, 'error': err, 'payload': data[10:]}
+
+
+def describe_error(err):
+    return {0x0000: 'OK', 0x0001: 'INVALID_REQUEST', 0x0002: 'UNSUPPORTED',
+            0x0003: 'DEVICE_BUSY', 0x0004: 'FORBIDDEN', 0x0005: 'ERROR_COMMAND',
+            0x0006: 'NOT_FOUND', 0x8000: 'REPETITIVE(warn)',
+            0xFFFF: 'UNKNOWN'}.get(err, hex(err))
+
+UVC_SET_CUR = 1
+UVC_GET_CUR = 0x81
+UVC_GET_LEN = 0x85
+UVCIOC_CTRL_QUERY = 0xC0107521
+XU_UNIT = 4
+XU_SELECTOR = 2
+
+
+class XuStruct(ctypes.Structure):
+    _fields_ = [('unit', ctypes.c_ubyte), ('selector', ctypes.c_ubyte),
+                ('query', ctypes.c_ubyte), ('size', ctypes.c_ushort),
+                ('data', ctypes.c_void_p)]
+
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+class XuTransport:
+    """Vendor protocol over the UVC XU control on a V4L2 node."""
+
+    def __init__(self, node):
+        self.fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
+        self.length = None
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+    def _xu(self, query, length, payload=b''):
+        buf = ctypes.create_string_buffer(max(length, 1))
+        if payload:
+            ctypes.memmove(buf, payload, min(length, len(payload)))
+        arg = XuStruct(XU_UNIT, XU_SELECTOR, query, length, ctypes.addressof(buf))
+        ret = libc.ioctl(self.fd, ctypes.c_ulong(UVCIOC_CTRL_QUERY), ctypes.byref(arg))
+        if ret < 0:
+            errno = ctypes.get_errno()
+            raise OSError(errno, os.strerror(errno))
+        return buf.raw[:length]
+
+    def get_len(self):
+        self.length = int.from_bytes(self._xu(UVC_GET_LEN, 2), 'little')
+        return self.length
+
+    def get_cur(self, length=None):
+        length = length or self.length or self.get_len()
+        return self._xu(UVC_GET_CUR, length)
+
+    def set_cur(self, payload):
+        length = self.length or self.get_len()
+        if len(payload) != length:
+            payload = payload.ljust(length, b'\x00')[:length]
+        return self._xu(UVC_SET_CUR, length, payload)
+
+    def transceive(self, request, retries=3):
+        """Send one framed request and return its reply.
+
+        The reply is matched on requestId. A UVC XU transfer that fails after
+        the SET_CUR has reached the device leaves that request's reply sitting
+        in the device's out queue, and the next GET_CUR reads *that* instead of
+        its own answer — which shows up as a property reporting some other
+        property's value, not as an error. Draining until the ids line up is
+        what makes a read after a failed write trustworthy.
+        """
+        want = struct.unpack('<H', request[6:8])[0]
+        last = None
+        for attempt in range(retries):
+            try:
+                self.set_cur(request)
+                time.sleep(0.01)  # reference project uses 10ms between SET and GET
+                for _ in range(8):
+                    parsed = parse_response(self.get_cur())
+                    if not parsed or parsed['magic'] != HP_RESPONSE_MAGIC:
+                        continue
+                    if parsed['req_id'] != want:
+                        continue  # a stale reply from an earlier request
+                    if parsed['error'] == 0x0003 and attempt < retries - 1:
+                        time.sleep(0.1)
+                        break
+                    return parsed
+            except OSError as e:
+                last = e
+                time.sleep(0.1)
+        if last:
+            raise last
+        # Never hand back None: every caller indexes the result.
+        return {'magic': 0, 'size_hw': 0, 'opcode': 0, 'req_id': want,
+                'error': 0xFFFF, 'payload': b''}
+
+
+def capture_frames(node, width=1280, height=960, fps=30, count=8):
+    """Negotiate GREY 1280x960 @ fps exactly like the reference capture helper,
+    then grab `count` buffers. Frame rate matters: the projector is only driven
+    at the negotiated rate, and without --set-parm the device falls back to its
+    lowest discrete interval."""
+    handle, out = tempfile.mkstemp(prefix='all3dscan-pika-', suffix='.raw')
+    os.close(handle)
+    try:
+        subprocess.run(
+            ['v4l2-ctl', '-d', node,
+             '--set-fmt-video=width=%d,height=%d,pixelformat=GREY' % (width, height),
+             '--set-parm=%d' % fps,
+             '--stream-mmap', '--stream-count=%d' % count, '--stream-to=' + out],
+            check=False, capture_output=True, timeout=30)
+        if not os.path.exists(out):
+            return []
+        with open(out, 'rb') as stream:
+            data = stream.read()
+    finally:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+    fsz = width * height
+    return [data[i * fsz:(i + 1) * fsz] for i in range(len(data) // fsz)]
+
+
+def save_pgm(path, frame, width=1280, height=960):
+    with open(path, 'wb') as f:
+        f.write(b'P5\n%d %d\n255\n' % (width, height))
+        f.write(frame)
+
+
+def frame_stats(data):
+    n = len(data)
+    return {'bytes': n, 'mean': round(sum(data) / n, 1) if n else 0,
+            'max': max(data) if data else 0, 'min': min(data) if data else 0,
+            'gt50': sum(1 for x in data if x > 50),
+            'gt100': sum(1 for x in data if x > 100)}
+
+
+#: The Pika's USB identity, as `lsusb` reports it (Orbbec-built module).
+PIKA_VENDOR_ID = 0x2BC5
+PIKA_PRODUCT_ID = 0x0C0B
+
+
+def find_pika_nodes(vendor_id=PIKA_VENDOR_ID, product_id=PIKA_PRODUCT_ID,
+                    root='/sys/class/video4linux'):
+    """The Pika's V4L2 capture nodes, found on the bus rather than guessed.
+
+    The scanner enumerates as two UVC capture functions, each with a paired
+    metadata node, and the node numbers move every time it re-enumerates — so
+    hard-coding /dev/video2 breaks the moment the scanner drops off USB and
+    comes back, which it does after sessions. sysfs says which is which:
+
+      * `device/uevent` carries `PRODUCT=vid/pid/...`, which names the scanner;
+      * `index` is 0 for a capture node and 1 for its metadata node;
+      * the device path ends in `:<config>.<interface>`, and the interface
+        number says which UVC function it is.
+
+    The vendor XU channel and the infrared image both live on interface 0,
+    which is where the reference project sends its control traffic.
+
+    Returns {interface: {'capture': '/dev/videoN', 'metadata': '/dev/videoM'}}
+    — empty when the scanner is not plugged in.
+    """
+    found = {}
+    try:
+        entries = sorted(os.scandir(root), key=lambda e: e.name)
+    except OSError:
+        return found
+    for entry in entries:
+        node = '/dev/' + entry.name
+        try:
+            with open(os.path.join(entry.path, 'device', 'uevent')) as handle:
+                uevent = handle.read()
+            with open(os.path.join(entry.path, 'index')) as handle:
+                index = int(handle.read().strip())
+            device_path = os.path.realpath(os.path.join(entry.path, 'device'))
+        except (OSError, ValueError):
+            continue  # not a USB camera, or it went away as we looked
+        # sysfs writes PRODUCT=vid/pid/bcd as hex without leading zeros
+        # (`2bc5/c0b/419`, not `2bc5/0c0b/419`), so compare as numbers.
+        ids = next((line.split('=', 1)[1].split('/')
+                    for line in uevent.splitlines() if line.startswith('PRODUCT=')),
+                   None)
+        if not ids or len(ids) < 2:
+            continue
+        try:
+            if int(ids[0], 16) != vendor_id or int(ids[1], 16) != product_id:
+                continue
+        except ValueError:
+            continue
+        # The device directory is named `<busid>:<config>.<interface>`, e.g.
+        # `2-1:1.0` for configuration 1 interface 0. That interface number is
+        # which UVC function the node belongs to.
+        tail = device_path.rsplit(':', 1)
+        if len(tail) != 2:
+            continue
+        parts = tail[1].split('.')
+        if len(parts) != 2:
+            continue
+        try:
+            interface = int(parts[1])
+        except ValueError:
+            continue
+        slot = found.setdefault(interface, {'capture': None, 'metadata': None})
+        slot['capture' if index == 0 else 'metadata'] = node
+    return found
+
+
+def restore_baseline(transport, baseline, gates, modifiers, force_clean=False):
+    """Put every property the run touched back to the value it had at connect.
+
+    Modifiers and exposure first, gates last, so the pattern mode is put back
+    while the emitters are still dark — the order the reference project uses.
+    A property already holding its baseline value is skipped: a redundant SET
+    answers DEVICE_BUSY, which would read as a fault in the restore.
+
+    force_clean puts the emitters to 0 and the exposure to the device's own
+    default instead of to what was found at connect. Needed after a run that
+    died mid-session: whatever it left lit becomes the "baseline" otherwise,
+    and restoring that keeps the projector on.
+    """
+    if not baseline and not force_clean:
+        return
+    print('\nrestoring baseline...' if not force_clean else '\nforcing clean state...')
+    # Reversed below, so list gates first: they go dark before the pattern mode
+    # and exposure are put back.
+    order = list(gates) + [PROP_EXPOSURE] + list(modifiers)
+    for pid in reversed(order):
+        if force_clean:
+            target = EXPOSURE_DEFAULT if pid == PROP_EXPOSURE else 0
+        else:
+            if pid not in baseline:
+                continue
+            target = baseline[pid]
+        try:
+            r = transport.transceive(build_get_property(pid))
+            cur = struct.unpack('<i', r['payload'][:4])[0]
+            if cur == target:
+                continue
+            r = transport.transceive(build_set_property(pid, target))
+            print('restore %-4d %d -> %d err=%s'
+                  % (pid, cur, target, describe_error(r['error'])))
+        except Exception as e:
+            print('restore prop %d failed: %s' % (pid, e))
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description='Activate the Creality Pika projector over its UVC XU '
+                    'channel, and measure what the infrared camera sees.')
+    ap.add_argument('--node', default=None,
+                    help='depth/IR video node; discovered from sysfs when omitted')
+    ap.add_argument('--read-only', action='store_true', help='only GET probes')
+    ap.add_argument('--no-capture', action='store_true')
+    ap.add_argument('--list-presets', action='store_true',
+                    help='name the illumination presets and exit')
+    ap.add_argument('--preset', default='mixed-blue', choices=sorted(PRESETS),
+                    help='illumination preset to apply (default: the one measured bright)')
+    ap.add_argument('--exposure', type=int, default=EXPOSURE_DEFAULT,
+                    help='IR exposure, prop 2026 (%d-%d step %d; 0 leaves it alone)'
+                         % (EXPOSURE_MIN, EXPOSURE_MAX, EXPOSURE_STEP))
+    ap.add_argument('--fps', type=int, default=30, help='IR capture frame rate')
+    ap.add_argument('--frames', type=int, default=8, help='IR frames to capture')
+    ap.add_argument('--skip', type=int, default=WARMUP_FRAMES,
+                    help='warm-up frames to ignore (projector needs ~0.2 s to spin up)')
+    ap.add_argument('--pgm', default=None, help='write last active frame to this PGM file')
+    ap.add_argument('--force-clean', action='store_true',
+                    help='on exit set every emitter to 0 and the exposure back to its '
+                         'default, instead of back to the values found at connect. '
+                         'Use with --no-capture --preset off to recover a scanner a '
+                         'crashed run left lit.')
+    args = ap.parse_args()
+
+    if args.list_presets:
+        for name in sorted(PRESETS):
+            print('%-16s %s' % (name, PRESETS[name] or '{} (all off)'))
+        return
+
+    if args.exposure and not EXPOSURE_MIN <= args.exposure <= EXPOSURE_MAX:
+        ap.error('--exposure must be 0 (leave alone) or %d..%d'
+                 % (EXPOSURE_MIN, EXPOSURE_MAX))
+
+    node = args.node
+    if node is None:
+        nodes = find_pika_nodes()
+        if 0 not in nodes or nodes[0]['capture'] is None:
+            print('No Creality Pika (%04x:%04x) capture node in /sys/class/video4linux. '
+                  'Is it plugged in? (Pass --node to override.)'
+                  % (PIKA_VENDOR_ID, PIKA_PRODUCT_ID))
+            return 1
+        node = nodes[0]['capture']
+        print('discovered Pika nodes: %s' % (nodes,))
+
+    print('Pika vendor-protocol probe over UVC XU (unit=%d selector=%d on %s)'
+          % (XU_UNIT, XU_SELECTOR, node))
+    baseline = {}
+    t = XuTransport(node)
+    try:
+        length = t.get_len()
+        print('XU payload length = %d bytes' % length)
+
+        try:
+            r = t.transceive(build_protocol_version())
+            print('protocol version: err=%s payload=%s'
+                  % (describe_error(r['error']), r['payload'][:8].hex()))
+        except Exception as e:
+            print('protocol version failed: %s' % e)
+
+        try:
+            r = t.transceive(build_heartbeat())
+            print('heartbeat: err=%s state=%s'
+                  % (describe_error(r['error']), r['payload'][:8].hex()))
+        except Exception as e:
+            print('heartbeat failed: %s' % e)
+
+        for pid in (PROP_LASER, PROP_FLOOD, PROP_FAN_WORK_MODE, PROP_WATCHDOG):
+            try:
+                r = t.transceive(build_get_property(pid))
+                if len(r['payload']) >= 20:
+                    cur, mx, mn, dflt, step = struct.unpack('<5i', r['payload'][:20])
+                    print('GET prop %-4d err=%s cur=%s max=%s min=%s def=%s step=%s'
+                          % (pid, describe_error(r['error']), cur, mx, mn, dflt, step))
+                else:
+                    print('GET prop %-4d err=%s payload=%s'
+                          % (pid, describe_error(r['error']), r['payload'][:8].hex()))
+            except Exception as e:
+                print('GET prop %d failed: %s' % (pid, e))
+
+        if args.read_only:
+            return
+
+        # Read + set IR exposure (prop 2026) like the reference recorder.
+        try:
+            r = t.transceive(build_get_property(PROP_EXPOSURE))
+            if len(r['payload']) >= 20:
+                cur, mx, mn, dflt, step = struct.unpack('<5i', r['payload'][:20])
+                print('exposure prop 2026: cur=%s max=%s min=%s def=%s step=%s'
+                      % (cur, mx, mn, dflt, step))
+                baseline[PROP_EXPOSURE] = cur
+        except Exception as e:
+            print('GET exposure failed: %s' % e)
+        if args.exposure:
+            try:
+                r = t.transceive(build_set_property(PROP_EXPOSURE, args.exposure))
+                print('SET exposure = %d err=%s' % (args.exposure, describe_error(r['error'])))
+            except Exception as e:
+                print('SET exposure failed: %s' % e)
+
+        # Illumination gates + modifiers, as measured (see ILLUMINATION_GATES).
+        GATES = ILLUMINATION_GATES
+        MODIFIERS = ILLUMINATION_MODIFIERS
+        preset = PRESETS[args.preset]
+
+        # Baseline: read every gate/modifier, then zero them all. Do not
+        # re-bind `baseline` here: the exposure reading taken above lives in it
+        # too, and re-binding would drop it and leave the exposure changed.
+        for pid in GATES + MODIFIERS:
+            try:
+                r = t.transceive(build_get_property(pid))
+                if len(r['payload']) >= 20:
+                    cur = struct.unpack('<i', r['payload'][:4])[0]
+                    baseline[pid] = cur
+                    print('baseline prop %-4d cur=%d' % (pid, cur))
+            except Exception as e:
+                print('baseline prop %d failed: %s' % (pid, e))
+
+        for pid in GATES:
+            if baseline.get(pid) == 0:
+                continue  # already off; redundant write triggers DEVICE_BUSY
+            try:
+                r = t.transceive(build_set_property(pid, 0))
+                print('zero gate %-4d err=%s' % (pid, describe_error(r['error'])))
+            except Exception as e:
+                print('zero gate %d failed: %s' % (pid, e))
+            time.sleep(0.02)
+        for pid in MODIFIERS:
+            if baseline.get(pid) == 0:
+                continue
+            try:
+                r = t.transceive(build_set_property(pid, 0))
+                print('zero mod %-4d err=%s' % (pid, describe_error(r['error'])))
+            except Exception as e:
+                print('zero mod %d failed: %s' % (pid, e))
+            time.sleep(0.02)
+
+        # Apply the chosen preset.
+        print('\napplying preset %r = %s' % (args.preset, preset))
+        for pid, val in preset.items():
+            try:
+                r = t.transceive(build_set_property(pid, val))
+                print('SET prop %-4d = %d  err=%s' % (pid, val, describe_error(r['error'])))
+            except Exception as e:
+                print('SET prop %d failed: %s' % (pid, e))
+            time.sleep(0.02)
+
+        for _ in range(5):
+            try:
+                t.transceive(build_set_property(PROP_KEEP_ALIVE, 1))
+            except Exception:
+                pass
+            time.sleep(0.2)
+
+        if not args.no_capture:
+            total = args.frames + args.skip
+            print('\ncapturing %d IR frames @ %d fps (skipping %d warm-up)...'
+                  % (total, args.fps, args.skip))
+            frames = capture_frames(node, fps=args.fps, count=total)
+            for i, fr in enumerate(frames):
+                tag = 'warmup' if i < args.skip else 'active'
+                print('  frame %2d [%s]: %s' % (i, tag, frame_stats(fr)))
+            if frames and args.pgm:
+                settled = frames[args.skip:] or frames
+                save_pgm(args.pgm, settled[-1])
+                print('  wrote %s (last active frame)' % args.pgm)
+    finally:
+        # Always put the scanner back: leaving it lit, or with the exposure
+        # raised, changes what the vendor software and the next run see. In the
+        # `finally` so a capture failure cannot leave the projector on.
+        restore_baseline(t, baseline, ILLUMINATION_GATES, ILLUMINATION_MODIFIERS,
+                         force_clean=args.force_clean)
+        t.close()
+    print('\ndone')
+
+
+if __name__ == '__main__':
+    main()
+
+
