@@ -1743,5 +1743,193 @@ class PcapngUsbExtractTests(unittest.TestCase):
         self.assertEqual(len(bytes.fromhex(entry["pages"][0]["data"])), 156)
 
 
+class PcapngSessionTimelineTests(unittest.TestCase):
+    """The session timeline: what order a capture does things in.
+
+    A property table cannot answer which session negotiated a second stream or
+    which one wrote a work mode, so these cover the ordering half directly -
+    with synthetic transactions, because the ordering is what has to be right
+    whether or not a capture file is to hand.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tool = load_module(
+            "pcapng_timeline", ROOT / "tools" / "re_probe" /
+            "pcapng_usb_extract.py"
+        )
+
+    def _tx(self, timestamp_us, request_type, request, w_value, w_index,
+            out=b'', in_=b''):
+        # xu_transactions is what decodes the HP frames out of the payload, so
+        # the fake transaction has to carry them the same way it does.
+        frames, _ = self.tool.decode_hp_frames(out)
+        replies, _ = self.tool.decode_hp_frames(in_)
+        return {"timestamp_us": timestamp_us, "urb_id": timestamp_us,
+                "request_type": request_type, "request": request,
+                "wValue": w_value, "wIndex": w_index, "length": len(in_),
+                "selector": (w_value >> 8), "interface": (w_index & 0xFF),
+                "unit": (w_index >> 8), "status": 0,
+                "out_data": out.hex(), "in_data": in_.hex(),
+                "frames": frames, "replies": replies}
+
+    def _patch_transactions(self, transactions):
+        original = self.tool.xu_transactions
+        self.addCleanup(setattr, self.tool, "xu_transactions", original)
+        self.tool.xu_transactions = lambda path, device=None, bus=None: list(
+            transactions)
+
+    def _request(self, opcode, payload, request_id=7):
+        return (struct.pack("<HHHH", self.tool.HP_REQUEST_MAGIC,
+                            len(payload) // 2, opcode, request_id) + payload)
+
+    def _reply(self, opcode, data, error=0, request_id=7):
+        return (struct.pack("<HHHHH", self.tool.HP_RESPONSE_MAGIC,
+                            len(data) // 2 + 1, opcode, request_id, error)
+                + data)
+
+    def _transactions(self, request_payload, reply_payload):
+        frames, _ = self.tool.decode_hp_frames(request_payload)
+        replies, _ = self.tool.decode_hp_frames(reply_payload)
+        return [
+            {"request_type": 0x21, "selector": 2, "timestamp_us": 1,
+             "frames": frames, "replies": []},
+            {"request_type": 0xA1, "selector": 3, "timestamp_us": 2,
+             "frames": [], "replies": replies},
+        ]
+
+    def test_probe_commit_reports_the_stream_being_asked_for(self):
+        # The 26 bytes the official app committed interface 1 with in the
+        # laser capture: format 1, frame 1, 5 fps, wMaxTransferSize 49152,
+        # then the 6 bytes the spec reserves and the Pika firmware puts to use.
+        payload = bytes.fromhex(
+            "01000101400d03000000000000000000000000c0120000000100")
+        decoded = self.tool.decode_probe_commit(payload)
+        self.assertEqual(len(payload), 26)
+        self.assertEqual(decoded["format_index"], 1)
+        self.assertEqual(decoded["frame_index"], 1)
+        self.assertEqual(decoded["interval_us"], 200000)
+        self.assertEqual(decoded["fps"], 5.0)
+        self.assertEqual(decoded["max_transfer_size"], 49152)
+        self.assertEqual(decoded["vendor"], "120000000100")
+        # The struct is the UVC 1.1 20 bytes, not 21: a book-shaped commit
+        # still decodes, and claims no vendor bytes.
+        book = self.tool.decode_probe_commit(payload[:20])
+        self.assertEqual(book["max_transfer_size"], 49152)
+        self.assertEqual(book["vendor"], "")
+
+    def test_work_mode_write_is_decoded_from_the_request_not_the_reply(self):
+        # Opcode 28 carries the structure in the request, behind the same
+        # 2-byte command version the structure reads use.
+        record = (bytes.fromhex("0e73d8ce4f934fd38b0e813768728dc3")
+                  + b"Laser Lines Scan" + b"\x00" * 16 + struct.pack("<I", 6))
+        summary = self.tool._hp_frame_summary(
+            self.tool.decode_hp_frames(
+                self._request(28, struct.pack("<IH", 1043, 0) + record,
+                              request_id=203))[0][0])
+        self.assertEqual(summary["name"], "SET_STRUCTURE_DATA_V1_1")
+        self.assertEqual(summary["property_id"], 1043)
+        self.assertEqual(summary["work_mode"]["name"], "Laser Lines Scan")
+        self.assertEqual(summary["work_mode"]["checksum"],
+                         "0e73d8ce4f934fd38b0e813768728dc3")
+        self.assertEqual(summary["work_mode"]["option_code"], 6)
+
+    def test_a_structure_write_lands_in_the_property_table(self):
+        table = self.tool.hp_property_table(
+            self._transactions(self._request(28, struct.pack("<IH", 1043, 0)
+                                             + b"\x11" * 52),
+                               self._reply(28, b"")))
+        entry = table["structures"][1043]
+        self.assertEqual(entry["command_version"], 0)
+        self.assertEqual(len(bytes.fromhex(entry["pages"][0]["data"])), 52)
+
+
+    def test_raw_memory_read_reports_address_and_size_not_a_property(self):
+        # Opcode 25 has no property id: the first word is a byte address and
+        # the half-word count after it is exactly the reply size.
+        summary = self.tool._hp_frame_summary(
+            self.tool.decode_hp_frames(
+                self._request(25, struct.pack("<IH", 0x00014000, 384),
+                              request_id=41))[0][0])
+        self.assertEqual(summary["address"], 0x00014000)
+        self.assertEqual(summary["size"], 768)
+        self.assertNotIn("property_id", summary)
+
+    def test_timeline_separates_the_vendor_channel_from_uvc_and_standard(self):
+        probe = (bytes.fromhex("0100") + bytes([1, 1])
+                 + struct.pack("<I", 100000) + bytes(16))
+        self._patch_transactions([
+            self._tx(1000, 0x80, 0x06, 0x0200, 0, in_=bytes(763)),
+            self._tx(2000, 0x21, 0x01, 0x0100, 0x0001, out=probe),
+            self._tx(3000, 0x21, 0x01, 0x0200, 0x0400,
+                     out=self._request(28, struct.pack("<IH", 1043, 0)
+                                       + b"\x22" * 52)),
+        ])
+        timeline = self.tool.control_timeline("unused.pcapng", device=9)
+        self.assertEqual([entry["kind"] for entry in timeline],
+                         ["standard", "uvc", "hp"])
+        self.assertEqual(timeline[1]["stream"]["fps"], 10.0)
+        self.assertEqual(timeline[2]["frames"][0]["work_mode"]["checksum"],
+                         "22" * 16)
+        self.assertEqual(self.tool.timeline_keys(timeline[2]),
+                         ["op 28 SET_STRUCTURE_DATA_V1_1 prop 1043"])
+
+    def test_compare_names_what_only_one_session_does(self):
+        first = self.tool.timeline_signature([
+            {"timestamp_us": 1, "kind": "uvc", "request": "SET_CUR",
+             "interface": 1, "unit": 0, "selector": 2},
+            {"timestamp_us": 2, "kind": "hp", "request": "SET_CUR",
+             "interface": 0, "unit": 4, "selector": 2,
+             "frames": [{"opcode": 25, "name": "OPCODE_25", "offset": 0,
+                         "size": 768}]},
+        ])
+        second = self.tool.timeline_signature([
+            {"timestamp_us": 1, "kind": "uvc", "request": "SET_CUR",
+             "interface": 3, "unit": 0, "selector": 2},
+        ])
+        comparison = self.tool.compare_signatures(first, second)
+        self.assertEqual(list(comparison["only_in_first"]),
+                         ["SET_CUR if1 unit0 VS_COMMIT_AND_WAIT",
+                          "op 25 OPCODE_25 prop -"])
+        self.assertEqual(list(comparison["only_in_second"]),
+                         ["SET_CUR if3 unit0 VS_COMMIT_AND_WAIT"])
+        self.assertEqual(comparison["shared"], {})
+
+    def test_a_vendor_poll_with_no_frame_is_not_reported_as_unparsed(self):
+        entry = {"timestamp_us": 1, "kind": "hp", "request": "GET_INFO",
+                 "interface": 0, "unit": 4, "selector": 3}
+        self.assertEqual(self.tool.timeline_keys(entry),
+                         ["GET_INFO if0 unit4 sel3"])
+
+    def _bulk_record(self, ts_us, endpoint, payload, device=9, bus=2):
+        return struct.pack(
+            self.tool.MMAPPED_FMT, ts_us, ord("C"), self.tool.URB_BULK,
+            endpoint, device, bus, 1, 0, ts_us // 10**6, ts_us % 10**6, 0,
+            len(payload), len(payload), b"\x00" * 8, 0, 0, 0, 0) + payload
+
+    def test_stream_activity_reports_a_stopped_stream_as_a_gap(self):
+        original = self.tool.iter_packets
+        self.addCleanup(setattr, self.tool, "iter_packets", original)
+        self.tool.iter_packets = lambda path: (
+            {"idb": False,
+             "data": self._bulk_record(ts, 0x81, b"\xab" * 4096)}
+            for ts in (1_000_000, 1_100_000, 9_000_000))
+        streams = self.tool.stream_activity("unused.pcapng", device=9)
+        self.assertEqual(len(streams), 1)
+        self.assertEqual(streams[0]["endpoint"], "0x81")
+        self.assertEqual(streams[0]["transfers"], 3)
+        self.assertEqual(streams[0]["bytes"], 3 * 4096)
+        self.assertEqual(streams[0]["gaps"][0]["duration_s"], 7.9)
+
+    def test_stream_activity_ignores_another_device(self):
+        original = self.tool.iter_packets
+        self.addCleanup(setattr, self.tool, "iter_packets", original)
+        self.tool.iter_packets = lambda path: iter([
+            {"idb": False,
+             "data": self._bulk_record(1_000_000, 0x81, b"\x00", device=3)}])
+        self.assertEqual(self.tool.stream_activity("unused.pcapng", device=9),
+                         [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,10 @@ Usage:
         --descriptors
     python3 pcapng_usb_extract.py capture.pcapng --vid 0x2BC5 --pid 0x0C0B \
         --protocol
+    python3 pcapng_usb_extract.py capture.pcapng --vid 0x2BC5 --pid 0x0C0B \
+        --timeline --streams
+    python3 pcapng_usb_extract.py laser.pcapng --vid 0x2BC5 --pid 0x0C0B \
+        --compare speckle.pcapng
 """
 from __future__ import annotations
 
@@ -67,6 +71,12 @@ XFER_NAMES = {URB_ISO: 'iso', URB_INT: 'int', URB_CTRL: 'ctrl', URB_BULK: 'bulk'
 HP_REQUEST_MAGIC = 0x4D47   # 'MG'
 HP_RESPONSE_MAGIC = 0x4252  # 'BR'
 HP_HEADER = struct.Struct('<HHHH')
+
+# The vendor channel lives on the VC_EXTENSION_UNIT of interface 0 (unit id 4,
+# GUID a55751a1-f3c5-4a5e-8d5a-6854b8fa2716). Everything else on the control
+# pipe is ordinary UVC or standard USB, and the two have to be told apart
+# before a session can be read.
+XU_UNIT = 4
 
 
 def iter_blocks(path: str) -> Iterator[tuple[int, bytes]]:
@@ -653,7 +663,8 @@ HP_OPCODE_NAMES = {
     1: 'GET_PROPERTY', 2: 'SET_PROPERTY', 3: 'GET_STRUCTURE_DATA',
     5: 'HEARTBEAT_AND_STATE', 17: 'INIT_READ_RAW_DATA', 18: 'READ_RAW_DATA',
     19: 'FINISH_READ_RAW_DATA', 26: 'GET_COMMAND_VERSION_V1_1',
-    27: 'GET_STRUCTURE_DATA_V1_1', 29: 'INIT_READ_STRUCT_DATA_LIST_V1_1',
+    27: 'GET_STRUCTURE_DATA_V1_1', 28: 'SET_STRUCTURE_DATA_V1_1',
+    29: 'INIT_READ_STRUCT_DATA_LIST_V1_1',
     30: 'READ_STRUCT_DATA_LIST_V1_1', 31: 'FINISH_READ_STRUCT_DATA_LIST_V1_1',
     0xFE: 'GET_PROTOCOL_VERSION',
 }
@@ -695,7 +706,7 @@ def hp_property_table(transactions: list[dict[str, Any]],
             elif opcode == 2 and len(body) >= 8:
                 _record_set(table, _u32(body, 0), _u32(body, 4), reply,
                             tx['timestamp_us'])
-            elif opcode in (26, 27, 29, 30, 31) and len(body) >= 4:
+            elif opcode in (26, 27, 28, 29, 30, 31) and len(body) >= 4:
                 _record_structure(table, opcode, body, reply)
             else:
                 key = '%d %s' % (opcode, HP_OPCODE_NAMES.get(opcode, '?'))
@@ -742,6 +753,13 @@ def _record_structure(table: dict[str, Any], opcode: int, body: bytes,
     data = _reply_data(reply)
     if opcode == 26 and len(data) >= 2:
         entry['command_version'] = _u16(data, 0)
+    elif opcode == 28:
+        # A structure write carries its bytes in the request, not the reply,
+        # and they sit behind a 2-byte command version like the reads do.
+        entry['command_version'] = _u16(body, 4) if len(body) >= 6 else None
+        entry['pages'].append({'offset': 0, 'size': max(0, len(body) - 6),
+                               'returned': max(0, len(body) - 6),
+                               'data': body[6:].hex()})
     elif opcode == 29 and len(data) >= 6:
         entry['command_version'] = _u16(data, 0)
         entry['declared_size'] = _u32(data, 2)
@@ -791,6 +809,359 @@ def format_property_table(table: dict[str, Any]) -> str:
     return '\n'.join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Session timeline
+# ---------------------------------------------------------------------------
+#
+# A property table says which properties a session touched; it does not say in
+# what order, and the order is the whole difference between two startups that
+# touch most of the same properties. This walks every control transaction of
+# the device in capture order and names it - the request, the interface and
+# unit it is addressed to, and when the payload is an HP frame the opcode and
+# the property it carries - and pairs that with when each data endpoint
+# actually started and stopped carrying bytes, because the stream is what all
+# of the control traffic exists to set up.
+#
+# Two things only show up this way:
+#   * the UVC stream negotiation (SET_CUR on the streaming interface's
+#     VS_PROBE_AND_COMMIT selector, then the commit on VS_COMMIT_AND_WAIT),
+#     including which streaming interface the session ended up taking frames
+#     from - the Pika has two, interface 1 and interface 3;
+#   * the writes that are not HP at all, in particular SET_CUR on the
+#     processing unit, which the official app ramps during a scan.
+
+STANDARD_REQUEST_NAMES = {
+    0x00: 'GET_STATUS', 0x01: 'CLEAR_FEATURE', 0x02: 'SET_FEATURE',
+    0x05: 'SET_ADDRESS', 0x06: 'GET_DESCRIPTOR', 0x07: 'SET_DESCRIPTOR',
+    0x09: 'SET_CONFIGURATION', 0x0A: 'GET_CONFIGURATION',
+    0x0B: 'SET_INTERFACE', 0x0C: 'GET_INTERFACE', 0x0D: 'SYNCH_FRAME',
+}
+UVC_CLASS_REQUEST_NAMES = {
+    0x01: 'SET_CUR', 0x81: 'GET_CUR', 0x82: 'GET_MIN', 0x83: 'GET_MAX',
+    0x84: 'GET_RES', 0x85: 'GET_LEN', 0x86: 'GET_INFO', 0x87: 'GET_DEF',
+}
+VS_COMMIT_SELECTORS = {1: 'VS_PROBE_AND_COMMIT', 2: 'VS_COMMIT_AND_WAIT',
+                       3: 'VS_COMMIT'}
+
+
+def uvc_selector_name(unit: int, selector: int) -> str:
+    """The selector's name, which only means something per unit type.
+
+    Selectors 1, 2 and 3 are the probe/commit trio on the video streaming
+    terminal, which is unit 0. The same numbers on a terminal or processing
+    unit are a different namespace - this device has both, and the official app
+    writes them - so anything else keeps its number rather than borrowing a
+    streaming name.
+    """
+    if unit == 0:
+        return VS_COMMIT_SELECTORS.get(selector, 'sel%d' % selector)
+    return 'sel%d' % selector
+
+# UVC 1.1 video_probe_and_commit_control: bmHint, bFormatIndex, bFrameIndex,
+# dwFrameInterval, wHeight, dwBytesPerFrame, wBitsPerSample, bInterface,
+# bEndpoint, wMaxTransferSize - 20 bytes. The Pika answers with 26, so the 6
+# bytes past the standard fields are the ones the spec reserves and the
+# firmware puts to use: zero in a probe, non-zero in a committed stream, and
+# different per streaming interface.
+PROBE_COMMIT = struct.Struct('<HBBIHIHBBH')
+# OBDepthWorkMode_Internal from the Orbbec SDK: the mode the app selects by
+# writing property 1043 with opcode 28.
+WORK_MODE_RECORD = struct.Struct('<16s32sI')
+
+
+def decode_probe_commit(payload: bytes) -> dict[str, Any]:
+    """The stream a SET_CUR on a VS commit selector asks for."""
+    if len(payload) < PROBE_COMMIT.size:
+        return {}
+    (hint, fmt, frame, interval, height, bytes_per_frame, bits, interface,
+     endpoint, max_transfer) = PROBE_COMMIT.unpack(payload[:PROBE_COMMIT.size])
+    return {'bm_hint': hint, 'format_index': fmt, 'frame_index': frame,
+            'interval_us': interval,
+            'fps': round(1e6 / interval, 2) if interval else None,
+            'height': height, 'bytes_per_frame': bytes_per_frame,
+            'bits_per_sample': bits, 'stream_interface': interface,
+            'stream_endpoint': endpoint, 'max_transfer_size': max_transfer,
+            'vendor': payload[PROBE_COMMIT.size:].hex()}
+
+
+def decode_work_mode(body: bytes) -> dict[str, Any]:
+    """The work-mode record the app writes to property 1043.
+
+    The 52-byte SDK struct arrives behind the same 2-byte command version the
+    structure reads use, so the payload after the property id is 54 bytes:
+    command version, 16-byte mode checksum, 32-byte name, option code. The
+    checksum is not invented by the app - it is copied from the mode list the
+    device published, which is what makes the write acceptable.
+    """
+    record = body[2:2 + WORK_MODE_RECORD.size]
+    if len(record) < WORK_MODE_RECORD.size:
+        return {}
+    checksum, name, option = WORK_MODE_RECORD.unpack(record)
+    return {'command_version': _u16(body, 0), 'checksum': checksum.hex(),
+            'name': name.split(b'\0')[0].decode('ascii', 'replace'),
+            'option_code': option}
+
+
+def _hp_frame_summary(frame: dict[str, Any]) -> dict[str, Any]:
+    """What one HP frame asks for, as fields that can be printed and diffed."""
+    body = bytes.fromhex(frame['bytes'])[frame['header']:]
+    opcode = frame['opcode']
+    out = {'opcode': opcode,
+           'name': HP_OPCODE_NAMES.get(opcode, 'OPCODE_%d' % opcode),
+           'request_id': frame['request_id'], 'declared': frame['declared']}
+    if frame.get('error'):
+        out['error'] = frame['error']
+    if len(body) >= 4 and opcode != 25:
+        out['property_id'] = _u32(body, 0)
+    if opcode == 2 and len(body) >= 8:
+        out['value'] = _u32(body, 4)
+    elif opcode == 30 and len(body) >= 12:
+        out['offset'], out['size'] = _u32(body, 4), _u32(body, 8)
+    elif opcode == 28:
+        out['work_mode'] = decode_work_mode(body[4:])
+    elif opcode == 25 and len(body) >= 6:
+        # Not in the SDK's opcode table, and it carries no property id: the
+        # first word is a byte address and the half-word count after it is
+        # exactly the reply size, so this is a paged read of device memory.
+        out['address'] = _u32(body, 0)
+        out['size'] = _u16(body, 4) * 2
+    return out
+
+
+def control_timeline(path: str, device: int | None = None,
+                     bus: int | None = None) -> list[dict[str, Any]]:
+    """Every control transaction of one device, in the order it happened."""
+    timeline: list[dict[str, Any]] = []
+    for tx in xu_transactions(path, device=device, bus=bus):
+        entry: dict[str, Any] = {'timestamp_us': tx['timestamp_us'],
+                                 'interface': tx['interface'], 'unit': tx['unit'],
+                                 'selector': tx['selector'], 'status': tx['status'],
+                                 'out_bytes': len(bytes.fromhex(tx['out_data'])),
+                                 'in_bytes': len(bytes.fromhex(tx['in_data']))}
+        request = tx['request']
+        if request is None:
+            entry['kind'] = 'unparsed'
+            timeline.append(entry)
+            continue
+        if ((tx['request_type'] or 0) & 0x60) == 0:
+            entry['kind'] = 'standard'
+            entry['request'] = STANDARD_REQUEST_NAMES.get(request,
+                                                           '0x%02x' % request)
+            entry['wValue'] = tx['wValue']
+        else:
+            entry['kind'] = 'hp' if tx['unit'] == XU_UNIT else 'uvc'
+            entry['request'] = UVC_CLASS_REQUEST_NAMES.get(request,
+                                                           '0x%02x' % request)
+        if (entry['kind'] == 'uvc' and request == 0x01 and tx['unit'] == 0
+                and tx['selector'] in VS_COMMIT_SELECTORS):
+            entry['stream'] = decode_probe_commit(bytes.fromhex(tx['out_data']))
+        if tx['frames']:
+            entry['frames'] = [_hp_frame_summary(frame)
+                               for frame in tx['frames']]
+        if tx['replies']:
+            entry['replies'] = [_hp_frame_summary(frame)
+                                for frame in tx['replies']]
+        timeline.append(entry)
+    return timeline
+
+
+def stream_activity(path: str, device: int | None = None, bus: int | None = None,
+                    gap_s: float = 0.5) -> list[dict[str, Any]]:
+    """When each data endpoint really carried bytes, and where it stopped.
+
+    Only completions carry data on an IN endpoint, so the submits are skipped;
+    a gap longer than gap_s is a stream that stopped, which is how a session
+    that re-negotiates mid-capture shows up.
+    """
+    linktype = LINKTYPE_USB_LINUX_MMAPPED
+    seen: dict[tuple, dict[str, Any]] = {}
+    for packet in iter_packets(path):
+        if packet.get('idb'):
+            linktype = packet['linktype']
+            continue
+        record = decode_usb_record(packet['data'], linktype)
+        if record is None or record['xfer_type'] == URB_CTRL:
+            continue
+        if device is not None and record['device'] != device:
+            continue
+        if bus is not None and record['bus'] != bus:
+            continue
+        if record['event'] not in ('C', 'E') or not record['payload']:
+            continue
+        key = (record['bus'], record['device'], record['xfer_type'],
+               record['endpoint'])
+        entry = seen.get(key)
+        if entry is None:
+            entry = {'bus': record['bus'], 'device': record['device'],
+                     'transfer': XFER_NAMES[record['xfer_type']],
+                     'endpoint': '0x%02x' % record['endpoint'], 'gaps': [],
+                     'first_ts_us': record['ts_us'], 'transfers': 0,
+                     'bytes': 0, 'last_ts_us': record['ts_us']}
+            seen[key] = entry
+        elif (record['ts_us'] - entry['last_ts_us']) / 1e6 >= gap_s:
+            entry['gaps'].append({'from_ts_us': entry['last_ts_us'],
+                                  'to_ts_us': record['ts_us'],
+                                  'duration_s': round(
+                                      (record['ts_us'] - entry['last_ts_us'])
+                                      / 1e6, 3)})
+        entry['last_ts_us'] = record['ts_us']
+        entry['transfers'] += 1
+        entry['bytes'] += len(record['payload'])
+    return sorted(seen.values(), key=lambda item: item['first_ts_us'])
+
+
+def timeline_keys(entry: dict[str, Any]) -> list[str]:
+    """The identity of one transaction, for comparing two sessions."""
+    if entry['kind'] == 'hp':
+        keys = ['op %d %s prop %s' % (frame['opcode'], frame['name'],
+                                      frame.get('property_id', '-'))
+                for frame in entry.get('frames', [])]
+        keys += ['reply op %d %s' % (frame['opcode'], frame['name'])
+                 for frame in entry.get('replies', [])]
+        if keys:
+            return keys
+        # A poll on the vendor channel that carried no frame at all: GET_INFO
+        # asks whether an answer is queued, GET_LEN how long it is.
+        return ['%s if%s unit%s sel%s' % (entry['request'], entry['interface'],
+                                          entry['unit'], entry['selector'])]
+    if entry['kind'] == 'uvc':
+        selector = uvc_selector_name(entry['unit'], entry['selector'])
+        return ['%s if%s unit%s %s' % (entry['request'], entry['interface'],
+                                       entry['unit'], selector)]
+    if entry['kind'] == 'standard':
+        return ['%s val 0x%04x' % (entry['request'], entry.get('wValue') or 0)]
+    return ['unparsed']
+
+
+def timeline_signature(timeline: list[dict[str, Any]]) -> dict[str, dict]:
+    """Count each kind of transaction and remember when it first appeared."""
+    signature: dict[str, dict] = {}
+    for entry in timeline:
+        for key in timeline_keys(entry):
+            item = signature.setdefault(
+                key, {'count': 0, 'first_ts_us': entry['timestamp_us'],
+                      'last_ts_us': entry['timestamp_us']})
+            item['count'] += 1
+            item['last_ts_us'] = entry['timestamp_us']
+    return signature
+
+
+def compare_signatures(first: dict[str, dict],
+                       second: dict[str, dict]) -> dict[str, Any]:
+    """What one session does that the other does not."""
+    return {'only_in_first': {key: first[key] for key in sorted(first)
+                              if key not in second},
+            'only_in_second': {key: second[key] for key in sorted(second)
+                               if key not in first},
+            'shared': {key: {'first': first[key]['count'],
+                             'second': second[key]['count']}
+                       for key in sorted(set(first) & set(second))}}
+
+
+def format_timeline(timeline: list[dict[str, Any]],
+                    streams: list[dict[str, Any]] | None = None,
+                    t0: int | None = None) -> str:
+    """One line per control transaction, then when the data endpoints ran."""
+    stamps = [entry['timestamp_us'] for entry in timeline]
+    stamps += [item['first_ts_us'] for item in (streams or [])]
+    base = t0 if t0 is not None else (min(stamps) if stamps else 0)
+    lines: list[str] = []
+    for entry in timeline:
+        parts = ['t+%8.3f' % ((entry['timestamp_us'] - base) / 1e6),
+                 {'standard': 'std', 'uvc': 'uvc', 'hp': 'xu'}.get(
+                     entry['kind'], entry['kind'])]
+        if entry['kind'] == 'standard':
+            parts.append('%-17s val 0x%04x' % (entry['request'],
+                                               entry.get('wValue') or 0))
+        elif entry['kind'] in ('uvc', 'hp'):
+            parts.append('%-8s if%s unit%s sel%s' % (entry['request'],
+                                                     entry['interface'],
+                                                     entry['unit'],
+                                                     entry['selector']))
+            stream = entry.get('stream')
+            if stream:
+                parts.append('%s fmt %s frame %s %s'
+                             % (uvc_selector_name(entry['unit'],
+                                                  entry['selector']),
+                                stream['format_index'], stream['frame_index'],
+                                ('%.2f fps' % stream['fps'])
+                                if stream['fps'] else '-'))
+        else:
+            parts.append('no setup header in this capture window')
+        if entry['out_bytes'] and not entry.get('frames'):
+            parts.append('%d B out' % entry['out_bytes'])
+        if entry['in_bytes'] and not entry.get('replies'):
+            parts.append('%d B in' % entry['in_bytes'])
+        for frame in entry.get('frames', []):
+            text = '-> op %d %s' % (frame['opcode'], frame['name'])
+            if 'property_id' in frame:
+                text += ' prop %d' % frame['property_id']
+            if 'value' in frame:
+                text += ' = %d' % frame['value']
+            if 'offset' in frame:
+                text += ' +%d/%d' % (frame['offset'], frame['size'])
+            if 'address' in frame:
+                text += ' @0x%x/%d' % (frame['address'], frame['size'])
+            if 'args' in frame:
+                text += ' args %s' % frame['args']
+            mode = frame.get('work_mode')
+            if mode:
+                text += ' "%s" ck %s opt %d' % (mode['name'],
+                                                mode['checksum'],
+                                                mode['option_code'])
+            parts.append('%s id %d' % (text, frame['request_id']))
+        for frame in entry.get('replies', []):
+            parts.append('<- op %d %s%s %d B id %d'
+                         % (frame['opcode'], frame['name'],
+                            (' err 0x%04x' % frame['error'])
+                            if frame.get('error') else '',
+                            frame['declared'], frame['request_id']))
+        lines.append('  '.join(parts).rstrip())
+    if streams:
+        lines.append('data endpoints')
+        for item in streams:
+            lines.append('  %-4s dev %d ep %s  first t+%8.3f  last t+%8.3f  '
+                         '%d transfers, %d bytes'
+                         % (item['transfer'], item['device'], item['endpoint'],
+                            (item['first_ts_us'] - base) / 1e6,
+                            (item['last_ts_us'] - base) / 1e6,
+                            item['transfers'], item['bytes']))
+            for gap in item['gaps']:
+                lines.append('      gap t+%8.3f -> t+%8.3f  %.3f s'
+                             % ((gap['from_ts_us'] - base) / 1e6,
+                                (gap['to_ts_us'] - base) / 1e6,
+                                gap['duration_s']))
+    return '\n'.join(lines)
+
+
+def format_comparison(comparison: dict[str, Any]) -> str:
+    """The two sessions side by side: what only one of them does."""
+    lines = ['only in the first capture']
+    for key, item in comparison['only_in_first'].items():
+        lines.append('  %-56s %d' % (key, item['count']))
+    lines.append('only in the second capture')
+    for key, item in comparison['only_in_second'].items():
+        lines.append('  %-56s %d' % (key, item['count']))
+    lines.append('in both (first / second counts)')
+    for key, item in comparison['shared'].items():
+        lines.append('  %-56s %d / %d' % (key, item['first'], item['second']))
+    return '\n'.join(lines)
+
+
+def resolve_device(path: str, device: int | None, vid: int | None,
+                   pid: int | None, bus: int | None) -> int | None:
+    """The device address to read, resolving a vid/pid pair when one is given."""
+    if device is not None:
+        return device
+    if vid is None and pid is None:
+        return None
+    found = find_device(usb_descriptors(path, bus=bus), vid or 0, pid or 0)
+    if found is None:
+        raise LookupError('no device descriptor with vid %s pid %s in %s'
+                          % ('%04x' % (vid or 0), '%04x' % (pid or 0), path))
+    return found
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('capture', help='pcapng written by dumpcap on usbmonN')
@@ -802,6 +1173,13 @@ def main() -> int:
                         help='decode the GET_DESCRIPTOR traffic into the config tree')
     parser.add_argument('--protocol', action='store_true',
                         help='fold the HP traffic into a property table')
+    parser.add_argument('--timeline', action='store_true',
+                        help='every control transaction in order, with the '
+                             'data endpoints underneath')
+    parser.add_argument('--streams', action='store_true',
+                        help='when each data endpoint carried bytes')
+    parser.add_argument('--compare', metavar='OTHER.pcapng', default=None,
+                        help='diff this session against another capture')
     parser.add_argument('--json', action='store_true',
                         help='emit --descriptors/--protocol as JSON, not text')
     parser.add_argument('--device', type=int, default=None,
@@ -815,21 +1193,22 @@ def main() -> int:
                         help='add elapsed_s relative to this microsecond stamp')
     args = parser.parse_args()
 
-    if not (args.summary or args.xu or args.descriptors or args.protocol):
+    if not (args.summary or args.xu or args.descriptors or args.protocol
+            or args.timeline or args.streams or args.compare):
         parser.print_help()
         return 2
     if not os.path.exists(args.capture):
         print('%s: no such capture file' % args.capture, file=sys.stderr)
         return 1
-    device = args.device
-    if device is None and (args.vid is not None or args.pid is not None):
-        device = find_device(usb_descriptors(args.capture, bus=args.bus),
-                             args.vid or 0, args.pid or 0)
-        if device is None:
-            print('no device descriptor with vid %s pid %s in %s'
-                  % ('%04x' % (args.vid or 0), '%04x' % (args.pid or 0),
-                     args.capture), file=sys.stderr)
-            return 1
+    if args.compare and not os.path.exists(args.compare):
+        print('%s: no such capture file' % args.compare, file=sys.stderr)
+        return 1
+    try:
+        device = resolve_device(args.capture, args.device, args.vid, args.pid,
+                                args.bus)
+    except LookupError as error:
+        print(error, file=sys.stderr)
+        return 1
     if args.summary:
         print(json.dumps(summarize(args.capture), indent=2))
     if args.descriptors:
@@ -841,8 +1220,32 @@ def main() -> int:
         table = hp_property_table(transactions)
         print(json.dumps(table, indent=2, sort_keys=True) if args.json
               else format_property_table(table))
+    if args.timeline or args.streams:
+        timeline = (control_timeline(args.capture, device=device, bus=args.bus)
+                    if args.timeline else [])
+        streams = (stream_activity(args.capture, device=device, bus=args.bus)
+                   if args.streams else None)
+        if args.json:
+            print(json.dumps({'timeline': timeline, 'streams': streams},
+                             indent=1, sort_keys=True))
+        else:
+            print(format_timeline(timeline, streams, t0=args.t0))
+    if args.compare:
+        try:
+            other = resolve_device(args.compare, args.device, args.vid,
+                                   args.pid, args.bus)
+        except LookupError as error:
+            print(error, file=sys.stderr)
+            return 1
+        first = timeline_signature(control_timeline(args.capture, device=device,
+                                                    bus=args.bus))
+        second = timeline_signature(control_timeline(args.compare, device=other,
+                                                     bus=args.bus))
+        comparison = compare_signatures(first, second)
+        print(json.dumps(comparison, indent=1, sort_keys=True) if args.json
+              else format_comparison(comparison))
     if args.xu:
-        transactions = xu_transactions(args.capture, device=args.device,
+        transactions = xu_transactions(args.capture, device=device,
                                        bus=args.bus)
         if args.t0 is not None:
             for tx in transactions:

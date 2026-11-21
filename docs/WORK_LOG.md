@@ -10,6 +10,67 @@ the application around it.
 
 ---
 
+## 2026-11-21 — A plan for actually scanning with the Pika, and the baselines it starts from
+
+`plan.md` and `progress.md` at the repository root now hold the route from
+"protocol understood" to "the app scans with a Pika": ten milestones, each with
+what has to be true before it counts, ordered reliable laser startup →
+understood data → calibration → offline depth → native backend → measured
+tracking → app workflow → qualification. `DRIVABLE` moves last, deliberately, and
+the plan says so in its ground rules.
+
+Baselines were recorded before any driver code, so a later regression cannot be
+confused with something already broken: 99 Python tool tests pass (2 skipped for
+missing open3d and numpy/opencv), 17 engine Python tests, 92 + 4 Rust tests with
+the POP 4 hardware test `#[ignore]`d, and 216 GUI tests with **one failure that
+predates all of this** — `gui_python/tests/test_app.py:1921` asserts the scanner
+list is exactly POP 4, while the app on this bench now also lists
+"Creality Pika — cannot scan yet". That test is left failing on purpose. It is
+the one that has to be rewritten deliberately at the end of the plan, and a green
+suite that quietly deleted it would hide that decision.
+
+The two captures the plan rests on are still in `/tmp`, and `*.pcapng` is
+gitignored. That is why preserving the evidence is milestone 1 rather than an
+afterthought.
+
+---
+
+## 2026-11-21 — Two captures of the same scanner now say what differs, and opcode 25 gets a name
+
+`tools/re_probe/pcapng_usb_extract.py` had the device tree and the property
+table but nothing about *when*. It now has `--timeline` (every control
+transaction in order, HP frames decoded on the line, data endpoints underneath
+on the same clock), `--streams` (per-endpoint first and last byte and every
+silence longer than half a second) and `--compare OTHER.pcapng` (the two
+sessions' transaction signatures diffed, so a thing one session does and the
+other never does is named rather than counted). `--timeline --json` carries the
+same structure the text prints.
+
+Four fixes came out of running it on `/tmp/pika-laser-startup.pcapng` and
+`/tmp/pika-speckle-startup.pcapng` (both bus 2, device 9, 120 s, captured
+2026-11-21), and the first three are in `docs/protocol/RE_NOTES.md`:
+
+- Opcode 25 is not a property read. Its first word is a byte address and the
+  half-word after it is exactly the reply size, so the decoder reports
+  `address`/`size` and claims no property id. The laser session reads 151
+  distinct pages in three runs - `0x400`, `0x14000`, `0x1e000` - and the speckle
+  session never issues the opcode at all.
+- The probe/commit block is UVC 1.1's 20 bytes, not 21. The extra byte sat in
+  front of `wMaxTransferSize` and shifted the six vendor bytes the Pika puts to
+  use: the 5 fps commit reads 49152 and `12 00 00 00 01 00`, not 0 and
+  `00 c0 12 ...`.
+- A VideoStreaming selector name is only right for unit 0. `GET_CUR` on unit 1
+  or 2 with selector 6 is not "Backlight Compensation"; the names are namespaced
+  now, and unit 1/2 writes say which unit they belong to.
+- `--xu` filtered transactions by the unresolved `--device` default instead of
+  the device resolved from `--vid/--pid`.
+
+Nine tests in `PcapngSessionTimelineTests` cover the decoders and the diff with
+synthetic transactions - including that a vendor poll carrying no frame is not
+reported as unparsed, and that stream activity ignores another device in the
+same capture. The Python suite is 99 tests, OK.
+
+
 ## 2026-11-21 — One pcapng now gives up both the device tree and the property table
 
 `tools/re_probe/pcapng_usb_extract.py` had only `--summary` and `--xu`. It now

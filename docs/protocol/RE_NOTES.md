@@ -357,7 +357,8 @@ bcd_device 0x0419, class 239.2.1 - a MIAC composite):
   every one answered on selector 3 - 768 bytes each except six that answer
   512. It is not in `tools/probe_pika_protocol.py`'s list (1, 2, 3, 5, 17, 18,
   19, 26, 27, 29, 30, 31, 0xFE), and it is not the 6 `READ_RAW_DATA` (18) that
-  carry frame data. What it reads is not established.
+  carry frame data. What it reads is settled further down, in *Opcode 25 reads
+  a device-side parameter store* (2026-11-21).
 - **Refusals the table makes visible:** `get 240` answers 0x0001 and
   `set 151` / `set 152` answer 0x0003, while other writes to the same
   properties in the same session succeed.
@@ -368,6 +369,96 @@ start-up, 161 is walked down 20 -> 3, property 3 is toggled 0,1,0,1. Property
 5's five range fields are float32 bit patterns rather than int32 (1195593728 is
 50000.0f); the table prints them raw and says they are raw, because deciding
 which properties are floats is a guess the capture does not settle.
+
+
+### Opcode 25 reads a device-side parameter store, and the two start-ups are not one session (2026-11-21)
+
+`tools/re_probe/pcapng_usb_extract.py` gained three views: `--timeline` (every
+control transaction in order, HP frames decoded on the line, data endpoints
+underneath on the same clock), `--streams` (when each data endpoint really
+carried bytes, and every silence longer than half a second) and
+`--compare OTHER.pcapng` (two sessions' transaction signatures diffed). Run
+against `/tmp/pika-laser-startup.pcapng` and `/tmp/pika-speckle-startup.pcapng`
+- both bus 2, device 9, `2bc5:0c0b`, 120 s, captured 2026-11-21 - they settle
+what opcode 25 carries, and they show the two start-ups are not the same
+session doing the same thing.
+
+**Opcode 25 is `address:u32, sizeInHalfWords:u16`, and the reply is exactly
+`sizeInHalfWords*2` bytes.** It carries no property id, which is why the
+property table never showed it - and why reading its first word as one invents
+151 properties that are really byte addresses. In the laser session the 162
+requests touch 151 distinct pages in three contiguous runs: `0x400`-`0xc500`
+(65 pages), `0x14000`-`0x18100` (22), `0x1e000`-`0x2a000` (64). They are 768
+bytes each except six of 512. 111 replies come back all zero; 50 pages carry
+content, and those 50 payloads are all different.
+
+**The region is a parameter store, not an opaque blob.** ASCII names sit at
+fixed page offsets: `spot_mode` at +76 in pages `0x400` and `0x1e000`,
+`LAS_L_SCAN_CE` at +76 in `0x8400` and `0x14000`, `rclose_mode` at +453 in
+`0x2200` and +605 in `0x20d00`, `Brown` at `0x400`+200, `0xd00`+74, `0x1300`+716
+and `0x2200`+578, `COLOR` at `0x1300`+694, `XIR_R` at `0x2b00`+429, and `3.0.23`
+and `B2608221623` at `0x400`+129 and +138. The names are fragments - the byte
+before `rclose_mode` is not printable - and between them the bytes are float32
+tables: page `0x700` is 766 non-zero bytes that read as a dense float32 array.
+Two ranges carry the same names at the same offsets with different bytes, so
+they are two instances of one record layout rather than a mirror: sliding one
+range onto the other by `0x1dc00` makes only 13 of the 43 comparable pages
+identical.
+
+**It is not the calibration the structure reads already give.** No opcode-25
+page appears verbatim inside the pages fetched for 4024, 4026, 4027 and 4035 by
+opcodes 29/30/31, so this is a second window onto the device, not a copy of what
+the structure reads return. What the region physically is - flash, RAM, a
+parameter block - a passive capture cannot say, and the record layout past "a
+name near +76" is not decoded here.
+
+**The reads are one sweep, and they bracket the mode switch.** 151 of the 162
+requests land in a 1.05 s burst, t+38.720 to t+39.770; the other 11 are a second
+pass over the `0x14000` block at t+56.378 to t+56.442, byte-identical to the
+first pass, so the region is static and not a live register window. Around them:
+the work-mode write (opcode 28, property 1043, "Laser Lines Scan", checksum
+`0e73d8ce4f934fd38b0e813768728dc3`) at t+55.048, answered 4 ms later, and the
+first bulk bytes on endpoint 0x81 at t+55.649. The sweep ends 15 s before the
+mode is switched; the re-read follows the first frames by 0.7 s.
+
+**The speckle session issues opcode 25 zero times**, and it does not do the same
+thing on the UVC side either:
+
+| | speckle capture | laser capture |
+| --- | --- | --- |
+| work-mode write | op 28 prop 1043 "Speckle Scan", ck `9ed3475390ade109c9fc1b2a1c71a771`, t+7.772 | op 28 prop 1043 "Laser Lines Scan", t+55.048 |
+| negotiated | IF1 fmt1 (Y8) 12 fps then 2 fps, `wMaxTransferSize` 49152; IF3 fmt3 (MJPEG) 3 fps then 2 fps, 8192, `COMMIT_AND_WAIT` at t+8.028 | IF1 fmt1 (Y8) 5 fps, 49152, `COMMIT_AND_WAIT` at t+55.376 |
+| data endpoints | 0x81 763,721,280 B from t+0.003; 0x82 58,409,975 B from t+8.317; 0x83 | 0x81 975,961,728 B from t+55.649; 0x83 |
+| opcode 25 | 0 | 162 |
+
+So the second streaming group is not decoration: in the speckle session the app
+commits interface 3 and 58 MB arrives on endpoint 0x82, which the captured
+config descriptor ties to IF3 (IF1 to 0x81, IF4 to 0x83 and 0x01). The laser
+session never touches it.
+
+**The commit block is 26 bytes in both directions, six more than UVC 1.1's
+`video_probe_and_commit_control`.** The struct is the book's 20 bytes -
+`bmHint:u16, bFormatIndex, bFrameIndex:u8, dwFrameInterval:u32, wHeight:u16,
+dwBytesPerFrame:u32, wBitsPerSample:u16, bInterface, bEndpoint:u8,
+wMaxTransferSize:u16` - and the six bytes past it are the ones the spec
+reserves. The write that puts a descriptor's own default interval back (10 fps on
+IF1, 3 fps on IF3) leaves those six zero; the write the stream actually runs at
+carries `12 00 00 00 01 00` on IF1 and `1c 00 00 00 01 00` on IF3. What they
+mean is not established; that they are per-interface and not random is. Reading
+the block with one extra byte in front of `wMaxTransferSize` - which is what the
+first version of this decoder did - puts `00 c0` where 49152 belongs and shifts
+every vendor byte by one.
+
+**The mode switch blanks the bus.** In the speckle capture endpoint 0x81 stops
+for 2.509 s (t+6.139 to t+8.648) and the interrupt endpoint 0x83 for 0.851 s and
+then 1.953 s, straddling the "Speckle Scan" write at t+7.772 and the IF3 commit
+at t+8.028. A gap only means "no bytes on the wire": for a bulk endpoint that is
+a stopped stream, for an interrupt endpoint it is nothing to report - the laser
+capture's 0x83 gaps are regular 5 s silences in an otherwise healthy session.
+
+One unit, one session each. The names, the addresses and the counts are what
+this unit did in these two captures; none of it is a claim about what another
+Pika will do.
 
 
 ## The vendor's tracking is geometry, on the host; markers are not tracked here (2026-10-31)
