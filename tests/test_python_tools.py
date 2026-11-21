@@ -3103,5 +3103,196 @@ class PikaReplayTests(unittest.TestCase):
         self.assertIn("0 observations", result.stdout)
 
 
+class PikaBulkStreamFramingTests(unittest.TestCase):
+    """The bus-side half of the buffer -> observation mapping.
+
+    The fixture is a window of one real vendor laser scan (a small plastic object
+    on a turntable with markers on it), carved from the middle of the capture
+    where the driver is submitting 32768-byte URBs, and reduced to the kernel
+    timestamps, the submitted URB size, the declared and captured lengths, and the
+    12 leading bytes of every completion that opens with a payload header. No
+    pixel payload ships.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.stream = load_module(
+            "pika_bulk_stream", ROOT / "tools" / "re_probe" / "pika_bulk_stream.py")
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "pika" /
+                              "laser-bus-framing.json").read_text())
+        cls.rows = fixture["transfers_verbatim"]
+        cls.result = cls.stream.analyse_transfers(
+            cls.stream.transfers_from_rows(cls.rows), 0x81)
+
+    def header(self, clock_us, state, kind=0x0c, a=0, b=0) -> bytes:
+        return (bytes([12, kind]) + clock_us.to_bytes(4, "little")
+                + state.to_bytes(2, "little") + a.to_bytes(2, "little")
+                + b.to_bytes(2, "little"))
+
+    def synthetic(self, groups):
+        """(clock_us, state, chunks) per group; a None clock means no headers."""
+        out = []
+        ts = 1_000_000
+        for clock_us, state, chunks in groups:
+            for chunk in range(chunks):
+                if clock_us is not None and chunk % 2 == 0:
+                    payload = self.header(clock_us, state) + bytes(20)
+                else:
+                    payload = bytes(24)
+                out.append({"ts_us": ts, "urb_len": 32, "data_len": 32,
+                            "payload": payload})
+                ts += 100
+        return out
+
+    def test_the_header_is_a_clock_an_exposure_word_and_two_counters(self):
+        header = self.stream.decode_payload_header(
+            bytes.fromhex("0c0d6ab2d9bfa2c300000f00"))
+        self.assertEqual(header["kind"], 0x0d)
+        self.assertFalse(header["is_last"])
+        self.assertEqual(header["clock_us"], 0xbfd9b26a)
+        self.assertEqual(header["state"], 50082)
+        self.assertEqual(header["exposure_slot"], 0)
+        self.assertEqual((header["u16_a"], header["u16_b"]), (0, 15))
+        self.assertTrue(self.stream.decode_payload_header(
+            self.header(1, 50083, kind=0x0f))["is_last"])
+        self.assertIsNone(self.stream.decode_payload_header(bytes(12)))
+        self.assertIsNone(self.stream.decode_payload_header(b"\x0d" + bytes(11)))
+        self.assertIsNone(self.stream.decode_payload_header(b"\x0c" + bytes(10)))
+
+    def test_the_stream_cuts_into_exposure_groups_on_the_device_clock(self):
+        groups = self.result["groups"]
+        self.assertEqual(len(groups), 72)
+        self.assertTrue(all(group["clock_us"] is not None for group in groups))
+        # One state word per group is what makes the tag usable as a label.
+        self.assertTrue(all(len(group["states"]) == 1 for group in groups))
+        self.assertEqual(sorted({state for group in groups
+                                 for state in group["states"]}), [50082, 50083])
+        steady = [group for group in groups if group["payload_bytes"] == 155420]
+        self.assertGreaterEqual(len(steady), 60)
+        self.assertTrue(all(group["carrying_transfers"] == 38
+                            and len(group["kinds_in_order"]) == 19 for group in steady))
+        # A header opens every other byte-carrying completion: one 8192-byte chunk
+        # of declared payload carried by two 4096-byte completions.
+        self.assertEqual({tuple(group["header_stride"]) for group in steady}, {(2,)})
+        # The clock is the only reliable cut. Consecutive groups are either the two
+        # exposures of one period, ~20 us apart in clock, or the same exposure of
+        # the next period, ~20100 us apart; nothing sits in between.
+        gaps = [abs(b["clock_us"] - a["clock_us"]) for a, b in zip(groups, groups[1:])]
+        self.assertTrue(all(gap < 100 or gap > 10000 for gap in gaps))
+        self.assertTrue(all(a["exposure_slot"] != b["exposure_slot"]
+                            for a, b in zip(groups, groups[1:])
+                            if abs(b["clock_us"] - a["clock_us"]) < 100))
+
+    def test_zero_length_completions_are_counted_and_kept_out_of_the_stride(self):
+        # In this part of the stream the driver submits 32768-byte URBs and each
+        # one completes as two 4096-byte completions plus one that carries
+        # nothing. The empty completions are kept and counted - dropping them
+        # would hide that the host completes more URBs than the device fills -
+        # but the stride is measured over the completions that carry bytes, or it
+        # reports the host's URB size instead of the device's chunking.
+        steady = [group for group in self.result["groups"]
+                  if group["payload_bytes"] == 155420]
+        self.assertTrue(all(group["carrying_transfers"] == 38 for group in steady))
+        # Every completion of a group is accounted for as carrying bytes or not;
+        # the empty count moves by one between groups because the completion that
+        # closes a 32768-byte URB can land on either side of the group boundary.
+        self.assertTrue(all(group["transfers"] - group["carrying_transfers"]
+                            == group["empty_transfers"]
+                            for group in self.result["groups"]))
+        self.assertEqual(sorted({group["empty_transfers"]
+                                 for group in steady}), [17, 18])
+        self.assertEqual(sum(1 for row in self.rows if row["data_len"] == 0), 1287)
+
+    def test_two_groups_of_a_period_are_one_observation_of_310840_bytes(self):
+        periods = self.result["periods"]
+        self.assertEqual(len(periods), 36)
+        self.assertTrue(all(period["lit"]["exposure_slot"] == 1
+                            and period["ambient"]["exposure_slot"] == 0
+                            for period in periods))
+        # The two halves of a period are the same size: one exposure each.
+        steady = [period for period in periods if period["payload_bytes"] == 310840]
+        self.assertEqual(len(steady), 31)
+        self.assertTrue(all(period["lit"]["payload_bytes"]
+                            == period["ambient"]["payload_bytes"] == 155420
+                            for period in steady))
+
+    def test_the_nearest_arrival_is_not_the_partner(self):
+        # The control that decides how a period is cut. On the wire the two
+        # exposures of one period are ~3 ms apart and the order they arrive in is
+        # not fixed; on the device clock they are ~20 us apart, and the group that
+        # arrives next after a period's first group belongs to the previous
+        # period, ~20 ms away in clock. Arrival spacing alone pairs the wrong two.
+        periods = self.result["periods"]
+        groups = self.result["groups"]
+        self.assertTrue(all(0 <= period["clock_gap_us"] <= 100 for period in periods))
+        self.assertTrue(all(abs(period["arrival_gap_us"]) >= 1500
+                            for period in periods))
+        self.assertEqual(sum(1 for period in periods
+                             if period["lit"]["group"] < period["ambient"]["group"]), 6)
+        for period in periods[1:]:
+            first = min(period["lit"]["group"], period["ambient"]["group"])
+            neighbour = groups[first - 1]
+            self.assertGreater(abs(neighbour["clock_us"] - groups[first]["clock_us"]),
+                               1000)
+
+    def test_the_capture_limit_is_reported_rather_than_hidden(self):
+        # usbmon records 4096 bytes per URB, so 64 bytes of every completion that
+        # carries data are missing. The declared length is kept and the shortfall
+        # counted; nothing is padded out to look whole. The zero-length
+        # completions are declared zero and captured zero, so they are not
+        # counted as truncated.
+        self.assertEqual(self.result["transfers"], 4000)
+        self.assertEqual(self.result["truncated_transfers"], 2713)
+        self.assertEqual(self.result["declared_bytes"], 2713 * 4096)
+        self.assertEqual(self.result["captured_bytes"], 2713 * 4032)
+
+    def test_the_kind_byte_orders_the_pair_and_the_state_word_names_it(self):
+        # The kind byte has a low bit too, and reading it as the exposure tag
+        # would work in most periods and be wrong in the rest. What it tracks is
+        # which half of the pair lands first - 0 for the first to arrive, 1 for
+        # the second, in every period - while the state word's low bit is what
+        # says lit from ambient. The two disagree in 12 of the 72 groups here.
+        periods = self.result["periods"]
+        self.assertEqual({period["first"]["kind_slot"] for period in periods}, {0})
+        self.assertEqual({period["second"]["kind_slot"] for period in periods}, {1})
+        self.assertEqual({period["lit"]["kind_slot"] for period in periods}, {0, 1})
+        self.assertEqual(self.result["group_summary"]["kind_low_bit_against_slot"],
+                         {(0, 0): 30, (1, 1): 30, (0, 1): 6, (1, 0): 6})
+
+    def test_a_leading_stretch_without_headers_is_rejected_not_folded_in(self):
+        groups = self.stream.segment_groups(
+            self.synthetic([(None, None, 3), (1000, 50082, 4), (1020, 50083, 4)]))
+        self.assertIsNone(groups[0]["clock_us"])
+        self.assertIsNone(groups[0]["exposure_slot"])
+        paired = self.stream.pair_groups(groups)
+        self.assertEqual([reject["reason"] for reject in paired["rejects"]],
+                         ["no-header"])
+        self.assertEqual(len(paired["periods"]), 1)
+
+    def test_two_groups_with_the_same_tag_never_make_a_period(self):
+        paired = self.stream.pair_groups(self.stream.segment_groups(
+            self.synthetic([(1000, 50082, 4), (1020, 50082, 4), (20100, 50083, 4)])))
+        self.assertEqual(paired["periods"], [])
+        self.assertEqual([reject["reason"] for reject in paired["rejects"]][:2],
+                         ["same-exposure-slot", "partner-clock"])
+
+    def test_a_group_whose_partner_clock_is_elsewhere_is_rejected(self):
+        paired = self.stream.pair_groups(self.stream.segment_groups(
+            self.synthetic([(1000, 50082, 4), (20100, 50083, 4)])))
+        self.assertEqual(paired["periods"], [])
+        self.assertEqual([reject["reason"] for reject in paired["rejects"]],
+                         ["partner-clock", "incomplete-period"])
+
+    def test_the_fixture_can_be_read_back_by_the_tool_that_carved_it(self):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "re_probe" / "pika_bulk_stream.py"),
+             str(ROOT / "tests" / "fixtures" / "pika" / "laser-bus-framing.json"),
+             "--fixture"],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("periods paired from the tags: 36", result.stdout)
+        self.assertIn("state words            {50082: 36, 50083: 36}", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

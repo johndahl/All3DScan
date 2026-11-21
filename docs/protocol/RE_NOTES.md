@@ -310,6 +310,77 @@ and ambient exposures relate to the exposure property, whether the device alread
 produces disparity or depth before any host reconstruction, and what a controlled
 scene does to the pair. Those need the unit held still and targets on the bench.
 
+### The same period read off the wire: the bulk-IN stream frames itself (2026-11-21)
+
+The mapping above is what `pika_capture.py` sees after the UVC layer. The other
+half is what arrives on the endpoint before any of that, and it is now read
+directly: `tools/re_probe/pika_bulk_stream.py` walks the bulk-IN completions of a
+usbmon capture and segments them. `captures/pika-laser-startup.pcapng` holds
+64.431 s of one vendor laser scan on EP `0x81` — 356,763 completions, 991,453,184
+bytes declared, 975,961,728 captured.
+
+1. **The stream carries 12-byte headers, one every other completion.** Byte 0 is
+   12, the header's own length. Byte 1 is a kind, 0x0c–0x0f. Bytes 2–5 are a u32
+   microsecond clock. Bytes 6–7 are a u16 state word. Bytes 8–9 and 10–11 are two
+   more u16s. A completion either opens with one or continues the chunk before it.
+2. **The clock cuts the stream into groups.** It is constant across one group and
+   steps ~20,100 us between the groups of one exposure. A steady group is 19
+   headers over 38 completions that carry bytes: 155,648 bytes declared, 228 of
+   them headers, so 155,420 bytes of payload, of which 152,988 were captured. The
+   header stride — the distance between consecutive headers counted over the
+   completions that carry bytes — is exactly 2 in 6,172 of the 6,410 groups: one
+   8192-byte chunk of payload, carried by two 4096-byte completions.
+3. **Two groups make one period, and the state word says which is which.** The
+   state word takes exactly two values, 50082 and 50083, 3,205 groups each — the
+   same pair the fifth u16 of the metadata records takes in the run that pinned
+   the exposure tag, so the low bit is that tag here too. Pairing is by clock:
+   the two groups of a period sit 10–30 us apart in clock, and 3,204 periods came
+   out of 6,410 groups with only two rejects, both at the edges of the capture
+   window. A period is 112 completions, 76 of them carrying bytes: 311,296 bytes
+   declared (456 of them headers), 306,432 of them captured — and 311,296 is
+   exactly what the arrival-gap cut reports (3,207 frames of >= 2 ms silence,
+   311,296 declared bytes in 2,803 of them), which is what ties the two cuts
+   to one another.
+4. **Arrival order is not the pairing key, and the kind byte is not the tag.**
+   The two groups of a period land 2–4 ms apart, and so does the group that comes
+   next after them — which belongs to the *previous* period, ~20 ms earlier in
+   clock. The lit exposure lands first in 1,155 of 3,204 periods. The kind byte
+   has a low bit too, and it is tempting to read it as the tag: it is not. The
+   first group of every one of the 3,204 periods has kind bit 0 (0x0c/0x0e) and
+   the second has 1 (0x0d/0x0f), so it marks the order the pair lands in, while
+   the state word marks which of them is lit — and the two disagree in 2,312 of
+   the 6,410 groups. Reading the kind bit as the tag would be right 64% of the
+   time and wrong the rest of it.
+5. **The host's URB size changes inside one capture; the device's chunking does
+   not.** 235,680 completions come from 32,768-byte URBs, each completing as two
+   4096-byte completions plus one that carries nothing (114,709 such zero-length
+   completions), and 6,374 from 16,612-byte URBs. The empty completions are kept
+   and counted — dropping them hides that the host completes more URBs than the
+   device fills — but the stride is measured over the completions that carry
+   bytes, or it reports the host's URB size instead of the device's chunking.
+   usbmon records 4096 bytes per completion, so 64 bytes of each of the 242,054
+   byte-carrying completions are missing; the declared length is kept and the
+   shortfall counted, and nothing is padded out to look whole.
+
+The framing is pinned by tests, not by this prose. `tests/fixtures/pika/
+laser-bus-framing.json` is 4,000 consecutive completions carved from the middle of
+that capture (kernel timestamps, submitted URB size, declared and captured
+lengths, and the 12 leading bytes of every header — no pixel payload), and
+`PikaBulkStreamFramingTests` in `tests/test_python_tools.py` feeds those rows back
+through the same segmenters the capture run uses: 72 groups, 36 periods, the
+stride, the clock-vs-arrival control, the kind-bit control, and the reject reasons
+(`no-header`, `partner-clock`, `same-exposure-slot`, `incomplete-period`) are all
+asserted. Regenerate it with
+`python3 tools/re_probe/carve_bulk_fixture.py captures/pika-laser-startup.pcapng
+tests/fixtures/pika/laser-bus-framing.json 4000 150000`.
+
+Not decoded: the header's two trailing u16s. Within a group the first cycles
+4626, 4626, 0, 4113 and the second advances by one every few headers. The
+metadata record's field 5 took 0, 4112 and 64248 in the earlier run, which is
+close enough to the first of these to suggest the two structures share fields —
+not established, and the next thing to pin, because it is what would attach a
+metadata record to a group by clock instead of by arrival window.
+
 ### Reading the calibration back (2026-11-21): the paging that works is a big enough control IN, not the offset field
 
 `tools/pika_calibration.py` reads the factory calibration off the device. It is
