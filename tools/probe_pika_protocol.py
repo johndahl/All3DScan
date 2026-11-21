@@ -86,6 +86,11 @@ OPCODE_READ_RAW_DATA = 18
 OPCODE_FINISH_READ_RAW_DATA = 19
 OPCODE_GET_COMMAND_VERSION_V1_1 = 26
 OPCODE_GET_STRUCTURE_DATA_V1_1 = 27
+# The one write this project makes. It is scoped to property 1043 (the current
+# depth work mode) and nothing else: the SDK's SET_STRUCTURE_DATA (4) and the
+# v1.1 write list commands (32/33/34) can rewrite factory calibration, and
+# nothing in this project has any business sending those.
+OPCODE_SET_STRUCTURE_DATA_V1_1 = 28
 OPCODE_INIT_READ_STRUCT_DATA_LIST_V1_1 = 29
 OPCODE_READ_STRUCT_DATA_LIST_V1_1 = 30
 OPCODE_FINISH_READ_STRUCT_DATA_LIST_V1_1 = 31
@@ -102,6 +107,11 @@ PROP_STOP_IR_STREAM = 39
 PROP_WATCHDOG = 87
 PROP_KEEP_ALIVE = 225
 PROP_EXPOSURE = 2026
+#: OB_STRUCT_CURRENT_DEPTH_ALG_MODE. Read with opcode 27, written with opcode 28
+#: using the unit's own 4034 list entry for the mode - never a remembered
+#: checksum, which is what makes the sequence survive a firmware that ships
+#: different modes.
+PROP_CURRENT_DEPTH_ALG_MODE = 1043
 
 # The v2 "start stream" properties, which this firmware does not have. Listed
 # so a reader knows they were tried and rejected, not overlooked.
@@ -209,6 +219,69 @@ def build_command_version(prop_id):
     return req_header(OPCODE_GET_COMMAND_VERSION_V1_1, 2) + struct.pack('<I', prop_id)
 
 
+# --- the work-mode write ----------------------------------------------------
+#
+# The vendor app's laser-mode switch, taken from the capture byte-for-byte:
+# opcode 28, property 1043, cmdVer 0, then the 52-byte OBDepthWorkMode_Internal
+# it had just read out of the unit's own 4034 list. sizeInHalfWords is 29, so
+# the frame is 8 + 58 = 66 bytes - wider than the 64-byte control every small
+# property frame uses. That is why the write has to go out on a wide control
+# (the app uses selector 1, GET_LEN 512) and why sending it on selector 2 would
+# truncate it inside the mode name.
+
+WORK_MODE_CHECKSUM_BYTES = 16
+WORK_MODE_NAME_BYTES = 32
+WORK_MODE_RECORD_BYTES = WORK_MODE_CHECKSUM_BYTES + WORK_MODE_NAME_BYTES + 4
+
+
+def build_work_mode_record(name, checksum, option_code):
+    """Pack the 52-byte work-mode record the unit reports in property 4034.
+
+    `checksum` is the hex string as 4034 reports it, not raw bytes: the unit
+    names its modes by that string, and the record carries it as 16 binary
+    bytes. `name` is NUL-padded to 32.
+    """
+    raw = bytes.fromhex(checksum)
+    if len(raw) != WORK_MODE_CHECKSUM_BYTES:
+        raise ValueError('work-mode checksum is %d bytes, expected %d'
+                         % (len(raw), WORK_MODE_CHECKSUM_BYTES))
+    encoded = name.encode('utf-8')
+    if len(encoded) >= WORK_MODE_NAME_BYTES:
+        raise ValueError('work-mode name %r does not fit %d bytes'
+                         % (name, WORK_MODE_NAME_BYTES))
+    record = raw + encoded.ljust(WORK_MODE_NAME_BYTES, b'\x00')
+    record += struct.pack('<I', option_code)
+    if len(record) != WORK_MODE_RECORD_BYTES:
+        raise ValueError('work-mode record is %d bytes, expected %d'
+                         % (len(record), WORK_MODE_RECORD_BYTES))
+    return record
+
+
+def build_set_structure_data_v1_1(prop_id, record, cmd_ver=0):
+    """SET_STRUCTURE_DATA_V1_1 (28): write one v1.1 structure.
+
+    The mirror of build_get_structure_data_v1_1: propertyId + cmdVer + the
+    structure bytes, and sizeInHalfWords counts everything after the fixed
+    8-byte request header.
+    """
+    payload = struct.pack('<IH', prop_id, cmd_ver) + record
+    return (req_header(OPCODE_SET_STRUCTURE_DATA_V1_1, len(payload) // 2)
+            + payload)
+
+
+def build_set_work_mode(mode, prop_id=PROP_CURRENT_DEPTH_ALG_MODE):
+    """Write one 4034 list entry back as the unit's current work mode.
+
+    `mode` is a decoded 4034 entry (name / checksum / option_code) as returned
+    by decode_work_modes(). Selecting with the unit's own entry rather than a
+    remembered checksum is what keeps the sequence correct on a firmware that
+    ships different modes.
+    """
+    record = build_work_mode_record(mode['name'], mode['checksum'],
+                                    mode.get('option_code', 0))
+    return build_set_structure_data_v1_1(prop_id, record)
+
+
 def build_init_structure_list(prop_id):
     return req_header(OPCODE_INIT_READ_STRUCT_DATA_LIST_V1_1, 2) + struct.pack('<I', prop_id)
 
@@ -300,12 +373,14 @@ class XuTransport:
     """Vendor protocol over the UVC XU control on a V4L2 node.
 
     Requests go out on `selector` (2 by default, negotiated length 64). The
-    device's XU unit also implements selector 3, whose negotiated length is
-    1024 - see `use_wide_reply`. Replies come back on whichever selector is
-    read, truncated to that control's length, so a structure bigger than 64
-    bytes is only fully readable when the reply is taken off a wide enough
-    control. Reading it off selector 2 does not fail; it silently returns the
-    first 54 payload bytes.
+    device's XU unit also implements selectors 1 and 3, negotiated 512 and
+    1024 - see `_narrowest_control`. Both directions are affected: replies come
+    back on whichever control is read, truncated to that control's length, so
+    a structure bigger than 64 bytes is only fully readable when the reply is
+    taken off a wide enough control, and a request bigger than 64 bytes (the
+    work-mode write) cannot be sent on the narrow one at all. Reading a big
+    reply off selector 2 does not fail; it silently returns the first 54
+    payload bytes.
     """
 
     def __init__(self, node, unit=XU_UNIT, selector=XU_SELECTOR):
@@ -316,6 +391,10 @@ class XuTransport:
         #: Set by use_wide_reply(); None keeps replies on the request selector.
         self.reply_selector = None
         self.reply_length = None
+        #: Set by use_wide_request(); None lets set_cur() pick only when a
+        #: frame is too wide for the narrow control.
+        self.request_selector = None
+        self.request_length = None
 
     def close(self):
         try:
@@ -344,16 +423,17 @@ class XuTransport:
             self.length = length
         return length
 
-    def use_wide_reply(self, min_payload_bytes, max_selector=16):
-        """Point replies at the narrowest control that can carry the payload.
+    def _narrowest_control(self, min_payload_bytes, max_selector=16):
+        """The smallest control on this unit that can carry the payload.
 
         The XU unit's descriptor declares which selectors exist (`bmControls`),
         and each answers GET_LEN with its own transfer size. Picking the
         smallest that fits rather than the largest keeps the transfer as close
-        to what the device expects as it can be.
-
-        Returns (selector, length) or None when no control is wide enough - in
-        which case replies stay where they were and the caller has to page.
+        to what the device expects as it can be. The vendor app picks per
+        transfer too - 64-byte controls for the small property frames, 512 for
+        the work-mode write and the 26-byte UVC commit block, 1024 for the big
+        structure replies - and negotiates GET_LEN every time rather than
+        caching it.
         """
         best = None
         for candidate in range(1, max_selector + 1):
@@ -363,9 +443,32 @@ class XuTransport:
                 continue        # the driver has no control at this selector
             if length >= min_payload_bytes and (best is None or length < best[1]):
                 best = (candidate, length)
+        return best
+
+    def use_wide_reply(self, min_payload_bytes, max_selector=16):
+        """Point replies at the narrowest control that can carry the payload.
+
+        Returns (selector, length) or None when no control is wide enough - in
+        which case replies stay where they were and the caller has to page.
+        """
+        best = self._narrowest_control(min_payload_bytes, max_selector)
         if best is None:
             return None
         self.reply_selector, self.reply_length = best
+        return best
+
+    def use_wide_request(self, min_payload_bytes, max_selector=16):
+        """Pick the control set_cur() will use for a frame this wide.
+
+        A work-mode write is 66 bytes and does not fit the 64-byte control the
+        small property frames use. Calling this first makes the choice explicit
+        and testable; set_cur() also falls back to it on its own when a frame
+        would otherwise be truncated.
+        """
+        best = self._narrowest_control(min_payload_bytes, max_selector)
+        if best is None:
+            return None
+        self.request_selector, self.request_length = best
         return best
 
     def get_cur(self, length=None):
@@ -376,10 +479,28 @@ class XuTransport:
         return self._xu(UVC_GET_CUR, length or self.length or self.get_len())
 
     def set_cur(self, payload):
+        """Send one SET_CUR, widening the control only when the frame needs it.
+
+        Small property frames go out on the request selector (2, 64 bytes) as
+        the device expects. A work-mode write is 66 bytes: on a 64-byte control
+        the ioctl truncates it inside the mode name and the device never sees a
+        complete frame, so the transfer moves to the narrowest control that
+        fits and is padded to that control's negotiated length - which is what
+        the vendor app does (selector 1, wLength 512).
+        """
         length = self.length or self.get_len()
+        selector = self.selector
+        if len(payload) > length:
+            if self.request_selector is None:
+                self.use_wide_request(len(payload))
+            if self.request_selector is None:
+                raise ValueError(
+                    'XU frame of %d bytes needs a control wider than any on '
+                    'this unit' % len(payload))
+            selector, length = self.request_selector, self.request_length
         if len(payload) != length:
             payload = payload.ljust(length, b'\x00')[:length]
-        return self._xu(UVC_SET_CUR, length, payload)
+        return self._xu(UVC_SET_CUR, length, payload, selector=selector)
 
     def transceive(self, request, retries=3):
         """Send one framed request and return its reply.

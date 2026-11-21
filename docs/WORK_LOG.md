@@ -10,7 +10,95 @@ the application around it.
 
 ---
 
-## 2026-11-21 — The 4027 ceiling turns out to be a control width, and the calibration comes off our own ioctl
+## 2026-11-21 — The work-mode switch is issued, and it changes what the sensor sees
+
+`tools/pika_session.py` is no longer read-only. It resolves a mode name against
+the unit's own 4034 list, writes the matching 4035 structure on the wide
+control, reads 4035 back, and puts the unit back the way it was found on every
+exit path — including a refused write and an interrupted run. `--lit` writes
+illumination gates before the stream and restores them to dark afterwards.
+
+Two bench facts came out of wiring it:
+
+**The 4034 list reads empty immediately after another session.** A run that
+followed a capture got `0 modes (156 bytes, complete=True)` — the page is full
+length and the entries are all zero. One retry a second later returns the three
+modes. The tool retries once and says so; a list that stays empty is refused
+rather than guessed at.
+
+**The mode write alone lights nothing.** `--mode laser --capture 20` with no
+`--lit` gave 20 frames with a maximum pixel value of 18 and no pixel above 100.
+The switch is not itself an emitter command, and no ~10 s spin-up appeared
+either: with gates written after the switch, light was on the sensor inside the
+0.4 s the tool waits before reading 4035 back.
+
+**The same gate gives different pictures in different modes.** Brightest frame
+of 20, 1280×960, counting pixels above 100:
+
+| mode | gates | px > 100 | saturated | rows lit | cols lit |
+| --- | --- | --- | --- | --- | --- |
+| Laser Lines Scan | none | 0 | 0 | — | — |
+| Laser Lines Scan | 3 = 1 (`laser1`) | 1,635 | 812 | 357 | 129 |
+| Laser Lines Scan | 152 = 1 (`laser2`) | 0 | 0 | — | — |
+| Laser Lines Scan | 192 = 0, 3 = 1, 158 = 1 (`marker-laser`) | 28,331 | 25,367 | 489 | 777 |
+| Speckle Scan | 3 = 1 (`laser1`) | 35,252 | 14,022 | 639 | 1,207 |
+
+Gate 3 in laser mode puts light in a band spanning y 386–959 but touching only
+129 distinct columns — sparse and narrow, and reproduced to within 10 pixels
+across two runs. The same gate in speckle mode spreads over 1,207 of the 1,280
+columns. So the mode write does change what reaches the sensor, and gate 152 is
+not a visible emitter in laser mode at all. Adding gate 158 (blue) to gate 3
+raises the lit area seventeen-fold, which is why `laser1` alone reads as
+`dim/unclassified` to the frame classifier rather than as a line.
+
+**A run that skipped the redundant write also skipped the stream.** Asking for
+a mode the unit was already in returned before the capture, so the control for
+"what does this mode look like" could not be taken without switching twice. It
+now streams anyway and still sends no write.
+
+The restore path was seen working live, including the known quirk: a redundant
+SET answers `DEVICE_BUSY` and the real one after it answers `OK`
+(`restore 192 -> DEVICE_BUSY`, `restore 3 -> OK`). `tests.test_python_tools`
+carries 141 tests, 12 of them on this tool, including that the gates go dark
+when the stream dies mid-session and that a mode list which stays empty stops
+before anything is written.
+
+**Cold start, measured by unplugging and re-plugging the unit.** Enumeration is
+clean (`2bc5:0c0b`, new device number, `/dev/video2`–`/dev/video5` for the De
+and RG functions) and the protocol needs no special handling: 4034 returned all
+156 bytes and three modes **on the first read** — the empty-list retry is a
+warm-start artifact after a previous session, not a cold one. The unit reported
+`Speckle Scan` at connect, the write verified 0.4 s later, 20 frames streamed
+first try with none short, and the whole session took about three seconds.
+
+What did *not* survive the power cycle is the picture. Comparing the brightest
+frame of each run as sets of pixels above 100:
+
+| pair | jaccard overlap |
+| --- | --- |
+| warm run 1 vs warm run 2 | 0.979 |
+| cold run vs the run right after it | 0.986 |
+| any warm run vs any cold run | 0.12 |
+
+Within one power cycle the same pixels light up almost exactly; across a power
+cycle only 12% do. The best rigid shift between the two patterns (searched to
+±160 px) recovers only 0.23 overlap, which is what ruled out a pure translation.
+
+**That comparison is void, and it was the scanner's fault.** After it was made,
+it turned out the unit had been nudged before the cable was reconnected. The
+bright pixels are a pattern reflected off whatever is in front of the device, so
+a tilted scanner moves them without the projector changing at all — and a tilt,
+unlike a shift, would defeat a translation search exactly as observed. The
+within-cycle stability (0.98) stands; the cross-cycle difference is unexplained
+and has to be measured again with the unit clamped or marked in place.
+
+What does not depend on where the scanner was pointing: `tools/pika_calibration.py`
+was run before the unplug and again after, and all four property dumps are
+**byte-identical** — 4024, 4026, 4034, and 4027 (the 152-byte depth-to-colour
+calibration) all match by md5. The unit's stored calibration survives a power
+cycle exactly.
+
+---
 
 The fixture work left one claim unproven: the captures showed the vendor app
 reading property 4027's full 152 bytes in one page, but this repo's transport had
@@ -621,8 +709,25 @@ band is really narrower — whatever falls outside it is lost.
   here and nothing from it is wired up.
 - **Format readers are checked against Blender only**, not against Revo Scan,
   Creality or Einstar exports — which is where such readers usually break.
-- **The Pika's ~10 s line-mode startup is still not reproduced.** Watching the
-  capture node passively shows only dark frames, and writing gates before the
-  stream lights the projector with no visible spin-up — so the wait belongs to
-  the work-mode switch the vendor app performs, which this project has never
-  issued. Watching it needs the switch, not a longer stream.
+- **The Pika's ~10 s line-mode startup is still not reproduced, and it is not
+  the projector.** The work-mode switch is issued and verified now
+  (`tools/pika_session.py --mode laser`), and with gates written after it light
+  is on the sensor inside 0.4 s — no spin-up curve anywhere. So the wait belongs
+  to something the vendor app does *after* switching, not to the emitter waking
+  up. What that is remains unmeasured.
+- **The laser-mode picture is sparse, not yet a line.** Gate 3 alone gives
+  1,635 bright pixels over 129 columns and classifies as `dim/unclassified`;
+  adding gate 158 fills the frame instead of sharpening it. Whether the POP 4's
+  line pattern needs a different gate value than 1, an exposure setting, or a
+  pattern upload is the next question.
+- **Whether the projector pattern survives a power cycle is still unknown.** The
+  first attempt at that measurement is void: the unit had been nudged before the
+  cable was reconnected, and the bright pixels are a pattern reflected off the
+  scene, so a tilt moves them on its own. What is established is that within one
+  power cycle the pattern is pixel-stable (0.98 jaccard between runs), and that
+  the unit's stored properties 4024, 4026, 4027 and 4034 read byte-identical
+  across a cycle. Re-running it needs the unit clamped or marked in place — which
+  milestone 3 needs for other reasons anyway, since "a flat target at several
+  measured distances" is meaningless if the device drifts between exposures.
+  Related and still untested: whether the *work mode* itself persists across a
+  power cycle, which needs a run with `--keep-mode` before an unplug.

@@ -1,4 +1,5 @@
 import importlib.util
+import argparse
 import ctypes
 import hashlib
 import json
@@ -2323,6 +2324,481 @@ class PikaXuSelectorProbeTests(unittest.TestCase):
                          [tool["depth_intrinsic"][k] for k in
                           ("fx", "fy", "cx", "cy", "width", "height")])
         self.assertEqual(probe["rgb_distortion"], tool["rgb_distortion"])
+
+
+class PikaWorkModeWriteTests(unittest.TestCase):
+    """The work-mode write: the frame the app sent, and the control it needs.
+
+    The vendor app's SET_STRUCTURE_DATA_V1_1 for "Laser Lines Scan" is in
+    tests/fixtures/pika/laser-mode-writes.pcapng. It is 66 bytes, which is the
+    whole point: it does not fit the 64-byte control every small property frame
+    uses, and the app sends it on selector 1 (wValue 0x0100, wLength 512).
+    """
+
+    CAPTURED_LASER_WRITE = (
+        "474d1d001c00cb00"                  # magic, sizeInHalfWords 29, op 28, id 203
+        "13040000"                          # propertyId 1043
+        "0000"                              # cmdVer 0
+        "0e73d8ce4f934fd38b0e813768728dc3"  # checksum, as 4034 reports it
+        "4c61736572204c696e6573205363616e"  # "Laser Lines Scan"
+        "00000000000000000000000000000000"  # ... NUL-padded to 32
+        "06000000"                          # optionCode 6
+    )
+    LASER = {"name": "Laser Lines Scan", "option_code": 6,
+             "checksum": "0e73d8ce4f934fd38b0e813768728dc3"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.proto = load_module(
+            "probe_pika_protocol", ROOT / "tools" / "probe_pika_protocol.py"
+        )
+
+    def transport(self, selectors):
+        """A real XuTransport with the ioctl replaced, so no device needed."""
+        t = self.proto.XuTransport.__new__(self.proto.XuTransport)
+        t.unit = self.proto.XU_UNIT
+        t.selector = self.proto.XU_SELECTOR
+        t.length = selectors[self.proto.XU_SELECTOR]
+        t.reply_selector = t.reply_length = None
+        t.request_selector = t.request_length = None
+        t.calls = []
+
+        def _xu(query, length, payload=b"", selector=None):
+            sel = t.selector if selector is None else selector
+            t.calls.append((query, length, sel, payload))
+            if query == self.proto.UVC_GET_LEN:
+                if sel not in selectors:
+                    raise OSError(22, "no control at selector %d" % sel)
+                return selectors[sel].to_bytes(2, "little")
+            return b""
+
+        t._xu = _xu
+        return t
+
+    def test_record_is_the_units_own_52_byte_entry(self):
+        record = self.proto.build_work_mode_record(
+            self.LASER["name"], self.LASER["checksum"], self.LASER["option_code"])
+        self.assertEqual(len(record), self.proto.WORK_MODE_RECORD_BYTES)
+        self.assertEqual(record[:16].hex(), self.LASER["checksum"])
+        self.assertEqual(record[16:48].split(b"\x00")[0], b"Laser Lines Scan")
+        self.assertEqual(struct.unpack("<I", record[48:52])[0], 6)
+
+    def test_write_frame_matches_the_capture_byte_for_byte(self):
+        built = self.proto.build_set_work_mode(self.LASER)
+        captured = bytes.fromhex(self.CAPTURED_LASER_WRITE)
+        self.assertEqual(len(built), len(captured))
+        self.assertEqual(struct.unpack("<HHHH", built[:8])[1], 29)
+        # Only the request id is per-session; everything else has to match.
+        self.assertEqual(built[:6], captured[:6])
+        self.assertEqual(built[8:], captured[8:])
+
+    def test_write_frame_does_not_fit_the_narrow_control(self):
+        self.assertGreater(len(self.proto.build_set_work_mode(self.LASER)), 64)
+
+    def test_record_rejects_a_name_that_does_not_fit(self):
+        with self.assertRaises(ValueError):
+            self.proto.build_work_mode_record("x" * 32, self.LASER["checksum"], 6)
+
+    def test_record_rejects_a_checksum_that_is_not_16_bytes(self):
+        with self.assertRaises(ValueError):
+            self.proto.build_work_mode_record("Laser Lines Scan", "0e73", 6)
+
+    def test_set_cur_moves_a_wide_frame_to_the_narrowest_control_that_fits(self):
+        t = self.transport({1: 512, 2: 64, 3: 1024})
+        frame = self.proto.build_set_work_mode(self.LASER)
+        t.set_cur(frame)
+        sets = [c for c in t.calls if c[0] == self.proto.UVC_SET_CUR]
+        self.assertEqual(len(sets), 1)
+        _query, length, selector, payload = sets[0]
+        self.assertEqual((selector, length), (1, 512))
+        self.assertEqual(len(payload), 512)
+        self.assertEqual(payload[:len(frame)], frame)
+        self.assertEqual(payload[len(frame):], b"\x00" * (512 - len(frame)))
+
+    def test_set_cur_stays_on_the_narrow_control_for_small_frames(self):
+        t = self.transport({1: 512, 2: 64, 3: 1024})
+        t.set_cur(self.proto.build_set_property(3, 1))
+        sets = [c for c in t.calls if c[0] == self.proto.UVC_SET_CUR]
+        self.assertEqual([(c[2], c[1]) for c in sets], [(2, 64)])
+
+    def test_set_cur_refuses_a_frame_no_control_can_carry(self):
+        t = self.transport({2: 64})
+        with self.assertRaises(ValueError):
+            t.set_cur(b"\x47" * 66)
+
+    def test_use_wide_request_and_reply_agree_on_the_control(self):
+        t = self.transport({1: 512, 2: 64, 3: 1024})
+        self.assertEqual(t.use_wide_request(66), (1, 512))
+        self.assertEqual(t.use_wide_reply(162), (1, 512))
+        self.assertEqual(t.use_wide_reply(600), (3, 1024))
+
+
+class PikaSessionTests(unittest.TestCase):
+    """tools/pika_session.py against a unit that answers property 1043.
+
+    What is under test is not the happy path but that every way out puts the
+    unit back: normal end, refused write, a read-back that disagrees, Ctrl-C,
+    and the cable coming out. A session tool that cleans up only when it
+    succeeds is exactly the failure the milestone is about.
+    """
+
+    MODES = [
+        {"name": "Laser Lines Scan", "option_code": 6,
+         "checksum": "0e73d8ce4f934fd38b0e813768728dc3"},
+        {"name": "Speckle Scan", "option_code": 6,
+         "checksum": "9ed3475390ade109c9fc1b2a1c71a771"},
+        {"name": "Factory Calibration", "option_code": 6,
+         "checksum": "9c637c5780d64fa572a1e5c2f148184d"},
+    ]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.session = load_module("pika_session", ROOT / "tools" / "pika_session.py")
+
+    class FakeUnit:
+        """Answers opcode 27 (read 1043) and 28 (write 1043) like the unit."""
+
+        def __init__(self, current, write_error=None, blow_on_read=None,
+                     lie_on_read=None, lie_with=None, gone_on_read=None):
+            self.current = dict(current)
+            self.write_error = write_error
+            # Reads of 1043 are numbered from 1: the first is the connect read,
+            # the second the read-back after a write, the third the restore's
+            # confirmation. `blow_on_read` raises there (a signal landing
+            # mid-session), `gone_on_read` answers ENODEV (the cable coming
+            # out), `lie_on_read` answers with a different mode than the unit
+            # was last told (a half-taken switch).
+            self.blow_on_read = blow_on_read
+            self.gone_on_read = gone_on_read
+            self.lie_on_read = lie_on_read
+            self.lie_with = lie_with
+            self.reads = 0
+            self.writes = []
+            self.log = []
+            self.closed = False
+            self.request_selector = self.request_length = None
+
+        def get_len(self, selector=None):
+            return 64
+
+        def use_wide_request(self, nbytes, max_selector=16):
+            self.request_selector, self.request_length = 1, 512
+            return (1, 512)
+
+        def transceive(self, request, retries=3):
+            opcode = struct.unpack("<HHHH", request[:8])[2]
+            if opcode == 27:
+                self.reads += 1
+                if self.blow_on_read == self.reads:
+                    raise PikaSessionTests.session.Interrupted("caught SIGINT")
+                if self.gone_on_read == self.reads:
+                    raise OSError(19, "No such device")
+                mode = self.current
+                if self.lie_on_read == self.reads:
+                    mode = self.lie_with
+                record = (bytes.fromhex(mode["checksum"])
+                          + mode["name"].encode("ascii").ljust(32, b"\x00")
+                          + struct.pack("<I", mode["option_code"]))
+                return {"error": 0, "data": struct.pack("<H", 0) + record}
+            if opcode == 28:
+                if self.write_error:
+                    return {"error": self.write_error, "data": b""}
+                record = request[14:66]
+                name = record[16:48].split(b"\x00")[0].decode("ascii")
+                self.writes.append(name)
+                self.current = {"name": name, "checksum": record[:16].hex(),
+                                "option_code": struct.unpack("<I", record[48:52])[0]}
+                return {"error": 0, "data": b""}
+            return {"error": 0, "data": b""}
+
+        def close(self):
+            self.closed = True
+
+    def listing(self, modes=None):
+        """The read_work_modes() shape this unit answers with."""
+        return {"modes": [dict(m) for m in (modes if modes is not None
+                                           else self.MODES)],
+                "warnings": [], "bytes_read": 156, "complete": True,
+                "cmd_ver": 0, "declared_total": 156, "method": "list",
+                "offset_honored": True, "raw_hex": ""}
+
+    def run_with(self, unit, modes_reader=None, **overrides):
+        """run_session() against `unit`, with the device and the clock faked."""
+        made = []
+        original = (self.session.XuTransport, self.session.read_work_modes,
+                    self.session.time.sleep)
+
+        def factory(node, *args, **kwargs):
+            made.append(unit)
+            return unit
+
+        self.session.XuTransport = factory
+        self.session.read_work_modes = modes_reader or (lambda t: self.listing())
+        self.session.time.sleep = lambda *_: None
+        unit.log = []
+        try:
+            args = argparse.Namespace(node="/dev/video0", mode="laser",
+                                      list_only=False, dry_run=False, capture=0,
+                                      fps=30, skip=8, keep_mode=False,
+                                      settle=self.session.SETTLE_SECONDS,
+                                      lit=None, exposure=0, pgm=None)
+            for key, value in overrides.items():
+                setattr(args, key, value)
+            result = self.session.run_session(args, log=unit.log.append)
+            return result, made[0]
+        finally:
+            (self.session.XuTransport, self.session.read_work_modes,
+             self.session.time.sleep) = original
+
+    def setUp(self):
+        self.speckle = dict(self.MODES[1])
+        self.laser = dict(self.MODES[0])
+
+    def test_resolve_mode_accepts_names_aliases_and_unique_substrings(self):
+        resolve = self.session.resolve_mode
+        self.assertEqual(resolve(self.MODES, "Speckle Scan")["checksum"],
+                         self.speckle["checksum"])
+        self.assertEqual(resolve(self.MODES, "laser")["name"], "Laser Lines Scan")
+        self.assertEqual(resolve(self.MODES, "FACTORY")["name"],
+                         "Factory Calibration")
+        self.assertEqual(resolve(self.MODES, "lines")["name"], "Laser Lines Scan")
+
+    def test_resolve_mode_refuses_ambiguity_and_absence_loudly(self):
+        with self.assertRaises(self.session.SessionError) as ctx:
+            self.session.resolve_mode(self.MODES, "scan")
+        self.assertIn("matches several", str(ctx.exception))
+        with self.assertRaises(self.session.SessionError) as ctx:
+            self.session.resolve_mode(self.MODES, "structured light")
+        self.assertIn("Laser Lines Scan", str(ctx.exception))
+        with self.assertRaises(self.session.SessionError):
+            self.session.resolve_mode([], "laser")
+
+    def test_needs_write_skips_the_redundant_write(self):
+        self.assertFalse(self.session.needs_write({"mode": dict(self.laser)},
+                                                  self.laser))
+        self.assertTrue(self.session.needs_write({"mode": dict(self.speckle)},
+                                                 self.laser))
+        self.assertTrue(self.session.needs_write({"mode": None}, self.laser))
+        self.assertTrue(self.session.needs_write(None, self.laser))
+
+    def test_verify_selection_judges_by_what_the_unit_now_reports(self):
+        ok, _ = self.session.verify_selection({"mode": dict(self.laser)},
+                                              self.laser)
+        self.assertTrue(ok)
+        ok, why = self.session.verify_selection({"mode": dict(self.speckle)},
+                                                self.laser)
+        self.assertFalse(ok)
+        self.assertIn("Speckle Scan", why)
+        ok, _ = self.session.verify_selection({"mode": None}, self.laser)
+        self.assertFalse(ok)
+
+    def test_selecting_laser_writes_the_units_entry_then_puts_it_back(self):
+        unit = self.FakeUnit(self.speckle)
+        result, _ = self.run_with(unit)
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["wrote"])
+        self.assertTrue(result["verified"])
+        self.assertTrue(result["restored"])
+        self.assertEqual(unit.writes, ["Laser Lines Scan", "Speckle Scan"])
+        self.assertEqual(unit.current["checksum"], self.speckle["checksum"])
+        self.assertTrue(unit.closed)
+
+    def test_already_in_the_mode_sends_no_write(self):
+        unit = self.FakeUnit(self.laser)
+        result, _ = self.run_with(unit)
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(result["wrote"])
+        self.assertEqual(unit.writes, [])
+        self.assertTrue(unit.closed)
+
+    def test_busy_unit_is_reported_and_left_alone(self):
+        unit = self.FakeUnit(self.speckle, write_error=0x0003)
+        result, _ = self.run_with(unit)
+        self.assertEqual(result["status"], "device-busy")
+        self.assertFalse(result["wrote"])
+        self.assertEqual(unit.writes, [])
+        self.assertEqual(unit.current["checksum"], self.speckle["checksum"])
+        self.assertTrue(unit.closed)
+
+    def test_a_write_the_unit_did_not_cleanly_take_is_still_undone(self):
+        # The write is accepted but the read-back reports something else: the
+        # mode may have half-taken, so the restore has to run anyway.
+        unit = self.FakeUnit(self.speckle, lie_on_read=2,
+                             lie_with=dict(self.MODES[2]))
+        result, _ = self.run_with(unit)
+        self.assertEqual(result["status"], "not-verified")
+        self.assertTrue(result["wrote"])
+        self.assertFalse(result["verified"])
+        self.assertEqual(unit.writes, ["Laser Lines Scan", "Speckle Scan"])
+        self.assertTrue(unit.closed)
+
+    def test_interrupt_mid_session_still_restores(self):
+        unit = self.FakeUnit(self.speckle, blow_on_read=2)
+        result, _ = self.run_with(unit)
+        self.assertEqual(result["status"], "interrupted")
+        self.assertEqual(unit.writes, ["Laser Lines Scan", "Speckle Scan"])
+        self.assertEqual(unit.current["checksum"], self.speckle["checksum"])
+        self.assertTrue(unit.closed)
+
+    def test_unplugged_unit_is_not_reported_as_a_failed_restore(self):
+        # The cable comes out just after the write. There is no device left to
+        # put back, and saying so is the difference between an honest report
+        # and a scary one.
+        unit = self.FakeUnit(self.speckle, gone_on_read=2)
+        result, _ = self.run_with(unit)
+        self.assertEqual(result["status"], "device-gone")
+        self.assertTrue(result["wrote"])
+        self.assertIsNone(result["restored"])
+        self.assertEqual(unit.writes, ["Laser Lines Scan"])
+        self.assertTrue(unit.closed)
+
+    def test_keep_mode_leaves_the_unit_where_the_run_put_it(self):
+        unit = self.FakeUnit(self.speckle)
+        result, _ = self.run_with(unit, keep_mode=True)
+        self.assertEqual(result["status"], "ok")
+        self.assertIsNone(result["restored"])
+        self.assertEqual(unit.writes, ["Laser Lines Scan"])
+        self.assertEqual(unit.current["checksum"], self.laser["checksum"])
+        self.assertTrue(unit.closed)
+
+    def test_report_names_the_write_the_control_and_the_restore(self):
+        # The report is the tool's product. A run that cannot say which control
+        # the 66-byte frame went out on is not debuggable when a firmware
+        # answers it differently.
+        unit = self.FakeUnit(self.speckle)
+        self.run_with(unit)
+        report = "\n".join(unit.log)
+        self.assertIn("this unit reports 3 work modes", report)
+        self.assertIn("current mode: 'Speckle Scan'", report)
+        self.assertIn("wrote 66 bytes to 1043 on sel1/512 -> OK", report)
+        self.assertIn("after 0.4 s: unit reports 'Laser Lines Scan'", report)
+        self.assertIn("restore: unit reports 'Speckle Scan'", report)
+
+    def test_dry_run_prints_the_frame_and_sends_nothing(self):
+        unit = self.FakeUnit(self.speckle)
+        result, _ = self.run_with(unit, dry_run=True)
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(result["wrote"])
+        self.assertEqual(unit.writes, [])
+        self.assertIn("would write 66 bytes", "\n".join(unit.log))
+        self.assertTrue(unit.closed)
+
+    def test_list_reads_the_modes_and_touches_nothing_else(self):
+        unit = self.FakeUnit(self.speckle)
+        result, _ = self.run_with(unit, list_only=True)
+        self.assertEqual(result["status"], "ok")
+        self.assertIsNone(result["selected"])
+        self.assertEqual(unit.writes, [])
+        self.assertEqual(unit.reads, 0)
+        self.assertTrue(unit.closed)
+
+    def test_empty_mode_list_is_read_again_once_before_anything_is_written(self):
+        # Measured on the bench: a 4034 read straight after another session can
+        # come back with no entries at all while the unit is still settling.
+        # Retrying once, out loud, is what separates that from a unit with no
+        # modes - and the retry happens before any write, so it cannot select
+        # from a half-read list.
+        unit = self.FakeUnit(self.speckle)
+        calls = []
+
+        def reader(_transport):
+            calls.append(1)
+            if len(calls) == 1:
+                return self.listing(modes=[])
+            return self.listing()
+
+        result, _ = self.run_with(unit, modes_reader=reader)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["status"], "ok")
+        # The switch, then the restore of what the unit was found in.
+        self.assertEqual(unit.writes, ["Laser Lines Scan", "Speckle Scan"])
+        self.assertIn("retrying once after 1 s", "\n".join(unit.log))
+
+    def test_mode_list_that_stays_empty_writes_nothing_and_exits_cleanly(self):
+        unit = self.FakeUnit(self.speckle)
+        result, _ = self.run_with(unit,
+                                  modes_reader=lambda t: self.listing(modes=[]))
+        self.assertEqual(result["status"], "mode-list-unreadable")
+        self.assertFalse(result["wrote"])
+        self.assertEqual(unit.writes, [])
+        self.assertIsNone(result["restored"])
+        self.assertTrue(unit.closed)
+        self.assertIn("nothing has been written", "\n".join(unit.log))
+
+    def test_already_current_mode_still_streams_when_capture_is_asked(self):
+        # Found on the bench: a run that skipped the redundant write also
+        # skipped the stream, so the control for "what does this mode look like
+        # on the sensor" could not be taken without switching modes twice.
+        unit = self.FakeUnit(self.speckle)
+        probe = importlib.import_module("probe_pika_protocol")
+        capture_mod = importlib.import_module("pika_capture")
+        nodes = {0: {"capture": "/dev/video2", "metadata": "/dev/video0"}}
+        seen = []
+
+        def streams(pair, fps, frames, skip, log, pgm):
+            seen.append(pair)
+            return {"frames": frames, "kinds": {}, "setup": {},
+                    "brightest_mean": None}
+
+        original = (probe.find_pika_nodes, capture_mod.pick_function,
+                    self.session.stream_evidence)
+        probe.find_pika_nodes = lambda: nodes
+        capture_mod.pick_function = lambda found, want: (0, nodes[0], want)
+        self.session.stream_evidence = streams
+        try:
+            result, _ = self.run_with(unit, mode="speckle", capture=6)
+        finally:
+            (probe.find_pika_nodes, capture_mod.pick_function,
+             self.session.stream_evidence) = original
+        self.assertEqual(unit.writes, [])      # still no redundant write
+        self.assertEqual(len(seen), 1)         # but it did stream
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(result["wrote"])
+        self.assertIsNone(result["restored"])  # nothing was changed to put back
+        self.assertTrue(unit.closed)
+
+    def test_illumination_goes_dark_when_the_stream_dies(self):
+        # "No path leaves a stream or emitter running" is half the milestone.
+        # The gates are put back to dark from the same finally that restores the
+        # mode, so a stream that dies mid-run cannot hand a lit scanner - and a
+        # lit baseline - to the next run.
+        unit = self.FakeUnit(self.speckle)
+        # pika_session puts tools/ on sys.path when it loads, so these are the
+        # same module objects its own lazy `from pika_capture import ...` gets.
+        probe = importlib.import_module("probe_pika_protocol")
+        capture_mod = importlib.import_module("pika_capture")
+        nodes = {0: {"capture": "/dev/video2", "metadata": "/dev/video0"}}
+        lit, dark = [], []
+
+        def illuminate(node, preset, exposure):
+            lit.append((node, preset, exposure))
+            return ("transport", "baseline")
+
+        def dies(*_args):
+            raise OSError(5, "Input/output error")
+
+        original = (probe.find_pika_nodes, capture_mod.pick_function,
+                    capture_mod.illuminate, capture_mod.teardown_illumination,
+                    self.session.stream_evidence)
+        probe.find_pika_nodes = lambda: nodes
+        capture_mod.pick_function = lambda found, want: (0, nodes[0], want)
+        capture_mod.illuminate = illuminate
+        capture_mod.teardown_illumination = lambda *args: dark.append(args)
+        self.session.stream_evidence = dies
+        try:
+            result, _ = self.run_with(unit, capture=6, lit="laser1")
+        finally:
+            (probe.find_pika_nodes, capture_mod.pick_function,
+             capture_mod.illuminate, capture_mod.teardown_illumination,
+             self.session.stream_evidence) = original
+        self.assertEqual(lit, [("/dev/video2", "laser1", 0)])
+        self.assertEqual(dark, [("transport", "baseline")])
+        self.assertEqual(result["status"], "io-error")
+        # The mode still went back: the write, then the restore of the mode the
+        # unit was found in.
+        self.assertEqual(unit.writes, ["Laser Lines Scan", "Speckle Scan"])
+        self.assertTrue(unit.closed)
+        self.assertIn("illumination gates restored to dark", "\n".join(unit.log))
 
 
 if __name__ == "__main__":
