@@ -1604,5 +1604,144 @@ class PikaCalibrationWorkModeRecordTests(unittest.TestCase):
         self.assertIn("52 bytes", warnings[0])
 
 
+class PcapngUsbExtractTests(unittest.TestCase):
+    """Descriptor tree and HP property table out of pcapng_usb_extract.py.
+
+    The capture-reading half runs against real captures in PikaCaptureTests;
+    these cover the decoders, where a wrong field offset would otherwise only
+    show up as a plausible-looking number.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tool = load_module(
+            "pcapng_usb_extract", ROOT / "tools" / "re_probe" /
+            "pcapng_usb_extract.py"
+        )
+
+    def test_vendor_frame_descriptor_keeps_its_u32_default(self):
+        blob = (bytes([26, 0x24, 0x07, 1, 1])
+                + struct.pack("<HH", 1280, 960)
+                + struct.pack("<III", 83333, 0, 0)
+                + struct.pack("<I", 83333) + bytes([13])
+                + struct.pack("<13I", *[83333 + 1000 * i for i in range(13)]))
+        decoded = self.tool._decode_frame(blob)
+        self.assertEqual(decoded["layout"], "vendor-u32-default")
+        self.assertEqual((decoded["width"], decoded["height"]), (1280, 960))
+        self.assertEqual(decoded["default_frame_interval"], 83333)
+        self.assertEqual(len(decoded["intervals"]), 13)
+        self.assertEqual(decoded["intervals"][0], 83333)
+
+    def test_book_frame_descriptor_still_decodes(self):
+        blob = (bytes([23, 0x24, 0x07, 1, 1])
+                + struct.pack("<HH", 640, 480)
+                + struct.pack("<III", 333333, 0, 0)
+                + b"\x03" + bytes([2])
+                + struct.pack("<2I", 333333, 400000))
+        self.assertEqual(len(blob), 31)
+        decoded = self.tool._decode_frame(blob)
+        self.assertEqual(decoded["layout"], "uvc-1.0")
+        self.assertEqual(decoded["default_frame_interval"], 3)
+        self.assertEqual(decoded["intervals"], [333333, 400000])
+
+    def test_unexplained_frame_length_is_not_invented(self):
+        decoded = self.tool._decode_frame(bytes([30, 0x24, 0x07, 1, 0])
+                                          + b"\x00" * 25)
+        self.assertEqual(decoded["layout"], "unknown")
+        self.assertEqual(decoded["intervals"], [])
+
+
+    def test_config_descriptor_walks_interfaces_and_class_specific(self):
+        config = (
+            bytes([9, 2, 0, 0, 3, 1, 1, 0xC0, 250])
+            + bytes([8, 0x0B, 0, 2, 0x0E, 3, 0, 0])
+            + bytes([9, 4, 0, 0, 0, 0x0E, 1, 0, 0])
+            + bytes([5, 0x24, 1, 0, 0x10])
+            + bytes([9, 4, 1, 0, 1, 0x0E, 2, 0, 0])
+            + bytes([15, 0x24, 1, 1, 0x15, 0, 0x81, 0, 3, 0, 0, 0, 1, 0, 4])
+            + bytes([23, 0x24, 4, 1, 1]) + b"Y8  " + b"\x00" * 12 + bytes([8, 1])
+            + bytes([7, 5, 0x81, 2, 0, 4, 0])
+        )
+        config = config[:2] + struct.pack("<H", len(config)) + config[4:]
+        decoded = self.tool.decode_config_descriptor(config)
+        self.assertEqual(decoded["b_num_interfaces"], 3)
+        self.assertEqual(decoded["captured"], len(config))
+        self.assertEqual(decoded["associations"][0]["interface_count"], 2)
+        self.assertEqual([interface["number"] for interface
+                          in decoded["interfaces"]], [0, 1])
+        streaming = decoded["interfaces"][1]
+        self.assertEqual(streaming["subclass"], 2)
+        self.assertEqual(streaming["endpoints"][0]["address"], 0x81)
+        self.assertEqual(streaming["endpoints"][0]["transfer"], "bulk")
+        formats = [block for block in streaming["class_specific"]
+                   if "fourcc" in block]
+        self.assertEqual(formats[0]["fourcc"], "Y8")
+        self.assertEqual(formats[0]["num_frame_descriptors"], 1)
+
+    def test_truncated_config_reports_where_it_stopped(self):
+        blob = bytes([9, 2, 20, 0, 1, 1, 1, 0xC0, 250]) + bytes([9, 4, 0, 0])
+        decoded = self.tool.decode_config_descriptor(blob)
+        self.assertEqual(decoded["truncated_at"], 9)
+
+    def _request(self, opcode, payload):
+        return (struct.pack("<HHHH", self.tool.HP_REQUEST_MAGIC,
+                            len(payload) // 2, opcode, 7) + payload)
+
+    def _reply(self, opcode, data, error=0):
+        return (struct.pack("<HHHHH", self.tool.HP_RESPONSE_MAGIC,
+                            len(data) // 2 + 1, opcode, 7, error) + data)
+
+    def _transactions(self, request_payload, reply_payload):
+        frames, _ = self.tool.decode_hp_frames(request_payload)
+        replies, _ = self.tool.decode_hp_frames(reply_payload)
+        return [
+            {"request_type": 0x21, "selector": 2, "timestamp_us": 1,
+             "frames": frames, "replies": []},
+            # The device's answer comes back on a GET_CUR under a different XU
+            # selector, which is why the table must not filter replies by it.
+            {"request_type": 0xA1, "selector": 3, "timestamp_us": 2,
+             "frames": [], "replies": replies},
+        ]
+
+    def test_set_property_records_value_and_answer(self):
+        table = self.tool.hp_property_table(self._transactions(
+            self._request(2, struct.pack("<Ii", 2026, 1500)),
+            self._reply(2, b"")))
+        entry = table["properties"][2026]
+        self.assertEqual(entry["sets"], 1)
+        self.assertEqual(entry["set_values"], [[1, 1500]])
+        self.assertEqual(table["unanswered"], 0)
+        self.assertEqual(table["errors"], {})
+
+    def test_get_property_range_is_decoded(self):
+        table = self.tool.hp_property_table(self._transactions(
+            self._request(1, struct.pack("<I", 2026)),
+            self._reply(1, struct.pack("<5i", 1000, 3000, 10, 1000, 10))))
+        self.assertEqual(table["properties"][2026]["ranges"],
+                         [[1000, 3000, 10, 1000, 10]])
+
+    def test_error_answer_is_reported_as_an_error(self):
+        table = self.tool.hp_property_table(self._transactions(
+            self._request(2, struct.pack("<Ii", 151, 1)),
+            self._reply(2, b"", error=3)))
+        self.assertEqual(table["errors"], {"set 151": 3})
+        self.assertEqual(table["properties"][151]["ranges"], [])
+
+    def test_structure_read_pages_are_collected_per_property(self):
+        transactions = self._transactions(
+            self._request(29, struct.pack("<I", 4034)),
+            self._reply(29, struct.pack("<HI", 0, 156)))
+        transactions += self._transactions(
+            self._request(30, struct.pack("<III", 4034, 0, 156)),
+            self._reply(30, b"\xab" * 156))
+        table = self.tool.hp_property_table(transactions)
+        entry = table["structures"][4034]
+        self.assertEqual(entry["command_version"], 0)
+        self.assertEqual(entry["declared_size"], 156)
+        self.assertEqual(entry["pages"][0]["offset"], 0)
+        self.assertEqual(entry["pages"][0]["size"], 156)
+        self.assertEqual(len(bytes.fromhex(entry["pages"][0]["data"])), 156)
+
+
 if __name__ == "__main__":
     unittest.main()

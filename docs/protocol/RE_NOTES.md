@@ -316,6 +316,60 @@ the earlier capture of the same session — the same sha256 for all four — whi
 is what "factory-fixed" has to mean before a decoder relies on it. Whether any
 of this holds across units is untested: one unit, one session.
 
+### The descriptor tree is in the same capture, and it is not the book's layout (2026-11-21)
+
+`tools/re_probe/pcapng_usb_extract.py` now decodes the `GET_DESCRIPTOR`
+traffic a usbmon capture already contains (`--descriptors`) and folds the HP
+traffic into a property table (`--protocol`), so the shape of the device and
+the shape of its traffic come out of one file instead of two. What the Pika's
+tree says, read off `/tmp/pika-laser-startup.pcapng` (device 9, `2bc5:0c0b`,
+bcd_device 0x0419, class 239.2.1 - a MIAC composite):
+
+- **Two UVC streaming groups, not one.** The config is 763 bytes and 5
+  interfaces, with two IADs - IF0+2 and IF2+2, both class 14.3.0. IF0 and IF2
+  are the control interfaces (14.1.0), IF1 and IF3 the streaming ones. IF1
+  advertises Y8 and MJPEG on endpoint 0x81, IF3 advertises YUY2, NV21 and
+  MJPEG on endpoint 0x82; every frame descriptor is 1280x960, 13 intervals up
+  to 120 fps on IF1 and 8 intervals up to 60 fps on IF3. IF4 is the HID
+  channel (0x83 in, 0x01 out, interrupt, maxpacket 256). Which group carries
+  the depth stream is not something the descriptors settle; they only say the
+  scanner exposes two.
+- **The frame descriptors are a vendor layout.** The book's `VS_FRAME` fixed
+  part is 23 bytes: `bDefaultFrameInterval` as a u8 at 21, interval count at
+  22. The Pika's are 26: the default interval is a u32 at 21 and the count is
+  the byte at 25. Read with the book's offsets a 13-interval descriptor becomes
+  three intervals plus a bit rate, and the rates printed are plausible - the
+  bad kind of wrong. The decoder tries both readings and keeps the one whose
+  count reproduces `bLength`, so a book-shaped capture still decodes.
+- **The unit the traffic names is the extension unit on IF0.** Every HP frame
+  goes to `wIndex 0x0400` - unit 4 - and unit 4 is the 26-byte 0x24/0x06
+  descriptor, GUID `a15157a5-c5f3-5e4a-8d5a-6854b8fa2716` in byte order: the
+  UVC Processing Unit GUID prefix with a vendor tail. The 0x24/0x0d entries in
+  the streaming interfaces are 6-byte stubs with no GUID, so they are not the
+  channel the traffic is on.
+- **Requests and replies do not share a selector.** Requests are `SET_CUR`
+  (0x21) with `wValue` high byte 2 - 369 of them in this capture. The answers
+  come back on `GET_CUR` (0x81) under selectors 1, 2 and 3, the large
+  structure pages on 3. Pairing a request with a reply from the same
+  transaction, or filtering replies by selector, produces a table with no
+  answers and no error saying so. The join is the u16 request id.
+- **An opcode the probe tool does not name.** 162 requests carry opcode 25,
+  every one answered on selector 3 - 768 bytes each except six that answer
+  512. It is not in `tools/probe_pika_protocol.py`'s list (1, 2, 3, 5, 17, 18,
+  19, 26, 27, 29, 30, 31, 0xFE), and it is not the 6 `READ_RAW_DATA` (18) that
+  carry frame data. What it reads is not established.
+- **Refusals the table makes visible:** `get 240` answers 0x0001 and
+  `set 151` / `set 152` answer 0x0003, while other writes to the same
+  properties in the same session succeed.
+
+The scalar half agrees with what the app is seen doing on the bench: 2026
+reports range 1000,3000,10,1000,10 and is walked 1500 -> 3000 during laser
+start-up, 161 is walked down 20 -> 3, property 3 is toggled 0,1,0,1. Property
+5's five range fields are float32 bit patterns rather than int32 (1195593728 is
+50000.0f); the table prints them raw and says they are raw, because deciding
+which properties are floats is a guess the capture does not settle.
+
+
 ## The vendor's tracking is geometry, on the host; markers are not tracked here (2026-10-31)
 
 Asked whether the POP 4's "built-in AI" could be retrained for tracking.

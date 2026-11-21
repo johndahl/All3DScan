@@ -10,6 +10,38 @@ the application around it.
 
 ---
 
+## 2026-11-21 — One pcapng now gives up both the device tree and the property table
+
+`tools/re_probe/pcapng_usb_extract.py` had only `--summary` and `--xu`. It now
+also has `--descriptors` (the `GET_DESCRIPTOR` control traffic decoded into the
+config tree: interfaces, IADs, endpoints, UVC format and frame blocks) and
+`--protocol` (the HP traffic folded into a property table: per-property
+GET/SET counts, ranges, written values, structure pages, device error codes),
+with `--json` for either and `--vid/--pid` to resolve a device address instead
+of passing `--device`. No second capture was needed: the enumeration is
+already in the same file.
+
+Two traps had to be settled, and both fail quietly:
+
+- **The frame descriptors are not the book's.** The Pika's `VS_FRAME` fixed
+  part is 26 bytes with a u32 default interval at 21 and the interval count at
+  25, not the UVC 1.0 23 bytes with a u8 default at 21 and count at 22. Read
+  the book's way and a 13-interval descriptor becomes three intervals plus a
+  bit rate, printed as plausible frame rates. The decoder keeps whichever
+  reading reproduces `bLength`.
+- **Replies are not on the request's selector.** Requests are `SET_CUR` on
+  selector 2; the answers come back on `GET_CUR` under selectors 1, 2 and 3.
+  Pairing request and reply inside one transaction yields a table with no
+  answers and no complaint. The join is the u16 request id.
+
+Nine tests in `PcapngUsbExtractTests` cover both layouts, a truncated config,
+and request/reply pairing across selectors; the Python suite is 90 tests, OK.
+Findings the new output produced on the Pika are written up in
+[`docs/protocol/RE_NOTES.md`](protocol/RE_NOTES.md) - two UVC streaming groups,
+the extension unit the traffic actually addresses, and an unnamed opcode 25
+carrying 162 large reads.
+
+
 ## 2026-11-21 — Watching the Pika's own startup, and the gates refusing to move mid-stream
 
 The official app spends roughly ten seconds in line mode finding the object
