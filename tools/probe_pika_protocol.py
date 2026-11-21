@@ -297,11 +297,25 @@ libc = ctypes.CDLL(None, use_errno=True)
 
 
 class XuTransport:
-    """Vendor protocol over the UVC XU control on a V4L2 node."""
+    """Vendor protocol over the UVC XU control on a V4L2 node.
 
-    def __init__(self, node):
+    Requests go out on `selector` (2 by default, negotiated length 64). The
+    device's XU unit also implements selector 3, whose negotiated length is
+    1024 - see `use_wide_reply`. Replies come back on whichever selector is
+    read, truncated to that control's length, so a structure bigger than 64
+    bytes is only fully readable when the reply is taken off a wide enough
+    control. Reading it off selector 2 does not fail; it silently returns the
+    first 54 payload bytes.
+    """
+
+    def __init__(self, node, unit=XU_UNIT, selector=XU_SELECTOR):
         self.fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
+        self.unit = unit
+        self.selector = selector
         self.length = None
+        #: Set by use_wide_reply(); None keeps replies on the request selector.
+        self.reply_selector = None
+        self.reply_length = None
 
     def close(self):
         try:
@@ -309,24 +323,57 @@ class XuTransport:
         except OSError:
             pass
 
-    def _xu(self, query, length, payload=b''):
+    def _xu(self, query, length, payload=b'', selector=None):
         buf = ctypes.create_string_buffer(max(length, 1))
         if payload:
             ctypes.memmove(buf, payload, min(length, len(payload)))
-        arg = XuStruct(XU_UNIT, XU_SELECTOR, query, length, ctypes.addressof(buf))
+        arg = XuStruct(self.unit, self.selector if selector is None else selector,
+                       query, length, ctypes.addressof(buf))
         ret = libc.ioctl(self.fd, ctypes.c_ulong(UVCIOC_CTRL_QUERY), ctypes.byref(arg))
         if ret < 0:
             errno = ctypes.get_errno()
             raise OSError(errno, os.strerror(errno))
         return buf.raw[:length]
 
-    def get_len(self):
-        self.length = int.from_bytes(self._xu(UVC_GET_LEN, 2), 'little')
-        return self.length
+    def get_len(self, selector=None):
+        """Negotiated transfer length of one control on this unit."""
+        length = int.from_bytes(
+            self._xu(UVC_GET_LEN, 2, selector=self.selector
+                     if selector is None else selector), 'little')
+        if selector is None or selector == self.selector:
+            self.length = length
+        return length
+
+    def use_wide_reply(self, min_payload_bytes, max_selector=16):
+        """Point replies at the narrowest control that can carry the payload.
+
+        The XU unit's descriptor declares which selectors exist (`bmControls`),
+        and each answers GET_LEN with its own transfer size. Picking the
+        smallest that fits rather than the largest keeps the transfer as close
+        to what the device expects as it can be.
+
+        Returns (selector, length) or None when no control is wide enough - in
+        which case replies stay where they were and the caller has to page.
+        """
+        best = None
+        for candidate in range(1, max_selector + 1):
+            try:
+                length = self.get_len(candidate)
+            except OSError:
+                continue        # the driver has no control at this selector
+            if length >= min_payload_bytes and (best is None or length < best[1]):
+                best = (candidate, length)
+        if best is None:
+            return None
+        self.reply_selector, self.reply_length = best
+        return best
 
     def get_cur(self, length=None):
-        length = length or self.length or self.get_len()
-        return self._xu(UVC_GET_CUR, length)
+        if self.reply_selector is not None:
+            return self._xu(UVC_GET_CUR, length or self.reply_length
+                            or self.get_len(self.reply_selector),
+                            selector=self.reply_selector)
+        return self._xu(UVC_GET_CUR, length or self.length or self.get_len())
 
     def set_cur(self, payload):
         length = self.length or self.get_len()

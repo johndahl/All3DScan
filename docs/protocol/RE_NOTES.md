@@ -221,7 +221,7 @@ Pika: it is recognised and named, and `gui_python/scanners.py` correctly keeps
 it out of `DRIVABLE`. The next milestone is the pattern sequence and a depth
 decoder, not more projector work and not more capture plumbing.
 
-### Reading the calibration back (2026-11-21): paging is per-property, and one property will not give up the whole structure
+### Reading the calibration back (2026-11-21): the paging that works is a big enough control IN, not the offset field
 
 `tools/pika_calibration.py` reads the factory calibration off the device. It is
 read-only: the only opcodes it puts on the bus are 3, 17, 18, 26, 27, 28, 29,
@@ -251,25 +251,109 @@ INIT opening a session means FINISH has to run even when the reply is too
 short to use or a READ dies mid-property; leaving a session open hands state to
 whatever touches the scanner next.
 
-**Paging is per-property, and 4027 lies about it.** Measured on the bench
-unit (interface 2, `xulength=64`, so the reader asks for 54 bytes per READ):
+**Paging is per-property, and the offset field is not what pages it.** Measured
+on the bench unit (interface 2, `xulength=64`, so our reader asks for 54 bytes
+per READ — the middle column is the reader as it stood before the selector fix
+below):
 
-| property | INIT declares | what came back |
+| property | INIT declares | what our reader got | what the app got |
+| --- | --- | --- | --- |
+| 4026 `OB_RAW_DATA_DEPTH_CALIB_PARAM` | 28 B | whole, one page | whole, one page |
+| 4034 `OB_RAW_DATA_DEPTH_ALG_MODE_LIST` | 156 B | whole, three pages of 54 + 54 + 48, offset honoured | whole, **one** page |
+| 4027 `OB_RAW_DATA_ALIGN_CALIB_PARAM` | 152 B | 54 B only — the offset is read but ignored, and every READ returns the bytes already served at offset 0 | whole, **one** page |
+
+The middle column is what `tools/pika_calibration.py` recorded on 2026-11-21 and
+what the earlier version of these notes called a device bug. It is not one. The
+right-hand column is what the Creality app did in the same captures, and across
+both 120 s captures it never once sent a `READ_STRUCTURE_DATA` with a nonzero
+offset: every READ asks for the property's whole declared size
+(`4024:22, 4026:28, 4027:152, 4034:156, 4035:224`), and the answer arrives on a
+**1024-byte control IN**, not the 64-byte one our transport uses. The two paths
+differ in two fields and nothing else:
+
+| | our `XuTransport` | the app |
 | --- | --- | --- |
-| 4026 `OB_RAW_DATA_DEPTH_CALIB_PARAM` | 28 B | whole, one page, offset honoured |
-| 4034 `OB_RAW_DATA_DEPTH_ALG_MODE_LIST` | 156 B | whole, three pages of 54 + 54 + 48, offset honoured |
-| 4027 `OB_RAW_DATA_ALIGN_CALIB_PARAM` | 152 B | 54 B only — the offset is read but ignored, and every READ returns the bytes already served at offset 0 |
+| `bmRequestType` | `0xa1` | `0xa1` |
+| `bRequest` | `0x81` | `0x81` |
+| `wValue` | `0x0200` (selector 2) | **`0x0300` (selector 3)** |
+| `wIndex` | `0x0400` (unit 4, if 0) | `0x0400` (unit 4, if 0) |
+| `wLength` | 64 | **1024** |
 
-4027 is the one that holds the camera intrinsics and the DE→RGB transform, so
-this is the blocker. The reader compares each page against the page already
-served at offset 0 and stops when they match, rather than concatenating repeats
-into a full-length blob: the dump records `complete=False` with the 54
-reachable bytes and says so. Fabricating 152 bytes out of a 54-byte reply is
-how a decoder ends up with a transform assembled from copies of the intrinsics.
+The XU node therefore exposes a second selector on the same unit that answers
+with the whole structure: the reply frame is `RBM` (`52 42 4d`) rather than the
+`GM` the request carries, and the 4027 answer opens `64 30 bb 44` = 1497.5122,
+the depth `fx`, with all 152 bytes following it in the same transfer. The device
+answers all 152 bytes of 4027 in one page when it is asked that way.
 
-**Layouts, and what this unit reports** (bytes captured to `prop_*.bin` and
-decoded by `tools/pika_calibration.py`; these are the values off one unit, not
-a spec):
+**The descriptor says selector 3 is a real control, not an undocumented trick.**
+The `VC_EXTENSION_UNIT` for unit 4 in the same capture is 26 bytes:
+
+```
+1a 24 06 04 a15157a5 c5f3 5e4a 8d5a6854b8fa2716 03 01 02 01 07 00
+```
+
+`bNumControls = 3`, `bNrInPins = 1` (source id 2, the processing unit),
+`bControlSize = 1`, `bmControls = 0x07` — bits 0, 1 and 2 set, so selectors 1, 2
+and 3 are all implemented on that GUID. `tools/probe_pika_protocol.py` hardcodes
+`XU_SELECTOR = 2`, and `get_len()` therefore reports the length of *selector 2's*
+control (64). `GET_LEN` on the others answers 512 for selector 1 and 1024 for
+selector 3 (measured 2026-11-21, `pika_xu_selector_probe.py`).
+
+That reframes the whole 54-byte paging story: it is not a device limit and not a
+kernel limit, it is the wrong control being opened. `uvcvideo` registers XU
+controls from `bmControls`, so selector 3 is reachable through the same
+`UVCIOC_CTRL_QUERY` path the tool already uses — it was a constant and a
+`GET_LEN` change, not a move to libusb.
+
+**Confirmed on the bench unit 2026-11-21, through this repo's own ioctl.**
+`tools/re_probe/pika_xu_selector_probe.py` asks `GET_LEN` on each selector of
+unit 4 and then reads 4027 with the reply taken on each one in turn:
+
+| reply taken on | `GET_LEN` | 4027 bytes back |
+| --- | --- | --- |
+| selector 1 | 512 | **152 — whole** |
+| selector 2 | 64 | 54 |
+| selector 3 | 1024 | **152 — whole** |
+| selectors 4-6 | `no such control` | — |
+
+Requests still go out on selector 2 in every row; only the reply path changes,
+and the answer is truncated to whichever control it is read from. Selectors 4-6
+failing outright matches `bmControls = 0x07`. The 152 bytes read this way are
+byte-identical to the 152 in the capture fixture, so the capture and the live
+device agree by two independent routes.
+
+So the thing that was unreachable was a limit of our own read path, and the
+"offset is ignored" behaviour is what happens when a READ asks for more than the
+transfer can carry: the device serves the front of the structure and stops. Two
+consequences, both checked against the fixture
+`tests/fixtures/pika/laser-structure-reads.pcapng` and now against the device:
+
+- The 98 bytes the earlier notes recorded as unreachable — the DE→RGB rotation,
+  translation and both distortion vectors — are readable, and they decode: the
+  rotation is orthonormal to 2.6e-8 (`det = 1.0000000057`), and the translation
+  is (−19.3226, 0.1099, −1.6649) mm, 19.39 mm in all.
+- Paging by offset is not the mechanism, so do not build a reader around it. The
+  mechanism is a control IN big enough for the whole structure.
+  `tools/pika_calibration.py` now calls `XuTransport.use_wide_reply()` before it
+  pages: it takes the narrowest control that fits the declared size, which on
+  this unit is selector 1 at 512 bytes. 4027 comes back 152/152 in one READ and
+  4034 comes back 156/156 in one READ where it used to take three. `MAX_CHUNK =
+  54` is now only the fallback granularity for a unit with no wide control, and
+  the old "GET_CUR above 64 answers ENOBUFS" note is a statement about selector
+  2 alone — asking a 512 or 1024 byte control answers fine.
+
+Fabricating 152 bytes out of a 54-byte reply is still exactly the wrong thing to
+do, and the reader still refuses to: with the reply stuck on a narrow control it
+records `complete=False` with the 54 reachable bytes and says so. That guard
+stays; what changed is that the bytes turn out to be reachable by asking
+differently.
+
+**Layouts, and what this unit reports** (the bytes below are from the captures,
+decoded by `tools/re_probe/pika_fixture_extract.py` into
+`tests/fixtures/pika/manifest.json`; `tools/pika_calibration.py` decodes the same
+layouts off the live device and gets the identical values for 4026, 4027 and
+4034 — `test_the_captured_structure_and_the_live_bytes_decode_identically` fails
+if they ever diverge. These are the values off one unit, not a spec):
 
 - **4026 — `OBDepthCalibrationParam`, 28 B**: `depthMode:u32`, then
   `baseline, z0, focalPix, unit, dispOffset:f32`, then `invalidDisp:i32`.
@@ -278,16 +362,22 @@ a spec):
   neither is cosmetic: `z0 == 0` means the SDK's disparity→depth equation
   (`zpd = z0`, G2AlgParamManager) gets no absolute scale from this field, and
   the negative baseline's sign convention is not established.
-- **4027 — `OBCameraParam_Internal_V0`, 152 B declared, 54 reachable**: each
-  camera block is `fx, fy, cx, cy:f32` then `width, height:u16` — 20 B — depth
-  first, then rgb, then distortion (8 f32 each) and the transform (rot 9 f32,
-  trans 3 f32). From the reachable 54: depth fx = fy = 1497.5122,
-  cx = 518.15686, cy = 487.48758, 1280×960; rgb fx = 1485.0537,
-  fy = 1485.6195, cx = 639.39404, cy = 479.35278, 1280×960. The rotation,
-  translation and both distortion vectors — the last 98 bytes — are what the
-  offset bug hides. Two things corroborate the offsets: depth `fx` is exactly
-  4026's `focalPix`, and the depth intrinsic is for 1280×960, which is the
-  `De` capture format the frames arrive in.
+- **4027 — `OBCameraParam_Internal_V0`, 152 B, all of it**: each camera block is
+  `fx, fy, cx, cy:f32` then `width, height:u16` — 20 B — depth first, then rgb,
+  then distortion (8 f32 each) and the transform (rot 9 f32, trans 3 f32).
+  Depth fx = fy = 1497.5122, cx = 518.15686, cy = 487.48758, 1280×960; rgb
+  fx = 1485.0537, fy = 1485.6195, cx = 639.39404, cy = 479.35278, 1280×960.
+  Depth distortion is all eight zeros; rgb is
+  (0.123681, −0.815437, 1.021677, 0, 0, 0, 0.000175, −0.000112) — k1, k2, k3
+  with p1/p2 unused, which is the shape a rational model takes, and the decoder
+  accepts it without warning. The transform is the rotation above with
+  trans (−19.3226, 0.1099, −1.6649) mm. Two things corroborate the offsets:
+  depth `fx` is exactly 4026's `focalPix`, and the depth intrinsic is for
+  1280×960, which is the `De` capture format the frames arrive in. A third
+  corroborates the transform's position: a 19.4 mm DE→RGB baseline is the right
+  order of magnitude for this body, and a rotation that close to identity says
+  the two cameras are nearly parallel, which is what a structured-light unit
+  this size would have to be.
 - **4034 — 3 × `OBDepthWorkMode_Internal`, 52 B each**: `checksum:u8[16]`,
   `name:char[32]`, `optionCode:u32`. This unit: "Laser Lines Scan",
   "Speckle Scan", "Factory Calibration" — all optionCode 6.
@@ -303,18 +393,32 @@ real bytes and are findings, not noise: `z0 == 0` and a negative baseline.
 Each property is read twice by default and the hashes compared — a repeat that
 comes back empty is reported as uncomparable, not as agreement.
 
-**Still not settled:** how to reach the remaining 98 bytes of 4027. The
-candidate neighbours were probed read-only on 2026-11-21 — 4036
-`IMU_CALIB_PARAM`, 4037 `DE_IR_RECTIFY_PARAMS`, 4041
+**What that leaves open.** The 98 bytes are no longer missing, so the question
+is no longer where they hide — the adjacent ids really are refused
+(4036 `IMU_CALIB_PARAM`, 4037 `DE_IR_RECTIFY_PARAMS`, 4041
 `DEVICE_EXTENSION_INFORMATION`, 4045–4047 `DUAL_CAMERA_PARAMS_0..2`, 4049
-`OPENNI_DEPTH_PROCESSOR_PARAM` — and this firmware refuses every one of them,
-both the INIT (29) and the single-shot (3) route, with `INVALID_REQUEST`. So
-the transform is not hiding under an adjacent id; what is left is a different
-`cmdVer` in the INIT, a property id outside this list, or the HID interface.
-Re-reading the four that do answer, twice each, gave byte-identical content to
-the earlier capture of the same session — the same sha256 for all four — which
-is what "factory-fixed" has to mean before a decoder relies on it. Whether any
-of this holds across units is untested: one unit, one session.
+`OPENNI_DEPTH_PROCESSOR_PARAM`, all `INVALID_REQUEST` on both the INIT (29) and
+the single-shot (3) route, probed read-only on 2026-11-21). The 152-byte read is
+now a capability of our driver, not just a reading of the app's traffic:
+`tools/pika_calibration.py` asks for it the way the app does and gets all 152
+bytes back off the live unit.
+
+What is still open is scope, not access. Re-reading each property twice in one
+run gives byte-identical content, and the live values equal the ones carved out
+of the app's traffic for 4026, 4027 and 4034 — that is what "factory-fixed" has
+to mean before a decoder relies on it. Whether any of it holds across units is
+untested: one unit, one session.
+
+**The evidence is in the repository now.** `tools/re_probe/pika_fixture_extract.py
+--set` carves the control transfers these claims rest on out of the gigabyte
+captures into `tests/fixtures/pika/` — five pcapng files totalling 515 kB, still
+readable by `pcapng_usb_extract.py` unchanged, with a `manifest.json` holding
+each one's sha256 and the facts read back out of the written file rather than
+copied from its source. `tests/test_python_tools.py`
+(`PikaFixtureEvidenceTests`) asserts the mode-write checksums, the opcode-25
+page map, the 4026 values and both its warnings, and that 4027 answers 152 bytes
+in one page when asked with a 1024-byte control IN. Without those, every number
+above could only be checked on the machine that captured it.
 
 ### The descriptor tree is in the same capture, and it is not the book's layout (2026-11-21)
 

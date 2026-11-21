@@ -1,5 +1,6 @@
 import importlib.util
 import ctypes
+import hashlib
 import json
 import os
 import struct
@@ -937,22 +938,64 @@ class PikaCalibrationReadTests(unittest.TestCase):
         "1c71a771537065636b6c65205363616e00000000000000000000000000000000"
         "00000000060000009c637c5780d64fa572a1e5c2f148184d466163746f727920"
         "43616c6962726174696f6e0000000000000000000000000006000000")
+    # The same property 4027 read whole, off a control wide enough for it.
+    # Captured 2026-11-21 through this repo's own transport with the reply
+    # taken on the 512-byte selector; its first 54 bytes are CAMERA_PARAM, so
+    # the older constant is a prefix of this, not a different reading.
+    CAMERA_PARAM_FULL = bytes.fromhex(
+        "6430bb446430bb440a8a014469bef3430005c003b8a1b944d3b3b94438d91f44"
+        "28adef430005c003000000000000000000000000000000000000000000000000"
+        "00000000000000007c4cfd3d78c050bf4fc6823f000000000000000000000000"
+        "2d393739575deab834ff7f3f9923a13b211daeb96635a1bbbafd7f3fb64ddcbb"
+        "24c69c39bb5adc3b84fe7f3fb0949ac1c8ffe03d1d1ad5bf")
+    #: What the measured XU unit negotiates per control selector (GET_LEN).
+    MEASURED_SELECTORS = {1: 512, 2: 64, 3: 1024}
 
     class FakeDevice:
-        """Answers the read opcodes the way the measured Pika does: 4034
-        honours the offset field, 4027 hands back its first chunk however the
-        offset reads, and every reply is padded out to the 64-byte transfer."""
+        """Answers the read opcodes the way the measured Pika does.
 
-        def __init__(self, blobs, paging, refused=(), sizes=None):
+        `selectors` models the XU unit's control selectors and the transfer
+        length each negotiates; the measured unit has {1: 512, 2: 64, 3: 1024}
+        and requests go out on 2. A reply is truncated to whichever control it
+        is read from, which is the whole reason 4027 looked 54 bytes long: the
+        first version of the tool read every reply off the 64-byte control.
+        Defaulting to {2: 64} leaves the paging fallback as the only route, so
+        the paging tests exercise paging.
+
+        4034 honours the READ offset field, 4027 hands back its first chunk
+        however the offset reads, and every reply is padded to the transfer."""
+
+        def __init__(self, blobs, paging, refused=(), sizes=None, selectors=None):
             self.blobs = dict(blobs)
             self.paging = set(paging)
             self.refused = set(refused)
             # What INIT declares the structure to be, which is not the amount
-            # this fixture can actually serve: 4027 declares its full 152-byte
-            # OBCameraParam_Internal_V0 while only its first 54 bytes come back.
+            # this fixture can actually serve through the narrow control.
             self.sizes = dict(sizes or {})
+            self.selectors = dict(selectors or {2: 64})
+            self.reply_selector = None
+            self.reply_length = None
             self.sent = []
             self.closed = False
+
+        @property
+        def reply_capacity(self):
+            """Payload bytes one reply can carry on the active control."""
+            return (self.reply_length if self.reply_length else 64) - 10
+
+        def use_wide_reply(self, min_payload_bytes, max_selector=16):
+            """Mirror of XuTransport.use_wide_reply against `selectors`."""
+            best = None
+            for selector, length in self.selectors.items():
+                if selector > max_selector:
+                    continue
+                if length >= min_payload_bytes and (
+                        best is None or length < best[1]):
+                    best = (selector, length)
+            if best is None:
+                return None
+            self.reply_selector, self.reply_length = best
+            return best
 
         def transceive(self, request, retries=3):
             _magic, _size, opcode, req = struct.unpack("<HHHH", request[:8])
@@ -979,13 +1022,19 @@ class PikaCalibrationReadTests(unittest.TestCase):
                 return self._reply(opcode, req, 0, self.blobs[args[0]])
             return self._reply(opcode, req, 0, b"")
 
-        @staticmethod
-        def _reply(opcode, req, err, payload):
+        def _reply(self, opcode, req, err, payload):
             # sizeInHalfWords counts the errorCode plus the payload; the buffer
-            # is then padded out to the negotiated transfer length.
+            # is then padded out to the negotiated transfer length. The device
+            # answers the declared size however much it actually hands over, so
+            # `declared` is the request's size argument clamped to nothing - the
+            # truncation shows up in `data`, not in the declaration.
+            capacity = self.reply_capacity
+            declared = len(payload)
+            payload = payload[:capacity]
             size_hw = (2 + len(payload)) // 2
-            return {"error": err, "declared": size_hw * 2 - 2, "data": payload,
-                    "payload": payload + b"\x00" * (54 - len(payload))}
+            return {"error": err, "declared": max(declared, size_hw * 2 - 2),
+                    "data": payload,
+                    "payload": payload + b"\x00" * (capacity - len(payload))}
 
         def close(self):
             self.closed = True
@@ -996,12 +1045,22 @@ class PikaCalibrationReadTests(unittest.TestCase):
             "pika_calibration", ROOT / "tools" / "pika_calibration.py"
         )
 
-    def device(self, refused=()):
+    def device(self, refused=(), selectors=None):
         return self.FakeDevice(
             blobs={4026: self.DEPTH_CALIB, 4027: self.CAMERA_PARAM,
                    4034: self.WORK_MODES},
             paging={4026, 4034}, refused=refused,
-            sizes={4027: 152})
+            sizes={4027: 152},
+            selectors=selectors or {2: 64})
+
+    def wide_device(self, refused=()):
+        """The measured unit: three selectors, replies taken off a wide one."""
+        return self.FakeDevice(
+            blobs={4026: self.DEPTH_CALIB, 4027: self.CAMERA_PARAM_FULL,
+                   4034: self.WORK_MODES},
+            paging={4026, 4034}, refused=refused,
+            sizes={4027: 152},
+            selectors=self.MEASURED_SELECTORS)
 
     def test_reads_are_read_only(self):
         # The SDK's write opcodes can rewrite factory calibration, so the tool
@@ -1020,7 +1079,9 @@ class PikaCalibrationReadTests(unittest.TestCase):
 
     def test_paged_read_reassembles_a_structure_over_the_transfer_cap(self):
         # 156 declared bytes against a 64-byte transfer: the only way to get
-        # them is the offset field, and this device honours it for 4034.
+        # them is the offset field, and this device honours it for 4034. This
+        # is the fallback path - with a wide control available the tool does
+        # not page at all, which the selector tests below cover.
         r = self.cal.read_structure_list(self.device(), 4034)
         self.assertEqual(r["data"], self.WORK_MODES)
         self.assertTrue(r["complete"])
@@ -1028,7 +1089,30 @@ class PikaCalibrationReadTests(unittest.TestCase):
         self.assertEqual([p["bytes"] for p in r["pages"]], [54, 54, 48])
         self.assertEqual([p["offset"] for p in r["pages"]], [0, 54, 108])
         self.assertEqual(r["pages"][-1]["declared"], 48)
+        self.assertIsNone(r["reply_selector"])
+        self.assertEqual(
+            r["warnings"],
+            ["no XU control on this unit carries 156 bytes, so 4034 is read "
+             "paged at 54 bytes per page"])
+
+    def test_a_wide_control_is_used_instead_of_paging(self):
+        # The measured unit negotiates 512 and 1024 byte controls besides the
+        # 64-byte request control. Asked for 152 declared bytes, the tool takes
+        # the reply off the narrowest control that fits and gets the whole
+        # structure in one READ - which is what the vendor app does and what
+        # the live device confirms on 2026-11-21.
+        dev = self.wide_device()
+        r = self.cal.read_structure_list(dev, 4027)
+        self.assertEqual(r["data"], self.CAMERA_PARAM_FULL)
+        self.assertEqual(len(r["data"]), 152)
+        self.assertTrue(r["complete"])
+        self.assertEqual(len(r["pages"]), 1)
+        self.assertEqual(r["pages"][0]["bytes"], 152)
+        self.assertEqual(r["reply_selector"], 1)     # 512: narrowest that fits
+        self.assertEqual(r["reply_length"], 512)
         self.assertEqual(r["warnings"], [])
+        # One READ only: it never fell back to paging the offset field.
+        self.assertEqual([op for op, _ in dev.sent if op == 30], [30])
 
     def test_a_property_that_ignores_the_offset_is_reported_not_repeated(self):
         # Measured: 4027 declares 152 bytes but answers with the same first
@@ -1040,6 +1124,26 @@ class PikaCalibrationReadTests(unittest.TestCase):
         self.assertFalse(r["offset_honored"])
         self.assertEqual(len(r["data"]), 54)
         self.assertTrue(any("ignores the offset" in w for w in r["warnings"]))
+
+    def test_wide_reply_picks_the_narrowest_control_that_fits(self):
+        dev = self.wide_device()
+        self.assertEqual(dev.use_wide_reply(162), (1, 512))
+        dev = self.wide_device()
+        self.assertEqual(dev.use_wide_reply(600), (3, 1024))
+        dev = self.wide_device()
+        self.assertIsNone(dev.use_wide_reply(2000))
+        # Unsuccessful probing must not move the reply off the request control.
+        self.assertIsNone(dev.reply_selector)
+
+    def test_full_read_reaches_fields_the_truncated_one_cannot(self):
+        # The rgb intrinsics sit past byte 54, so the truncated read could not
+        # have produced them. Decoding the whole structure does, and the values
+        # are the ones the live device answers with.
+        full = self.cal.decode(4027, self.CAMERA_PARAM_FULL)[0]
+        self.assertIn("rgb_intrinsic", full)
+        self.assertAlmostEqual(full["rgb_intrinsic"]["fx"], 1485.05371, places=4)
+        self.assertAlmostEqual(full["rgb_intrinsic"]["cx"], 639.39404, places=4)
+        self.assertEqual(self.CAMERA_PARAM, self.CAMERA_PARAM_FULL[:54])
 
     def test_read_session_is_finished_even_when_the_reads_fail(self):
         dev = self.device(refused=(30,))
@@ -1057,12 +1161,14 @@ class PikaCalibrationReadTests(unittest.TestCase):
         self.assertEqual(r["data"], self.DEPTH_CALIB)
 
     def test_dump_repeats_that_agree_leave_no_warning(self):
-        results = self.cal.dump(self.device(), [(4034, "OB_RAW_DATA_DEPTH_ALG_MODE_LIST",
-                                                 "OBDepthWorkMode_Internal[]")],
+        results = self.cal.dump(self.wide_device(),
+                                [(4034, "OB_RAW_DATA_DEPTH_ALG_MODE_LIST",
+                                  "OBDepthWorkMode_Internal[]")],
                                 repeat=2)
         entry = results[0]
         self.assertEqual(bytes.fromhex(entry["raw_hex"]), self.WORK_MODES)
         self.assertEqual(entry["bytes_read"], 156)
+        self.assertEqual(entry["reply_selector"], 1)
         self.assertEqual(len(set(entry["repeat_hashes"])), 1)
         self.assertEqual(entry["warnings"], [])
 
@@ -1929,6 +2035,294 @@ class PcapngSessionTimelineTests(unittest.TestCase):
              "data": self._bulk_record(1_000_000, 0x81, b"\x00", device=3)}])
         self.assertEqual(self.tool.stream_activity("unused.pcapng", device=9),
                          [])
+
+
+class PikaFixtureEvidenceTests(unittest.TestCase):
+    """The bench findings, reproduced from fixtures that are in the repository.
+
+    The captures they were found in are gigabytes and gitignored, so without
+    these the notes in docs/protocol/RE_NOTES.md could only be checked on the
+    machine that made them. tools/re_probe/pika_fixture_extract.py carves the
+    control transfers each finding rests out into tests/fixtures/pika/, and
+    these read them back with the same decoders the notes' tables came from.
+    """
+
+    FIXTURES = ROOT / "tests" / "fixtures" / "pika"
+    MAX_FIXTURE_BYTES = 6 * 1024 * 1024
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tool = load_module(
+            "pcapng_usb_extract", ROOT / "tools" / "re_probe" /
+            "pcapng_usb_extract.py"
+        )
+        manifest = cls.FIXTURES / "manifest.json"
+        if not manifest.exists():
+            raise AssertionError(
+                "%s is missing; rebuild the fixtures with "
+                "python3 tools/re_probe/pika_fixture_extract.py "
+                "captures/<capture>.pcapng --set --prefix <name>" % manifest)
+        cls.manifest = json.loads(manifest.read_text())
+
+    def fixture(self, name):
+        """A manifest record, checked against the file it describes."""
+        record = self.manifest["fixtures"][name]
+        path = self.FIXTURES / name
+        self.assertTrue(path.exists(), "%s is missing" % path)
+        self.assertEqual(record["bytes"], path.stat().st_size,
+                         "%s changed since the manifest was written" % name)
+        self.assertEqual(
+            record["sha256"],
+            hashlib.sha256(path.read_bytes()).hexdigest(),
+            "%s is not the file the manifest describes" % name)
+        self.assertLess(record["bytes"], self.MAX_FIXTURE_BYTES,
+                        "%s is too big to be a fixture" % name)
+        return record
+
+    def transactions(self, name):
+        return self.tool.xu_transactions(str(self.FIXTURES / name))
+
+    def test_every_fixture_is_what_the_manifest_says_it_is(self):
+        self.assertTrue(self.manifest["fixtures"], "no fixtures recorded")
+        for name in sorted(self.manifest["fixtures"]):
+            self.fixture(name)
+
+    def test_the_laser_mode_write_is_the_one_the_notes_quote(self):
+        record = self.fixture("laser-mode-writes.pcapng")
+        self.assertEqual(len(record["matched_elapsed_s"]), 1)
+        self.assertAlmostEqual(record["matched_elapsed_s"][0], 55.048,
+                               places=3)
+        writes = record["facts"]["work_mode_writes"]
+        self.assertEqual(len(writes), 1)
+        write = writes[0]
+        self.assertEqual(write["name"], "Laser Lines Scan")
+        self.assertEqual(write["checksum"],
+                         "0e73d8ce4f934fd38b0e813768728dc3")
+        self.assertEqual(write["option_code"], 6)
+        self.assertIsNotNone(write["answered_ms"])
+        self.assertLess(write["answered_ms"], 10.0)
+
+    def test_the_speckle_session_writes_another_mode_and_no_opcode_25(self):
+        record = self.fixture("speckle-mode-writes.pcapng")
+        writes = record["facts"]["work_mode_writes"]
+        self.assertTrue(writes)
+        for write in writes:
+            self.assertEqual(write["name"], "Speckle Scan")
+            self.assertEqual(write["checksum"],
+                             "9ed3475390ade109c9fc1b2a1c71a771")
+        # The selection found nothing to carve: that session issues opcode 25
+        # zero times, which is the comparison the notes are built on.
+        self.assertNotIn("speckle-param-store.pcapng",
+                         self.manifest["fixtures"])
+        opcodes = set()
+        for tx in self.transactions("speckle-mode-writes.pcapng"):
+            opcodes |= {frame["opcode"] for frame in tx["frames"]}
+        self.assertNotIn(25, opcodes)
+
+
+    def test_opcode_25_pages_are_addresses_in_three_contiguous_ranges(self):
+        store = self.fixture("laser-param-store.pcapng")["facts"]["param_store"]
+        self.assertEqual(store["requests"], 162)
+        self.assertEqual(store["distinct_addresses"], 151)
+        self.assertEqual(store["sorted_runs"], [
+            {"start": "0x400", "end": "0xc400", "pages": 65},
+            {"start": "0x14000", "end": "0x18000", "pages": 22},
+            {"start": "0x1e000", "end": "0x2a000", "pages": 64},
+        ])
+        self.assertEqual(store["reply_sizes"], {"768": 156, "512": 6})
+        self.assertEqual(store["zero_pages"], 111)
+        # 51 of the 162 requests carry content and 50 distinct payloads: the
+        # extra request is the second pass over the 0x14000 block, which came
+        # back byte-identical.
+        self.assertEqual(store["content_pages"], 51)
+        self.assertEqual(store["content_payloads_distinct"], 50)
+        self.assertEqual(store["errors"], {})
+
+    def test_the_store_carries_names_at_fixed_page_offsets(self):
+        names = set(self.fixture("laser-param-store.pcapng")["facts"]
+                    ["param_store"]["names"])
+        for expected in ("0x400+76:spot_mode", "0x14000+76:LAS_L_SCAN_CE",
+                         "0x400+129:3.0.23", "0x400+138:B2608221623"):
+            self.assertIn(expected, names)
+
+    def test_the_depth_calibration_comes_back_whole_with_both_warnings(self):
+        depth = self.fixture("laser-structure-reads.pcapng")["facts"] \
+            ["structures"]["4026"]
+        self.assertEqual(depth["declared_size"], 28)
+        self.assertTrue(depth["pages"])
+        for page in depth["pages"]:
+            self.assertEqual((page["offset"], page["returned"]), (0, 28))
+        values = depth["decoded"]
+        self.assertEqual(values["depth_mode"], 1)
+        self.assertAlmostEqual(values["baseline_mm"], -67.9075, places=4)
+        self.assertAlmostEqual(values["focal_pix"], 1497.5122, places=4)
+        self.assertEqual(values["z0"], 0.0)
+        self.assertEqual(values["disp_offset"], 250.0)
+        self.assertEqual(values["invalid_disp"], 0)
+        self.assertEqual(len(depth["warnings"]), 2)
+
+    def test_the_align_structure_answers_in_one_page_of_152_bytes(self):
+        """The 98 bytes the paging path lost are here, and how they were asked.
+
+        The notes recorded 4027 as returning 54 B with the offset ignored. That
+        was measured through a 64-byte XU buffer. The app asks for the whole
+        structure in one READ and reads the answer on a 1024-byte GET_CUR, and
+        the transform and distortion vectors - the bytes the offset bug hid -
+        come back with it.
+        """
+        align = self.fixture("laser-structure-reads.pcapng")["facts"] \
+            ["structures"]["4027"]
+        self.assertEqual(align["declared_size"], 152)
+        self.assertTrue(align["pages"])
+        for page in align["pages"]:
+            self.assertEqual((page["offset"], page["returned"]), (0, 152))
+        self.assertIn("transform", align["decoded"])
+        self.assertEqual(len(align["decoded"]["transform"]["rot"]), 9)
+        self.assertEqual(len(align["decoded"]["rgb_distortion"]), 8)
+        self.assertNotIn("warnings", align)
+
+        asked = set()
+        answers = set()
+        for tx in self.transactions("laser-structure-reads.pcapng"):
+            for frame in tx["frames"]:
+                summary = self.tool._hp_frame_summary(frame)
+                if (summary["opcode"] == 30
+                        and summary.get("property_id") == 4027):
+                    asked.add((summary["offset"], summary["size"]))
+            if tx["request_type"] == 0xa1 and tx["selector"] == 3:
+                answers.add(tx["length"])
+        self.assertEqual(asked, {(0, 152)})
+        self.assertEqual(answers, {1024})
+
+    def test_the_captured_structure_and_the_live_bytes_decode_identically(self):
+        """The capture and a live read of the same unit are the same structure.
+
+        `PikaCalibrationReadTests.CAMERA_PARAM_FULL` was taken off the bench
+        unit through this repo's own ioctl with the reply on a wide control.
+        The fixture came out of the vendor app's traffic in a gitignored
+        capture. If these decodes ever stop matching, one of the two has moved
+        and the notes' calibration tables are built on sand.
+        """
+        cal = load_module("pika_calibration", ROOT / "tools" / "pika_calibration.py")
+        align = self.fixture("laser-structure-reads.pcapng")["facts"] \
+            ["structures"]["4027"]
+        live = cal.decode(4027, PikaCalibrationReadTests.CAMERA_PARAM_FULL)[0]
+        self.assertEqual(align["decoded"], live)
+        modes = self.fixture("laser-structure-reads.pcapng")["facts"] \
+            ["structures"]["4034"]
+        self.assertEqual(
+            [m["name"] for m in modes["decoded"]],
+            ["Laser Lines Scan", "Speckle Scan", "Factory Calibration"])
+        self.assertEqual(
+            modes["decoded"],
+            cal.decode(4034, PikaCalibrationReadTests.WORK_MODES)[0])
+
+
+class PikaXuSelectorProbeTests(unittest.TestCase):
+    """tools/re_probe/pika_xu_selector_probe.py against a fake that answers
+    GET_LEN per selector and truncates replies to the control they are read
+    from. The live run of that tool is what settled the 4027 question; this
+    keeps its logic checkable without a scanner attached."""
+
+    SELECTORS = {1: 512, 2: 64, 3: 1024}
+
+    class FakeRawXu:
+        def __init__(self, selectors, blob):
+            self.selectors = dict(selectors)
+            self.blob = blob
+            self.pending = None
+            self.reads = []
+
+        def get_len(self, unit, selector):
+            if selector not in self.selectors:
+                raise OSError(22, "No such control at this selector")
+            return self.selectors[selector]
+
+        def query(self, unit, selector, request, length, payload=b""):
+            if request == 0x81:      # UVC_GET_CUR
+                answer = self.pending or b""
+                self.pending = None
+                # The device answers the declared size; the ioctl hands back a
+                # buffer no bigger than the control the reply was read from, so
+                # a wide answer taken off a narrow control arrives cut short.
+                frame = self._frame(30, answer)
+                frame += b"\x00" * max(0, length - len(frame))
+                return frame[:length]
+            opcode = struct.unpack("<H", payload[4:6])[0]
+            if opcode == 30:
+                prop, offset, size = struct.unpack("<III", payload[8:20])
+                self.reads.append((prop, offset, size))
+                self.pending = self.blob[:size]
+            return b""
+
+        @staticmethod
+        def _frame(opcode, payload):
+            size_hw = (2 + len(payload)) // 2
+            return (struct.pack("<HHHHH", 0x4252, size_hw, opcode, 1, 0)
+                    + payload)
+
+        def close(self):
+            pass
+
+    @classmethod
+    def setUpClass(cls):
+        cls.probe = load_module(
+            "pika_xu_selector_probe",
+            ROOT / "tools" / "re_probe" / "pika_xu_selector_probe.py"
+        )
+        cls.cal = load_module("pika_calibration", ROOT / "tools" / "pika_calibration.py")
+
+    def fake(self, blob):
+        return self.FakeRawXu(self.SELECTORS, blob)
+
+    def test_scan_reports_each_selectors_length_and_skips_absent_ones(self):
+        # bmControls 0x07 says selectors 1, 2 and 3 exist; the scan must find
+        # exactly those and record the rest as absent rather than as zero.
+        found = self.probe.scan_selectors(self.fake(b""), 4, 6)
+        self.assertEqual({k: v for k, v in found.items() if v is not None},
+                         self.SELECTORS)
+        self.assertIsNone(found[4])
+        self.assertIsNone(found[5])
+        self.assertIsNone(found[6])
+
+    def test_reply_path_decides_how_much_of_the_structure_arrives(self):
+        blob = PikaCalibrationReadTests.CAMERA_PARAM_FULL
+        # Reading the reply off the 64-byte control is the mistake that made
+        # 4027 look 54 bytes long; the same request off a wide control gives
+        # all 152. The request itself is identical in both cases.
+        narrow = self.probe.read_structure(self.fake(blob), 4, 2, 2, 64, 4027, 152)
+        self.assertEqual(narrow["bytes"], 54)
+        self.assertEqual(narrow["error"], 0)
+
+        wide = self.probe.read_structure(self.fake(blob), 4, 2, 3, 1024, 4027, 152)
+        self.assertEqual(wide["bytes"], 152)
+        self.assertEqual(wide["data"], blob)
+        self.assertEqual(wide["declared"], 152)
+
+    def test_decode_refuses_a_partial_structure(self):
+        blob = PikaCalibrationReadTests.CAMERA_PARAM_FULL
+        self.assertIsNone(self.probe.decode_camera_param(blob[:54]))
+        full = self.probe.decode_camera_param(blob)
+        self.assertAlmostEqual(full["depth_intrinsic"][0], 1497.51221, places=4)
+        self.assertAlmostEqual(full["rgb_intrinsic"][0], 1485.05371, places=4)
+        self.assertAlmostEqual(full["transform_trans_mm"][0], -19.3226, places=4)
+        # A rotation matrix must stay orthonormal; a wrong field layout would
+        # put floats from elsewhere in these slots and break this hard.
+        self.assertLess(full["max_off_identity"], 1e-5)
+
+    def test_probe_agrees_with_the_calibration_reader_on_the_same_bytes(self):
+        # Two decoders, one structure: the probe's field offsets must match the
+        # tool that writes the calibration manifest, or the probe would be
+        # reporting numbers no other part of the repo can reproduce.
+        blob = PikaCalibrationReadTests.CAMERA_PARAM_FULL
+        probe = self.probe.decode_camera_param(blob)
+        tool = self.cal.decode(4027, blob)[0]
+        self.assertEqual(probe["transform_trans_mm"],
+                         list(tool["transform"]["trans_mm"]))
+        self.assertEqual(probe["depth_intrinsic"],
+                         [tool["depth_intrinsic"][k] for k in
+                          ("fx", "fy", "cx", "cy", "width", "height")])
+        self.assertEqual(probe["rgb_distortion"], tool["rgb_distortion"])
 
 
 if __name__ == "__main__":

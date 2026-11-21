@@ -76,17 +76,19 @@ python3 tools/re_probe/pcapng_usb_extract.py captures/pika-laser-startup.pcapng 
 
 ## Milestones
 
-- [ ] **1. Evidence and baselines** — baselines are recorded above; still to do:
-      move the captures out of `/tmp`, and cut small fixtures so the decoder
-      tests do not depend on gigabyte files.
+- [x] **1. Evidence and baselines** — baselines recorded above, captures moved
+      out of `/tmp` into `captures/`, and the fixtures the decoder tests need are
+      in `tests/fixtures/pika/`. Cutting them exposed a wrong finding: see
+      "Corrections the fixtures forced" below.
 - [ ] **2. Reliable laser-mode session** — mode discovery, select with streams
       stopped, pattern actually on the sensor, clean shutdown from every exit
       path including unplug.
 - [ ] **3. Data and timing model** — controlled scenes, which streams and
       metadata matter, lit/ambient exposure relation, record and replay.
-- [ ] **4. Calibration for reconstruction** — resolve `z0 = 0` and the 98
-      unreachable bytes of 4027, or define external calibration; validate
-      against measured targets.
+- [ ] **4. Calibration for reconstruction** — the 4027 access question is closed:
+      our own transport reads all 152 bytes in one READ by taking the reply off a
+      wide-enough XU control (see below). What remains here is `z0 = 0` and
+      validation against measured targets, or external calibration.
 - [ ] **5. Laser depth offline** — first proof point: one correct Pika depth
       frame, with invalid observations rejected.
 - [ ] **6. Native Pika sensor backend** — C++ sensor plus the Rust/Python frame
@@ -99,10 +101,9 @@ python3 tools/re_probe/pcapng_usb_extract.py captures/pika-laser-startup.pcapng 
 
 ## Next action
 
-Milestone 1: copy both captures to durable storage outside `/tmp`, then extract
-fixtures — a handful of laser-mode frames, the decoded transaction list around
-the mode-selection write at t+55.048, and the opcode-25 page map — into a
-directory the tests can read.
+Milestone 2: a reliable laser-mode session. Mode discovery, select with the
+streams stopped, the pattern actually reaching the sensor, and a clean shutdown
+on every exit path including unplug.
 
 ## Things that have already bitten, so they get checked
 
@@ -122,8 +123,54 @@ directory the tests can read.
 - **Selector names.** Terminal and processing-unit selectors share numbers;
   `uvc_selector_name()` namespaces them, so do not read a raw selector number
   as if it were unique.
-- **Property 4027** declares 152 bytes and returns the same first 54 at every
-  offset. Do not conclude the rest is zeros.
+- **Property 4027** declares 152 bytes, and a reader that takes the reply off
+  the 64-byte XU control gets the same first 54 at every offset. Do not conclude
+  the rest is zeros, and do not conclude it is unreachable either: the answer is
+  which control the reply is read from. See the correction below.
+
+## Corrections the fixtures forced (milestone 1)
+
+Cutting the fixtures was supposed to pin down what was already known. It changed
+two things, and both were things being relied on.
+
+- **The 4027 "offset bug" was our own read path, not the device.** Across both
+  full captures the app never sends a `READ_STRUCTURE_DATA` with a nonzero
+  offset; every READ asks for the property's whole declared size, and the answer
+  comes back on a wide control IN. All 152 bytes of 4027 are there, and they
+  decode cleanly — orthonormal rotation, a 19.39 mm DE→RGB translation.
+  `MAX_CHUNK = 54` and the "GET_CUR above 64 answers ENOBUFS" note in
+  `tools/pika_calibration.py` were both about selector 2 only.
+- **...and the capture's claim now holds off our own ioctl.** Running
+  `tools/re_probe/pika_xu_selector_probe.py` on the bench unit: `GET_LEN` answers
+  512 for selector 1, 64 for selector 2, 1024 for selector 3, and nothing for 4-6
+  — matching the descriptor's `bmControls = 0x07`. Reading 4027 with the reply on
+  selector 2 gives 54 bytes; on selector 1 or 3 it gives all 152, and those 152
+  decode to exactly the values in the capture fixture. `XuTransport.use_wide_reply()`
+  now picks the narrowest control that fits, and `pika_calibration.py` uses it:
+  4027 reads 152/152 and 4034 reads 156/156, both in a single READ where 4034 used
+  to take three pages. Paging survives only as the fallback for a unit with no
+  wide control.
+- **Selecting fixture traffic by usbmon `urb_id` is wrong, and was wrong in the
+  first version of the extractor.** `urb_id` is a kernel pointer and gets reused:
+  asking for "every record with these ids" pulled 2021 records for 28
+  transactions, most of them from elsewhere in the 120 s, and the fixture looked
+  plausible while containing traffic from the wrong part of the session. The
+  extractor now keys on the packet blocks each transaction was built from. Any
+  future carving has to do the same.
+
+Also confirmed rather than changed: the mode-write checksums
+(`0e73d8ce…` laser at t+55.048, `9ed34753…` speckle), the opcode-25 page map
+(162 requests, 151 distinct addresses, three contiguous ranges
+`0x400–0xc400`, `0x14000–0x18000`, `0x1e000–0x2a000`, 111 zero pages, 51 with
+content, 50 distinct payloads), and that the speckle session issues opcode 25
+zero times.
+
+The Python tools suite is now **114 run, 0 failed, 2 skipped** (baseline 99) —
+the 15 added are 8 fixture evidence tests and 7 that pin the selector finding
+(4 on `pika_xu_selector_probe.py`, 3 on the wide-reply read path). One of the
+fixture tests compares the capture's decoded 4027/4034 against the same
+structures read live off the unit, so the two independent routes to those bytes
+cannot drift apart silently. Everything else in the baseline table is unchanged.
 
 ## Blockers
 

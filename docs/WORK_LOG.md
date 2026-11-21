@@ -10,6 +10,79 @@ the application around it.
 
 ---
 
+## 2026-11-21 — The 4027 ceiling turns out to be a control width, and the calibration comes off our own ioctl
+
+The fixture work left one claim unproven: the captures showed the vendor app
+reading property 4027's full 152 bytes in one page, but this repo's transport had
+only ever got 54, and the note in `tools/pika_calibration.py` said a `GET_CUR`
+above 64 bytes answers `ENOBUFS`. `tools/re_probe/pika_xu_selector_probe.py`
+settles it read-only. `GET_LEN` on unit 4 answers **512 for selector 1, 64 for
+selector 2, 1024 for selector 3**, and nothing for 4–6 — exactly what the
+descriptor's `bmControls = 0x07` implies. Reading 4027 with the reply on selector
+2 gives 54 bytes; on selector 1 or 3 it gives **all 152**, and those 152 decode to
+the same rotation and the same (−19.3226, 0.1099, −1.6649) mm translation the
+capture fixture carries. The `ENOBUFS` note was a measurement of one control, not
+of the device.
+
+`XuTransport.use_wide_reply()` now picks the narrowest control that fits the
+reply, and `tools/pika_calibration.py` uses it before it tries paging: **4027
+reads 152/152 and 4034 reads 156/156, each in a single READ** where 4034 used to
+take three pages. Paging stays as the fallback for a unit with no wide control,
+and a short read is still reported as a partial rather than decoded as if whole.
+
+The read-only sweep of the neighbouring ids found nothing new reachable: 4036,
+4037, 4041, 4045–4047 and 4049 all answer `INVALID_REQUEST` on both the INIT (29)
+and single-shot (3) route, so the ids in the app's `SET` table really are
+write-only or absent.
+
+`tools/re_probe/pika_xu_selector_probe.py` is deliberately not a cleaned-up
+library module: it is a bench instrument, and its value is that it prints what the
+device said. The conclusions it produced are what got folded into the transport
+and the tests. The suite goes 106 → **114**, all passing (2 skipped), including a
+test that decodes the capture fixture and the live bytes for 4027/4034 and fails
+if the two ever disagree.
+
+---
+
+`tools/re_probe/pika_fixture_extract.py` carves the control traffic the protocol
+notes rest on out of the two gigabyte captures into `tests/fixtures/pika/` —
+five pcapng files totalling 515 kB, still readable by `pcapng_usb_extract.py`
+unchanged — plus a `manifest.json` whose facts are read back out of the written
+fixture rather than copied from its source. `PikaFixtureEvidenceTests` in
+`tests/test_python_tools.py` (7 tests) asserts the mode-write checksums, the
+opcode-25 page map, the 4026 values and both of its warnings, and that 4027
+answers 152 bytes in one page. The Python tools suite goes 99 → 106, all
+passing (2 skipped, as before).
+
+Cutting them corrected a finding rather than confirming one. The notes had
+recorded property 4027 as declaring 152 bytes and returning the same first 54 at
+every offset — a device bug hiding the DE→RGB extrinsics. Across both full
+captures the app never sends a `READ_STRUCTURE_DATA` with a nonzero offset: every
+READ asks for the property's whole declared size, and the answer is read on a
+1024-byte control IN on selector 3, not the 64-byte GET_CUR on selector 2 our
+transport uses. All 152 bytes are there and they decode cleanly — rotation
+orthonormal to 2.6e-8, `det = 1.0000000057`, translation
+(−19.3226, 0.1099, −1.6649) mm, 19.39 mm; depth distortion all zeros, rgb
+(0.123681, −0.815437, 1.021677, 0, 0, 0, 0.000175, −0.000112). The 54-byte wall
+was `MAX_CHUNK = 54` in `tools/pika_calibration.py` and the ENOBUFS note beside
+it, both measured on selector 2 and never re-tested on selector 3. The reader's
+refusal to fabricate the missing 98 bytes stays — it was the right response to
+the evidence available — but the bytes were reachable by asking differently, and
+what is still unproven is whether our own ioctl is allowed to ask that way.
+
+The first version of the extractor was wrong in a way worth recording: it selected
+fixture traffic by usbmon `urb_id`, which is a kernel pointer and gets reused, so
+"every record with these ids" pulled 2021 records for 28 transactions — a fixture
+that looked plausible and contained traffic from elsewhere in the 120 s. It now
+keys on the packet blocks each transaction was built from, and joins requests to
+replies by request-id within one second.
+
+Captures are in `captures/` (gitignored, 2.2 GB) instead of `/tmp`. The fixtures
+are read with `pcapng_usb_extract.py` exactly as it already stood — no change to
+it was needed, which is the point of carving rather than re-serialising.
+
+---
+
 ## 2026-11-21 — A plan for actually scanning with the Pika, and the baselines it starts from
 
 `plan.md` and `progress.md` at the repository root now hold the route from

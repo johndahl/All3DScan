@@ -1,0 +1,1107 @@
+{
+ "fixtures": {
+  "laser-mode-writes.pcapng": {
+   "bytes": 129544,
+   "facts": {
+    "control_transactions": 491,
+    "param_store": {
+     "content_pages": 1,
+     "content_payloads_distinct": 1,
+     "distinct_addresses": 11,
+     "errors": {},
+     "names": [
+      "0x14000+76:LAS_L_SCAN_CE",
+      "0x14000+292:;G}?NS"
+     ],
+     "reply_sizes": {
+      "512": 1,
+      "768": 10
+     },
+     "requests": 11,
+     "runs": [
+      {
+       "end": "0x16000",
+       "pages": 11,
+       "start": "0x14000"
+      }
+     ],
+     "sorted_runs": [
+      {
+       "end": "0x16000",
+       "pages": 11,
+       "start": "0x14000"
+      }
+     ],
+     "zero_pages": 10
+    },
+    "structures": {
+     "1039": {
+      "command_version": 1,
+      "declared_size": null,
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 258,
+        "size": 256
+       }
+      ],
+      "warnings": [
+       "no decoder: the declared size does not pin a known layout"
+      ]
+     },
+     "1043": {
+      "command_version": 0,
+      "declared_size": null,
+      "pages": [],
+      "warnings": [
+       "no bytes to decode"
+      ]
+     },
+     "4024": {
+      "command_version": 0,
+      "declared_size": 22,
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 22,
+        "size": 22
+       },
+       {
+        "offset": 0,
+        "returned": 22,
+        "size": 22
+       }
+      ],
+      "warnings": [
+       "no decoder: the declared size does not pin a known layout"
+      ]
+     },
+     "4026": {
+      "command_version": 1,
+      "declared_size": 28,
+      "decoded": {
+       "baseline_mm": -67.90750885009766,
+       "depth_mode": 1,
+       "disp_offset": 250.0,
+       "focal_pix": 1497.51220703125,
+       "invalid_disp": 0,
+       "unit_mm": 1.0,
+       "z0": 0.0
+      },
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 28,
+        "size": 28
+       },
+       {
+        "offset": 0,
+        "returned": 28,
+        "size": 28
+       }
+      ],
+      "warnings": [
+       "z0 is 0: the SDK builds its disparity->depth equation from zpd = z0 (G2AlgParamManager), so this field carries no absolute scale. The baseline/focal pair is not a working depth equation on its own.",
+       "baseline is negative; the sign convention on this firmware is not established"
+      ]
+     },
+     "4027": {
+      "command_version": 0,
+      "declared_size": 152,
+      "decoded": {
+       "depth_distortion": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+       ],
+       "depth_intrinsic": {
+        "cx": 518.1568603515625,
+        "cy": 487.4875793457031,
+        "fx": 1497.51220703125,
+        "fy": 1497.51220703125,
+        "height": 960,
+        "width": 1280
+       },
+       "rgb_distortion": [
+        0.12368103861808777,
+        -0.815436840057373,
+        1.0216768980026245,
+        0.0,
+        0.0,
+        0.0,
+        0.00017473539628554136,
+        -0.00011175375402672216
+       ],
+       "rgb_intrinsic": {
+        "cx": 639.39404296875,
+        "cy": 479.352783203125,
+        "fx": 1485.0537109375,
+        "fy": 1485.6195068359375,
+        "height": 960,
+        "width": 1280
+       },
+       "transform": {
+        "rot": [
+         0.9999878406524658,
+         0.004917573649436235,
+         -0.00033209568937309086,
+         -0.004919695667922497,
+         0.9999653100967407,
+         -0.0067231310531497,
+         0.00029902264941483736,
+         0.006724683102220297,
+         0.9999773502349854
+        ],
+        "trans_mm": [
+         -19.322601318359375,
+         0.10986286401748657,
+         -1.664859414100647
+        ]
+       }
+      },
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 152,
+        "size": 152
+       }
+      ]
+     },
+     "4034": {
+      "command_version": 0,
+      "declared_size": 156,
+      "decoded": [
+       {
+        "checksum": "0e73d8ce4f934fd38b0e813768728dc3",
+        "name": "Laser Lines Scan",
+        "option_code": 6
+       },
+       {
+        "checksum": "9ed3475390ade109c9fc1b2a1c71a771",
+        "name": "Speckle Scan",
+        "option_code": 6
+       },
+       {
+        "checksum": "9c637c5780d64fa572a1e5c2f148184d",
+        "name": "Factory Calibration",
+        "option_code": 6
+       }
+      ],
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 156,
+        "size": 156
+       }
+      ]
+     },
+     "4035": {
+      "command_version": 0,
+      "declared_size": 224,
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 224,
+        "size": 224
+       }
+      ],
+      "warnings": [
+       "no decoder: the declared size does not pin a known layout"
+      ]
+     },
+     "4037": {
+      "command_version": null,
+      "declared_size": null,
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 242,
+        "size": 240
+       }
+      ],
+      "warnings": [
+       "no decoder: the declared size does not pin a known layout"
+      ]
+     }
+    },
+    "work_mode_writes": [
+     {
+      "answered_ms": 4.042,
+      "checksum": "0e73d8ce4f934fd38b0e813768728dc3",
+      "elapsed_s": 0.052499,
+      "name": "Laser Lines Scan",
+      "option_code": 6
+     }
+    ]
+   },
+   "matched_elapsed_s": [
+    55.048363
+   ],
+   "packets": 982,
+   "selection": {
+    "around_s": 2.0,
+    "opcodes": [
+     28
+    ],
+    "properties": [],
+    "window_s": null
+   },
+   "sha256": "0d5c410e1907f64a3edd5d207e818d42f7df574ae2492a10dd90c6dc566c8153",
+   "source": "captures/pika-laser-startup.pcapng",
+   "source_sha256": "046cd519746803ad0787b71af297564ceb4ed0757271cadb73eb95355ee4f279",
+   "transactions": 491
+  },
+  "laser-param-store.pcapng": {
+   "bytes": 238676,
+   "facts": {
+    "control_transactions": 324,
+    "param_store": {
+     "content_pages": 51,
+     "content_payloads_distinct": 50,
+     "distinct_addresses": 151,
+     "errors": {},
+     "names": [
+      "0x14000+76:LAS_L_SCAN_CE",
+      "0x14000+292:;G}?NS",
+      "0x400+76:spot_mode",
+      "0x400+129:3.0.23",
+      "0x400+138:B2608221623",
+      "0x400+206:8221623",
+      "0x400+239:D+*!DD.",
+      "0x400+469:=>Xq%>",
+      "0xa00+206:< %n>'",
+      "0xa00+613:B>*V(>$",
+      "0xd00+346:.U>90=:",
+      "0xd00+560:<f$K=w8",
+      "0xd00+655:k;DId=",
+      "0x1000+484:=MqI>]",
+      "0x1300+133:K[A;at",
+      "0x1300+448:>fu[=C",
+      "0x1300+543:{<`*#=",
+      "0x1600+214:>*LU>@v%>~",
+      "0x1600+577:S>=~$=_C",
+      "0x1600+609:J<z9^>",
+      "0x1600+620:>h=7qB:avn<",
+      "0x1900+257:k;_5?=",
+      "0x1900+358:=sl >BG",
+      "0x2200+453:rclose_mode",
+      "0x2200+507:3.0.23",
+      "0x2200+517:2608221623",
+      "0x2200+584:8221623",
+      "0x2500+147:!>KVF=",
+      "0x2500+507:!=peZ>",
+      "0x2800+119:z;TCX=yQ",
+      "0x2b00+254:Wt>:[S=",
+      "0x2b00+729:d:DX.<",
+      "0x2e00+92:iL=3`t",
+      "0x2e00+197:b>3QR:",
+      "0x3100+92:4$=l4[>",
+      "0x3400+302:@kCOLOR",
+      "0x3700+320::Br?:;,",
+      "0x3a00+332:<shm>u",
+      "0x3a00+691:;>Z~a>,",
+      "0x8400+76:LAS_L_SCAN_CE",
+      "0x1e000+76:spot_mode",
+      "0x1e600+644:=>Xq%>",
+      "0x1e900+509:< %n>'",
+      "0x1e900+716:B>*V(>&",
+      "0x1ef00+383:>Nyw=z",
+      "0x1f200+43:=MqI>]",
+      "0x1f800+135:<f$K=w8",
+      "0x1f800+190:k;DId=",
+      "0x1f800+403:<FJM:{",
+      "0x1f800+683:=K[A;at",
+      "0x1fb00+126:{<`*#=",
+      "0x1fe00+704:S>=~$=7qB:avn<",
+      "0x1fe00+745:=./.=f",
+      "0x20100+144:k;_5?=",
+      "0x20100+205:=sl >BG",
+      "0x20700+197:>*LU>@v%>",
+      "0x20700+392:J<z9^>",
+      "0x20d00+605:rclose_mode",
+      "0x21000+170:!=peZ>",
+      "0x21000+226:+<U)%6",
+      "0x21000+350:z;TCX=yQ",
+      "0x21300+45:Wt>:[S=",
+      "0x21600+434:!>KVF=",
+      "0x21f00+112:d:DX.<",
+      "0x21f00+571:4$=l4[>",
+      "0x22500+627:iL=3`t",
+      "0x22e00+519::Br?:;,",
+      "0x23100+330:;>Z~a>,",
+      "0x23700+595:<shm>u",
+      "0x14000+76:LAS_L_SCAN_CE",
+      "0x14000+292:;G}?NS"
+     ],
+     "reply_sizes": {
+      "512": 6,
+      "768": 156
+     },
+     "requests": 162,
+     "runs": [
+      {
+       "end": "0x16000",
+       "pages": 11,
+       "start": "0x14000"
+      },
+      {
+       "end": "0xa400",
+       "pages": 54,
+       "start": "0x400"
+      },
+      {
+       "end": "0x2a000",
+       "pages": 64,
+       "start": "0x1e000"
+      },
+      {
+       "end": "0x18000",
+       "pages": 11,
+       "start": "0x16000"
+      },
+      {
+       "end": "0xc400",
+       "pages": 11,
+       "start": "0xa400"
+      },
+      {
+       "end": "0x16000",
+       "pages": 11,
+       "start": "0x14000"
+      }
+     ],
+     "sorted_runs": [
+      {
+       "end": "0xc400",
+       "pages": 65,
+       "start": "0x400"
+      },
+      {
+       "end": "0x18000",
+       "pages": 22,
+       "start": "0x14000"
+      },
+      {
+       "end": "0x2a000",
+       "pages": 64,
+       "start": "0x1e000"
+      }
+     ],
+     "zero_pages": 111
+    }
+   },
+   "matched_elapsed_s": [
+    38.71961,
+    38.726165,
+    38.733342,
+    38.741017,
+    38.748784,
+    38.757233,
+    38.764877,
+    38.771693,
+    38.780137,
+    38.786381,
+    38.792886,
+    38.800665,
+    38.806954,
+    38.813432,
+    38.820803,
+    38.827533,
+    38.834137,
+    38.840867,
+    38.847434,
+    38.853761,
+    38.859848,
+    38.866041,
+    38.872341,
+    38.878613,
+    38.885118,
+    38.891451,
+    38.89845,
+    38.904599,
+    38.911262,
+    38.917846,
+    38.924914,
+    38.931942,
+    38.938838,
+    38.944839,
+    38.951994,
+    38.958985,
+    38.965147,
+    38.971919,
+    38.978074,
+    38.98467,
+    38.991429,
+    38.997919,
+    39.005496,
+    39.011999,
+    39.018233,
+    39.024463,
+    39.031234,
+    39.037805,
+    39.044628,
+    39.052053,
+    39.058575,
+    39.065758,
+    39.072204,
+    39.079102,
+    39.091103,
+    39.097314,
+    39.103468,
+    39.10973,
+    39.116071,
+    39.122881,
+    39.130021,
+    39.136356,
+    39.14311,
+    39.149554,
+    39.156331,
+    39.163604,
+    39.170486,
+    39.178067,
+    39.184548,
+    39.19106,
+    39.197495,
+    39.203512,
+    39.209599,
+    39.216265,
+    39.2233,
+    39.230099,
+    39.236785,
+    39.244249,
+    39.250728,
+    39.257585,
+    39.264181,
+    39.271546,
+    39.277779,
+    39.284593,
+    39.291136,
+    39.298246,
+    39.305174,
+    39.312527,
+    39.319599,
+    39.326368,
+    39.333329,
+    39.340301,
+    39.347201,
+    39.353934,
+    39.360511,
+    39.367439,
+    39.373882,
+    39.382586,
+    39.389384,
+    39.395852,
+    39.402837,
+    39.41002,
+    39.416665,
+    39.423065,
+    39.430517,
+    39.4371,
+    39.445272,
+    39.452328,
+    39.459438,
+    39.466449,
+    39.473571,
+    39.481229,
+    39.488483,
+    39.495997,
+    39.503722,
+    39.510639,
+    39.518081,
+    39.52505,
+    39.532111,
+    39.539453,
+    39.547253,
+    39.554979,
+    39.561422,
+    39.567944,
+    39.573473,
+    39.57996,
+    39.586648,
+    39.593912,
+    39.600105,
+    39.628431,
+    39.635112,
+    39.641771,
+    39.648259,
+    39.65466,
+    39.661715,
+    39.668439,
+    39.676251,
+    39.68251,
+    39.689759,
+    39.696427,
+    39.703929,
+    39.711072,
+    39.717417,
+    39.724188,
+    39.732382,
+    39.739007,
+    39.745862,
+    39.753192,
+    39.76046,
+    39.766953,
+    39.773018,
+    56.37827,
+    56.384529,
+    56.391331,
+    56.397784,
+    56.40426,
+    56.410359,
+    56.416627,
+    56.423207,
+    56.428773,
+    56.435265,
+    56.441622
+   ],
+   "packets": 648,
+   "selection": {
+    "around_s": 0.0,
+    "opcodes": [
+     25
+    ],
+    "properties": [],
+    "window_s": null
+   },
+   "sha256": "177dd16b9acd62446c74a0581b32d10e7695dd1431cc18172c962143301c9df7",
+   "source": "captures/pika-laser-startup.pcapng",
+   "source_sha256": "046cd519746803ad0787b71af297564ceb4ed0757271cadb73eb95355ee4f279",
+   "transactions": 324
+  },
+  "laser-structure-reads.pcapng": {
+   "bytes": 21204,
+   "facts": {
+    "control_transactions": 52,
+    "structures": {
+     "4026": {
+      "command_version": 1,
+      "declared_size": 28,
+      "decoded": {
+       "baseline_mm": -67.90750885009766,
+       "depth_mode": 1,
+       "disp_offset": 250.0,
+       "focal_pix": 1497.51220703125,
+       "invalid_disp": 0,
+       "unit_mm": 1.0,
+       "z0": 0.0
+      },
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 28,
+        "size": 28
+       },
+       {
+        "offset": 0,
+        "returned": 28,
+        "size": 28
+       },
+       {
+        "offset": 0,
+        "returned": 28,
+        "size": 28
+       },
+       {
+        "offset": 0,
+        "returned": 28,
+        "size": 28
+       }
+      ],
+      "warnings": [
+       "z0 is 0: the SDK builds its disparity->depth equation from zpd = z0 (G2AlgParamManager), so this field carries no absolute scale. The baseline/focal pair is not a working depth equation on its own.",
+       "baseline is negative; the sign convention on this firmware is not established"
+      ]
+     },
+     "4027": {
+      "command_version": 0,
+      "declared_size": 152,
+      "decoded": {
+       "depth_distortion": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+       ],
+       "depth_intrinsic": {
+        "cx": 518.1568603515625,
+        "cy": 487.4875793457031,
+        "fx": 1497.51220703125,
+        "fy": 1497.51220703125,
+        "height": 960,
+        "width": 1280
+       },
+       "rgb_distortion": [
+        0.12368103861808777,
+        -0.815436840057373,
+        1.0216768980026245,
+        0.0,
+        0.0,
+        0.0,
+        0.00017473539628554136,
+        -0.00011175375402672216
+       ],
+       "rgb_intrinsic": {
+        "cx": 639.39404296875,
+        "cy": 479.352783203125,
+        "fx": 1485.0537109375,
+        "fy": 1485.6195068359375,
+        "height": 960,
+        "width": 1280
+       },
+       "transform": {
+        "rot": [
+         0.9999878406524658,
+         0.004917573649436235,
+         -0.00033209568937309086,
+         -0.004919695667922497,
+         0.9999653100967407,
+         -0.0067231310531497,
+         0.00029902264941483736,
+         0.006724683102220297,
+         0.9999773502349854
+        ],
+        "trans_mm": [
+         -19.322601318359375,
+         0.10986286401748657,
+         -1.664859414100647
+        ]
+       }
+      },
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 152,
+        "size": 152
+       },
+       {
+        "offset": 0,
+        "returned": 152,
+        "size": 152
+       },
+       {
+        "offset": 0,
+        "returned": 152,
+        "size": 152
+       }
+      ]
+     },
+     "4034": {
+      "command_version": 0,
+      "declared_size": 156,
+      "decoded": [
+       {
+        "checksum": "0e73d8ce4f934fd38b0e813768728dc3",
+        "name": "Laser Lines Scan",
+        "option_code": 6
+       },
+       {
+        "checksum": "9ed3475390ade109c9fc1b2a1c71a771",
+        "name": "Speckle Scan",
+        "option_code": 6
+       },
+       {
+        "checksum": "9c637c5780d64fa572a1e5c2f148184d",
+        "name": "Factory Calibration",
+        "option_code": 6
+       }
+      ],
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 156,
+        "size": 156
+       }
+      ]
+     }
+    }
+   },
+   "matched_elapsed_s": [
+    38.058341,
+    38.066914,
+    38.075112,
+    38.083251,
+    38.090153,
+    38.096456,
+    38.501135,
+    38.507863,
+    38.520983,
+    38.533399,
+    38.553531,
+    38.565693,
+    55.009295,
+    55.015626,
+    55.022349,
+    55.029166,
+    55.057819,
+    55.064766,
+    55.071711,
+    55.081058,
+    55.088199,
+    55.095051,
+    56.317341,
+    56.325446,
+    56.333137,
+    56.340642
+   ],
+   "packets": 104,
+   "selection": {
+    "around_s": 0.0,
+    "opcodes": [],
+    "properties": [
+     4026,
+     4027,
+     4034
+    ],
+    "window_s": null
+   },
+   "sha256": "83fa83c33797869c823c4850085d1d7cadcfade618baa1ed1680335a2999b0d3",
+   "source": "captures/pika-laser-startup.pcapng",
+   "source_sha256": "046cd519746803ad0787b71af297564ceb4ed0757271cadb73eb95355ee4f279",
+   "transactions": 52
+  },
+  "speckle-mode-writes.pcapng": {
+   "bytes": 129220,
+   "facts": {
+    "control_transactions": 543,
+    "structures": {
+     "1043": {
+      "command_version": 0,
+      "declared_size": null,
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 54,
+        "size": 52
+       }
+      ],
+      "warnings": [
+       "no decoder: the declared size does not pin a known layout"
+      ]
+     },
+     "4024": {
+      "command_version": 0,
+      "declared_size": 22,
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 22,
+        "size": 22
+       },
+       {
+        "offset": 0,
+        "returned": 22,
+        "size": 22
+       }
+      ],
+      "warnings": [
+       "no decoder: the declared size does not pin a known layout"
+      ]
+     },
+     "4026": {
+      "command_version": 1,
+      "declared_size": 28,
+      "decoded": {
+       "baseline_mm": -67.90750885009766,
+       "depth_mode": 1,
+       "disp_offset": 250.0,
+       "focal_pix": 1497.51220703125,
+       "invalid_disp": 0,
+       "unit_mm": 1.0,
+       "z0": 0.0
+      },
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 28,
+        "size": 28
+       },
+       {
+        "offset": 0,
+        "returned": 28,
+        "size": 28
+       }
+      ],
+      "warnings": [
+       "z0 is 0: the SDK builds its disparity->depth equation from zpd = z0 (G2AlgParamManager), so this field carries no absolute scale. The baseline/focal pair is not a working depth equation on its own.",
+       "baseline is negative; the sign convention on this firmware is not established"
+      ]
+     },
+     "4027": {
+      "command_version": 0,
+      "declared_size": 152,
+      "decoded": {
+       "depth_distortion": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+       ],
+       "depth_intrinsic": {
+        "cx": 518.1568603515625,
+        "cy": 487.4875793457031,
+        "fx": 1497.51220703125,
+        "fy": 1497.51220703125,
+        "height": 960,
+        "width": 1280
+       },
+       "rgb_distortion": [
+        0.12368103861808777,
+        -0.815436840057373,
+        1.0216768980026245,
+        0.0,
+        0.0,
+        0.0,
+        0.00017473539628554136,
+        -0.00011175375402672216
+       ],
+       "rgb_intrinsic": {
+        "cx": 639.39404296875,
+        "cy": 479.352783203125,
+        "fx": 1485.0537109375,
+        "fy": 1485.6195068359375,
+        "height": 960,
+        "width": 1280
+       },
+       "transform": {
+        "rot": [
+         0.9999878406524658,
+         0.004917573649436235,
+         -0.00033209568937309086,
+         -0.004919695667922497,
+         0.9999653100967407,
+         -0.0067231310531497,
+         0.00029902264941483736,
+         0.006724683102220297,
+         0.9999773502349854
+        ],
+        "trans_mm": [
+         -19.322601318359375,
+         0.10986286401748657,
+         -1.664859414100647
+        ]
+       }
+      },
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 152,
+        "size": 152
+       }
+      ]
+     },
+     "4035": {
+      "command_version": 0,
+      "declared_size": 224,
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 224,
+        "size": 224
+       }
+      ],
+      "warnings": [
+       "no decoder: the declared size does not pin a known layout"
+      ]
+     },
+     "4037": {
+      "command_version": 1,
+      "declared_size": null,
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 242,
+        "size": 240
+       },
+       {
+        "offset": 0,
+        "returned": 242,
+        "size": 240
+       }
+      ],
+      "warnings": [
+       "no decoder: the declared size does not pin a known layout"
+      ]
+     }
+    },
+    "work_mode_writes": [
+     {
+      "answered_ms": 5.026,
+      "checksum": "9ed3475390ade109c9fc1b2a1c71a771",
+      "elapsed_s": 1.856319,
+      "name": "Speckle Scan",
+      "option_code": 6
+     },
+     {
+      "answered_ms": 3.114,
+      "checksum": "9ed3475390ade109c9fc1b2a1c71a771",
+      "elapsed_s": 1.880798,
+      "name": "Speckle Scan",
+      "option_code": 6
+     }
+    ]
+   },
+   "matched_elapsed_s": [
+    7.771859,
+    7.796338
+   ],
+   "packets": 1085,
+   "selection": {
+    "around_s": 2.0,
+    "opcodes": [
+     28
+    ],
+    "properties": [],
+    "window_s": null
+   },
+   "sha256": "b475eba3b140aca6082d240149cfe11cbc9975b6420d6f42ede3c4d8d4542714",
+   "source": "captures/pika-speckle-startup.pcapng",
+   "source_sha256": "16dda01d1e3de9c32c0d484ea35be4698eb23b9a0094fa8aa63b41f269c58a36",
+   "transactions": 543
+  },
+  "speckle-structure-reads.pcapng": {
+   "bytes": 8212,
+   "facts": {
+    "control_transactions": 20,
+    "structures": {
+     "4026": {
+      "command_version": 1,
+      "declared_size": 28,
+      "decoded": {
+       "baseline_mm": -67.90750885009766,
+       "depth_mode": 1,
+       "disp_offset": 250.0,
+       "focal_pix": 1497.51220703125,
+       "invalid_disp": 0,
+       "unit_mm": 1.0,
+       "z0": 0.0
+      },
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 28,
+        "size": 28
+       },
+       {
+        "offset": 0,
+        "returned": 28,
+        "size": 28
+       }
+      ],
+      "warnings": [
+       "z0 is 0: the SDK builds its disparity->depth equation from zpd = z0 (G2AlgParamManager), so this field carries no absolute scale. The baseline/focal pair is not a working depth equation on its own.",
+       "baseline is negative; the sign convention on this firmware is not established"
+      ]
+     },
+     "4027": {
+      "command_version": 0,
+      "declared_size": 152,
+      "decoded": {
+       "depth_distortion": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+       ],
+       "depth_intrinsic": {
+        "cx": 518.1568603515625,
+        "cy": 487.4875793457031,
+        "fx": 1497.51220703125,
+        "fy": 1497.51220703125,
+        "height": 960,
+        "width": 1280
+       },
+       "rgb_distortion": [
+        0.12368103861808777,
+        -0.815436840057373,
+        1.0216768980026245,
+        0.0,
+        0.0,
+        0.0,
+        0.00017473539628554136,
+        -0.00011175375402672216
+       ],
+       "rgb_intrinsic": {
+        "cx": 639.39404296875,
+        "cy": 479.352783203125,
+        "fx": 1485.0537109375,
+        "fy": 1485.6195068359375,
+        "height": 960,
+        "width": 1280
+       },
+       "transform": {
+        "rot": [
+         0.9999878406524658,
+         0.004917573649436235,
+         -0.00033209568937309086,
+         -0.004919695667922497,
+         0.9999653100967407,
+         -0.0067231310531497,
+         0.00029902264941483736,
+         0.006724683102220297,
+         0.9999773502349854
+        ],
+        "trans_mm": [
+         -19.322601318359375,
+         0.10986286401748657,
+         -1.664859414100647
+        ]
+       }
+      },
+      "pages": [
+       {
+        "offset": 0,
+        "returned": 152,
+        "size": 152
+       }
+      ]
+     }
+    }
+   },
+   "matched_elapsed_s": [
+    7.802807,
+    7.810163,
+    7.816649,
+    7.823466,
+    7.830651,
+    7.836819,
+    8.861529,
+    8.869598,
+    8.876992,
+    8.883714
+   ],
+   "packets": 40,
+   "selection": {
+    "around_s": 0.0,
+    "opcodes": [],
+    "properties": [
+     4026,
+     4027,
+     4034
+    ],
+    "window_s": null
+   },
+   "sha256": "16f015c1da3ae1b253206047f79f31b15c1aad7cb3a311b0225f6bc53f9c3167",
+   "source": "captures/pika-speckle-startup.pcapng",
+   "source_sha256": "16dda01d1e3de9c32c0d484ea35be4698eb23b9a0094fa8aa63b41f269c58a36",
+   "transactions": 20
+  }
+ },
+ "generated_by": "tools/re_probe/pika_fixture_extract.py"
+}

@@ -4,6 +4,11 @@ dist/
 artifacts/
 *.o
 *.pcapng
+# Whole captures stay out of the repository, but the small ones carved out of
+# them for the protocol tests are the evidence those tests rest on.
+!tests/fixtures/pika/*.pcapng
+# Default output of tools/pika_calibration.py - regenerated off the device.
+calibration/
 compile_commands.json
 .venv/
 __pycache__/

@@ -15,13 +15,20 @@ What the device answers (measured on this Pika):
         4024 OB_RAW_DATA_D2C_ALIGN_SUPPORT_PROFILE_LIST 22 (layout not evidenced)
     Matching declared sizes is evidence the layouts are right; it is not proof
     that every field means what the SDK's name says on this firmware.
-  * The negotiated transfer is 64 bytes and cannot be raised (GET_CUR above it
-    answers ENOBUFS), so one reply carries at most 54 bytes of payload and
-    bigger structures have to be paged with the READ offset/size fields.
-  * Paging is verified, not assumed: 4034 pages correctly (an offset landing
-    mid-record returns exactly those bytes), 4027 answers with its first chunk
-    whatever the offset says. The tool reports which happened instead of
-    quietly concatenating one block three times and calling it complete.
+  * The XU unit exposes three control selectors (descriptor bmControls 0x07).
+    Selector 2 negotiates 64 bytes, selector 1 negotiates 512 and selector 3
+    negotiates 1024. Requests go out on selector 2; a reply is truncated to
+    whichever control it is read from, so a structure larger than 64 bytes is
+    only fully readable when the reply is taken off a wider one. Measured on
+    this unit 2026-11-21: reading 4027 with the reply on selector 2 yields 54
+    payload bytes, on selector 1 or 3 it yields all 152.
+  * Paging with the READ offset field is not the answer and never was: the
+    device answers the same front of the structure whatever the offset says,
+    because it was never meant to page this way. The tool now asks for the
+    whole declared size in one READ on a wide enough control, and only falls
+    back to paging when no control on the unit can carry it.
+  * Paging is still verified rather than assumed, so a property that really is
+    short is reported short instead of being padded out with repeated blocks.
 
 Fields are decoded only where the declared size pins the layout, and every
 decoded value is reported next to the raw bytes it came from. Nothing here turns
@@ -48,9 +55,10 @@ from probe_pika_protocol import (  # noqa: E402
     build_get_structure_data, build_heartbeat, build_init_structure_list,
     build_read_structure_list, describe_error, find_pika_nodes)
 
-# The negotiated XU transfer is 64 bytes and the reply header is 10, so that is
-# the most payload one READ can carry. Asking for more makes the device declare
-# a reply the ioctl then truncates.
+#: The payload one reply carries when it is taken off the request control
+#: (selector 2 negotiates 64, the reply header is 10). This is the paging
+#: granularity for the fallback path only - read_structure_list widens the
+#: reply control first, and on this unit that means no paging at all.
 MAX_CHUNK = 54
 
 # SDK-named calibration properties (InternalProperty.hpp / Property.h). The
@@ -89,6 +97,7 @@ def read_structure_list(transport, prop, chunk=MAX_CHUNK):
     out = {'property': prop, 'method': 'v1.1_structure_list',
            'cmd_ver': None, 'declared_total': None, 'data': b'',
            'complete': False, 'offset_honored': None, 'pages': [],
+           'reply_selector': None, 'reply_length': None,
            'warnings': []}
     init = transport.transceive(build_init_structure_list(prop))
     if init['error']:
@@ -107,6 +116,30 @@ def read_structure_list(transport, prop, chunk=MAX_CHUNK):
                 'INIT declared %d bytes, cmdVer+dataSize need 6' % len(head))
             return out
         out['cmd_ver'], out['declared_total'] = struct.unpack('<HI', head[:6])
+
+        # A structure bigger than one 64-byte control can carry is not paged by
+        # the offset field - the device answers the same front of the structure
+        # whatever the offset says. It is read whole off a wider control
+        # instead: the XU unit implements more than one selector, and the
+        # vendor app takes large replies off the 1024-byte one. Ask for the
+        # whole declared size in one READ once such a control exists; page
+        # only when none does.
+        if out['declared_total'] > chunk:
+            wide = None
+            try:
+                wide = transport.use_wide_reply(out['declared_total'] + 10)
+            except Exception as e:            # noqa: BLE001 - probing, not core
+                out['warnings'].append(
+                    'probing for a wider reply control failed: %s' % e)
+            if wide:
+                chunk = wide[1] - 10
+                out['reply_selector'] = wide[0]
+                out['reply_length'] = wide[1]
+            else:
+                out['warnings'].append(
+                    'no XU control on this unit carries %d bytes, so %d is read '
+                    'paged at %d bytes per page'
+                    % (out['declared_total'], prop, chunk))
 
         while len(data) < out['declared_total']:
             want = min(chunk, out['declared_total'] - len(data))
@@ -399,6 +432,8 @@ def dump(transport, props, repeat=1):
                  'bytes_read': len(first['data']),
                  'complete': first['complete'],
                  'offset_honored': first['offset_honored'],
+                 'reply_selector': first.get('reply_selector'),
+                 'reply_length': first.get('reply_length'),
                  'pages': first['pages'],
                  'sha256': sha256(first['data']) if first['data'] else None,
                  'repeat_hashes': hashes,
@@ -422,6 +457,9 @@ def report(results):
         print('  %s cmdVer=%s declared=%s read=%s complete=%s offset_honored=%s'
               % (e['method'], e['cmd_ver'], e['declared_total'], e['bytes_read'],
                  e['complete'], e['offset_honored']))
+        if e.get('reply_selector') is not None:
+            print('  reply taken on XU selector %d (%d-byte control)'
+                  % (e['reply_selector'], e['reply_length']))
         for w in e['warnings']:
             print('  ! %s' % w)
         d = e.get('decoded')

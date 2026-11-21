@@ -78,10 +78,17 @@ Recorded so the next session does not re-derive it. Full detail in
 - **Calibration, partly.** 4026 `OB_RAW_DATA_DEPTH_CALIB_PARAM` comes back whole
   (28 bytes): baseline −67.9075 mm, focalPix 1497.5122 px, dispOffset 250.0,
   depthMode 1, **z0 = 0**. 4027 `OB_RAW_DATA_ALIGN_CALIB_PARAM` declares 152
-  bytes and every read returns the same first 54 however the offset is set, so
-  the DE→RGB extrinsics and both distortion vectors are not reachable that way.
-  Intrinsics are known: depth fx = fy = 1497.5122, cx 518.157, cy 487.488 at
-  1280×960; rgb fx 1485.054, fy 1485.620, cx 639.394, cy 479.353.
+  bytes, and all 152 come back in one READ — the 54-byte ceiling was our reader
+  taking the reply off the 64-byte control (selector 2). `GET_LEN` on unit 4
+  answers 512 for selector 1, 64 for selector 2 and 1024 for selector 3, and
+  reading 4027 with the reply on either wide control returns the whole structure
+  through this repo's own ioctl. The values match what the vendor app's traffic
+  carried in the captures, byte for byte.
+  Intrinsics: depth fx = fy = 1497.5122, cx 518.157, cy 487.488 at 1280×960;
+  rgb fx 1485.054, fy 1485.620, cx 639.394, cy 479.353. From the full 152:
+  depth distortion all zeros, rgb (0.123681, −0.815437, 1.021677, 0, 0, 0,
+  0.000175, −0.000112), DE→RGB rotation orthonormal to 2.6e-8 with
+  trans (−19.3226, 0.1099, −1.6649) mm.
 - **Opcode 25 is a paged read of a device-side parameter store** —
   `address:u32, sizeInHalfWords:u16`, reply exactly `size*2` bytes. The laser
   session reads 151 distinct pages in three runs (`0x400`, `0x14000`,
@@ -98,8 +105,10 @@ Recorded so the next session does not re-derive it. Full detail in
   watching shows only dark frames; opening the capture node starts no emitter.
 - Whether selecting a work mode needs reinitialisation or re-enumeration.
 - Whether laser mode exposes depth or disparity on any stream.
-- The absolute depth scale (`z0 = 0`) and the 98 bytes of 4027 that will not
-  come back.
+- The absolute depth scale (`z0 = 0`). The 98 bytes of 4027 are not missing and
+  our transport reads them in one page now, so the scale is not hiding in access:
+  either the device genuinely reports no absolute scale here, or it lives in the
+  opcode-25 parameter store.
 - What the six vendor bytes past the UVC commit block mean.
 - How any of this tracks. Nothing here has tracked a Pika frame yet.
 
@@ -143,11 +152,14 @@ incomplete observations.
 
 ### 4. Calibration sufficient for laser reconstruction
 
-Settle which calibration this mode actually needs. Try the 4027 remainder and
-the opcode-25 region without assuming either holds the answer. If the factory
-data cannot supply the scale, define an explicit external calibration against
-measured targets instead of inventing one. Cache it by device, firmware and mode,
-with provenance.
+Settle which calibration this mode actually needs. The first thing there is done:
+`tools/pika_calibration.py` now asks 4027 the way the app does — the reply taken
+off a control wide enough for the whole structure — and gets all 152 bytes, so
+`MAX_CHUNK = 54` and the ENOBUFS note are confirmed to be selector-2 artifacts and
+parsing is no longer blocked on access. What remains is the opcode-25 region,
+without assuming either holds the absolute scale. If the factory data cannot
+supply it, define an explicit external calibration against measured targets
+instead of inventing one. Cache it by device, firmware and mode, with provenance.
 
 **Done when:** independent measured targets validate absolute scale, and an
 invalid or mismatched calibration stops the scan with a clear reason.
