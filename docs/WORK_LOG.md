@@ -10,6 +10,63 @@ the application around it.
 
 ---
 
+## 2026-11-21 — The Pika's calibration comes off the bus, and one property keeps its last 98 bytes
+
+The open item left by the entry below was "no calibration has been read from
+the device". Read it did — partly, and the part that is missing is specific.
+
+**What is wired.** `tools/pika_calibration.py` reads the factory calibration,
+read-only: the only opcodes it puts on the bus are 3, 17, 18, 26, 27, 28, 29,
+30 and 31, and a test asserts that none of the SDK's write opcodes (2, 4, 19)
+appear in any request it builds — those can rewrite factory calibration. A
+structure read is a session: INIT (29) declares the size, READ (30) fetches it
+in pages against an offset, FINISH (31) closes it. Bytes go to `prop_*.bin`
+with a `manifest.json` carrying declared length, bytes read, page map, sha256
+and the decoded fields.
+
+**Measured on the bench unit.** 4026 `OB_RAW_DATA_DEPTH_CALIB_PARAM` — 28
+bytes, whole: baseline −67.9075 mm, focalPix 1497.5122 px, dispOffset 250.0,
+depthMode 1, **z0 = 0**. 4034 `OB_RAW_DATA_DEPTH_ALG_MODE_LIST` — 156 bytes,
+whole, in three pages: "Laser Lines Scan", "Speckle Scan", "Factory
+Calibration", all optionCode 6. 4027 `OB_RAW_DATA_ALIGN_CALIB_PARAM` — INIT
+declares 152 bytes and every READ returns the same first 54 however the offset
+is set. So the intrinsics are known (depth fx = fy = 1497.5122 px,
+cx 518.157, cy 487.488 at 1280×960; rgb fx 1485.054, fy 1485.620, cx 639.394,
+cy 479.353 at 1280×960) and the DE→RGB rotation, translation and both
+distortion vectors are not reachable through that property.
+
+**What it means for depth.** The intrinsics are enough to back-project;
+`focalPix` from 4026 being exactly 4027's depth `fx` is two properties
+corroborating the same offsets. But `z0 = 0` means the SDK's disparity→depth
+equation gets no absolute scale out of 4026, and the extrinsic half is missing.
+A decoder can be built against what is here; it cannot be finished from these
+two properties alone.
+
+**The reader refuses to fabricate.** When a page repeats the bytes already
+served at offset 0 the read stops and reports `complete=False` with the 54 real
+bytes, rather than stacking repeats into a plausible 152-byte structure.
+Decoded values are checked before being reported: non-finite floats, a
+structure shorter than its layout, and a rotation that is not orthonormal all
+become warnings. Each property is read twice and the hashes compared — a
+repeat that comes back empty is reported as uncomparable, not as agreement.
+
+**Three defects the harness caught in the tool**, none of them on the bus: a
+READ that raised an exception killed the whole dump instead of reporting that
+one property short; a session opened by INIT was left open when INIT's reply
+was too short to use; and a repeat read that returned nothing was dropped from
+the comparison, which made a failed second read look like agreement. The test
+harness had its own faults of the same kind — a fake device that reported the
+bytes it held instead of the size INIT declares, a heartbeat handler that
+unpacked a property id the request never carries, and cleanup that closed the
+transport before restoring illumination.
+
+**Suite.** 65 tests, 2 skipped (open3d/numpy not installed), all passing, and
+clean under `-W error::ResourceWarning`. The calibration tests run against the
+bytes this unit actually answers, so the decode paths are verified with no
+scanner attached.
+
+---
+
 ## 2026-11-20 — What the two buffers per frame period are: a lit exposure and an ambient one
 
 The open question left by the entry below was whether the De camera's two

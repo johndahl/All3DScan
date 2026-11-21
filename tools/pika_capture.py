@@ -75,7 +75,8 @@ from probe_pika_protocol import (
     EXPOSURE_MAX, EXPOSURE_MIN, ILLUMINATION_GATES, ILLUMINATION_MODIFIERS,
     PIKA_PRODUCT_ID, PIKA_VENDOR_ID, PRESETS, PROP_EXPOSURE, PROP_KEEP_ALIVE,
     WARMUP_FRAMES, XuTransport, build_get_property, build_heartbeat,
-    build_set_property, describe_error, find_pika_nodes, restore_baseline)
+    build_set_property, describe_error, find_pika_nodes, property_values,
+    restore_baseline)
 
 # ---------------------------------------------------------------------------
 # V4L2 ABI
@@ -492,6 +493,23 @@ def _frame_records(frames, packets):
 # ---------------------------------------------------------------------------
 
 
+def teardown_illumination(transport, baseline, force_clean=False):
+    """Restore the emitters and release the handle, whatever the restore does.
+
+    The close is in a finally rather than after the restore call: a restore
+    that raises would otherwise leave the fd open, and a leaked handle on the
+    XU node leaves every later run unable to open the device at all - which
+    reads as a dead scanner rather than as a missed write.
+    """
+    if transport is None:
+        return
+    try:
+        restore_baseline(transport, baseline, ILLUMINATION_GATES,
+                         ILLUMINATION_MODIFIERS, force_clean=force_clean)
+    finally:
+        transport.close()
+
+
 def illuminate(node, preset, exposure=0):
     """Apply an illumination preset; return (transport, baseline) to restore.
 
@@ -509,13 +527,15 @@ def illuminate(node, preset, exposure=0):
         t.get_len()
         t.transceive(build_heartbeat())
         r = t.transceive(build_get_property(PROP_EXPOSURE))
-        if len(r['payload']) >= 20:
-            baseline[PROP_EXPOSURE] = struct.unpack('<i', r['payload'][:4])[0]
+        values = property_values(r)
+        if values:
+            baseline[PROP_EXPOSURE] = values[0]
         found = {}
         for pid in ILLUMINATION_GATES + ILLUMINATION_MODIFIERS:
             r = t.transceive(build_get_property(pid))
-            if len(r['payload']) >= 20:
-                found[pid] = struct.unpack('<i', r['payload'][:4])[0]
+            values = property_values(r)
+            if values:
+                found[pid] = values[0]
             # Gates and modifiers are restored to dark, never to whatever was
             # found at connect. A non-zero value found there is not a state
             # worth preserving - it is what an earlier run that died left
@@ -550,7 +570,16 @@ def illuminate(node, preset, exposure=0):
                 pass
             time.sleep(0.2)
     except Exception:
-        t.close()
+        # By the time this can fire, some gates may already be written. Closing
+        # the handle without putting them back leaves the projector lit with
+        # nothing holding the session: the next run reads that as its baseline.
+        # Best-effort clean, and a restore failure must not mask the original
+        # error, so it is caught here and only reported. teardown_illumination
+        # puts the handle back even when the restore itself raises.
+        try:
+            teardown_illumination(t, baseline, force_clean=True)
+        except Exception as e:
+            print('  restore after failure failed: %s' % e)
         raise
     return t, baseline
 
@@ -775,10 +804,7 @@ def main():
     finally:
         # In a finally: a capture that dies mid-run must not leave the
         # projector lit, or the next run reads that as its baseline.
-        if transport is not None:
-            restore_baseline(transport, baseline, ILLUMINATION_GATES,
-                             ILLUMINATION_MODIFIERS)
-            transport.close()
+        teardown_illumination(transport, baseline)
 
     if info['short_frames']:
         print('  %d of %d frames were shorter than the %d bytes %s declares:'

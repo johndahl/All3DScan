@@ -56,15 +56,39 @@ class UsbmonParserTests(unittest.TestCase):
 
 
 class MeshWorkerTests(unittest.TestCase):
-    def test_ping_and_quit(self):
+    def start_worker(self):
+        """Spawn the worker with its pipes put back afterwards.
+
+        The pipes were left to the garbage collector, which prints a
+        ResourceWarning for every one of them and buries the warnings that
+        actually mean something. The cleanup also reaps the child, so a worker
+        that never saw its quit cannot linger behind the test.
+        """
         worker = subprocess.Popen(
             [sys.executable, str(ROOT / "tools" / "pipeline" / "mesh_worker.py")],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
         )
+        self.addCleanup(self._stop_worker, worker)
         assert worker.stdin is not None
         assert worker.stdout is not None
+        return worker
+
+    @staticmethod
+    def _stop_worker(worker):
+        for pipe in (worker.stdin, worker.stdout, worker.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait(timeout=5)
+
+    def test_ping_and_quit(self):
+        worker = self.start_worker()
         worker.stdin.write('{"cmd":"ping"}\n{"cmd":"quit"}\n')
         worker.stdin.flush()
         ping = json.loads(worker.stdout.readline())
@@ -75,14 +99,7 @@ class MeshWorkerTests(unittest.TestCase):
         self.assertEqual(worker.wait(timeout=5), 0)
 
     def test_capabilities_advertises_tsdf(self):
-        worker = subprocess.Popen(
-            [sys.executable, str(ROOT / "tools" / "pipeline" / "mesh_worker.py")],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-        )
-        assert worker.stdin is not None
-        assert worker.stdout is not None
+        worker = self.start_worker()
         worker.stdin.write('{"cmd":"capabilities"}\n{"cmd":"quit"}\n')
         worker.stdin.flush()
         caps = json.loads(worker.stdout.readline())
@@ -91,14 +108,7 @@ class MeshWorkerTests(unittest.TestCase):
         self.assertIn("tsdf", caps["commands"])
 
     def test_tsdf_missing_manifest_reports_error(self):
-        worker = subprocess.Popen(
-            [sys.executable, str(ROOT / "tools" / "pipeline" / "mesh_worker.py")],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-        )
-        assert worker.stdin is not None
-        assert worker.stdout is not None
+        worker = self.start_worker()
         worker.stdin.write(
             '{"cmd":"tsdf","manifest":"/nonexistent/all3dscan_manifest.json"}\n'
             '{"cmd":"quit"}\n'
@@ -149,12 +159,7 @@ class MeshWorkerTests(unittest.TestCase):
             manifest_path = tmp_path / "manifest.json"
             manifest_path.write_text(json.dumps(manifest))
 
-            worker = subprocess.Popen(
-                [sys.executable, str(ROOT / "tools" / "pipeline" / "mesh_worker.py")],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                text=True,
-            )
+            worker = self.start_worker()
             assert worker.stdin is not None
             assert worker.stdout is not None
             worker.stdin.write(
@@ -643,16 +648,26 @@ class PikaCaptureTests(unittest.TestCase):
             def close(self):
                 pass
 
+            @staticmethod
+            def _get(prop):
+                # A GET_PROPERTY reply declares the 20 bytes it answers with;
+                # the rest of the 64-byte transfer is padding. A fake that
+                # leaves that out lets a reader pass who never looks at the
+                # declared length, which is the hole property_values closes.
+                cur = {2026: 1000, 192: 6, 3: 1}.get(prop, 0)
+                body = struct.pack("<5i", cur, 6, 0, 0, 1)
+                return {"error": 0, "declared": 20, "data": body,
+                        "payload": body + b"\x00" * 34}
+
             def transceive(self, request, retries=3):
                 opcode = struct.unpack('<H', request[4:6])[0]
                 if opcode == 5:                       # heartbeat
-                    return {'error': 0, 'payload': b''}
+                    return {'error': 0, 'declared': 0, 'data': b'', 'payload': b''}
                 prop = struct.unpack('<I', request[8:12])[0]
                 if opcode == 1:                       # GET_PROPERTY
-                    cur = {2026: 1000, 192: 6, 3: 1}.get(prop, 0)
-                    return {'error': 0, 'payload': struct.pack('<5i', cur, 6, 0, 0, 1)}
+                    return self._get(prop)
                 self.writes.append((prop, struct.unpack('<i', request[12:16])[0]))
-                return {'error': 0, 'payload': b''}
+                return {'error': 0, 'declared': 0, 'data': b'', 'payload': b''}
 
         real_transport, real_sleep = self.cap.XuTransport, self.cap.time.sleep
         self.cap.XuTransport, self.cap.time.sleep = FakeTransport, lambda *_: None
@@ -667,6 +682,112 @@ class PikaCaptureTests(unittest.TestCase):
         self.assertIn((192, 0), transport.writes)
         self.assertIn((3, 0), transport.writes)
         self.assertEqual(transport.writes[-1], (self.cap.PROP_KEEP_ALIVE, 1))
+
+    def test_a_session_that_dies_mid_write_is_cleaned_before_the_handle_goes(self):
+        # illuminate() writes the preset gate by gate. If a write fails partway
+        # the emitters already written are still lit, and closing the handle
+        # without putting them back leaves the projector on with nothing
+        # holding the session - the next run reads that as its baseline.
+        exposure_prop = self.cap.PROP_EXPOSURE
+
+        class FakeTransport:
+            instances = []
+
+            def __init__(self, node):
+                self.state = {exposure_prop: 1000}
+                self.writes = []
+                self.closed = False
+                FakeTransport.instances.append(self)
+
+            def get_len(self):
+                return 64
+
+            def close(self):
+                self.closed = True
+
+            def transceive(self, request, retries=3):
+                opcode = struct.unpack('<H', request[4:6])[0]
+                if opcode == 5:
+                    # The heartbeat carries no property id: its request is only
+                    # the 8-byte header, so reading four more bytes invents one.
+                    return {'error': 0, 'declared': 0, 'data': b'', 'payload': b''}
+                prop = struct.unpack('<I', request[8:12])[0]
+                if opcode == 1:                       # GET_PROPERTY
+                    cur = self.state.get(prop, 0)
+                    body = struct.pack('<5i', cur, 6, 0, 0, 1)
+                    return {'error': 0, 'declared': 20, 'data': body,
+                            'payload': body + b'\x00' * 34}
+                value = struct.unpack('<i', request[12:16])[0]
+                if (prop, value) == (152, 1):         # the third preset write
+                    raise RuntimeError('xfer failed: Broken pipe')
+                self.state[prop] = value
+                self.writes.append((prop, value))
+                return {'error': 0, 'declared': 0, 'data': b'', 'payload': b''}
+
+        real_transport, real_sleep = self.cap.XuTransport, self.cap.time.sleep
+        self.cap.XuTransport, self.cap.time.sleep = FakeTransport, lambda *_: None
+        try:
+            with self.assertRaises(RuntimeError):
+                self.cap.illuminate('/dev/videoX', 'mixed-blue')
+        finally:
+            self.cap.XuTransport, self.cap.time.sleep = real_transport, real_sleep
+        # The two gates written before the failure went back to dark, and the
+        # handle came back.
+        dev = FakeTransport.instances[-1]
+        self.assertIn((192, 0), dev.writes)
+        self.assertIn((3, 0), dev.writes)
+        self.assertTrue(dev.closed)
+
+    def test_the_handle_goes_back_even_when_the_restore_itself_fails(self):
+        # restore_baseline swallows per-property errors, so this only bites when
+        # something else raises. It is still the difference between a scanner
+        # that reads as dead on the next run and one that does not: the close
+        # has to be in a finally, not after the restore call.
+        class FakeTransport:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        dev = FakeTransport()
+        original = self.cap.restore_baseline
+
+        def explode(*args, **kwargs):
+            raise RuntimeError('restore blew up')
+
+        self.cap.restore_baseline = explode
+        try:
+            with self.assertRaises(RuntimeError):
+                self.cap.teardown_illumination(dev, {3: 0})
+        finally:
+            self.cap.restore_baseline = original
+        self.assertTrue(dev.closed)
+        # No transport, nothing to do: a session that never opened must not
+        # reach for a handle it does not have.
+        self.assertIsNone(self.cap.teardown_illumination(None, {3: 0}))
+
+    def test_restore_writes_the_target_when_the_current_value_is_unreadable(self):
+        # A reply that declares no payload has no current value in it. Reading
+        # the buffer anyway invents a zero, the comparison then says "already
+        # dark" and the write that would have put the emitter out is skipped.
+        class FakeTransport:
+            def __init__(self):
+                self.writes = []
+
+            def transceive(self, request, retries=3):
+                opcode = struct.unpack('<H', request[4:6])[0]
+                if opcode == 1:
+                    # Fills the transfer but declares nothing.
+                    return {'error': 0, 'declared': 0, 'data': b'',
+                            'payload': b'\x00' * 54}
+                self.writes.append((struct.unpack('<I', request[8:12])[0],
+                                    struct.unpack('<i', request[12:16])[0]))
+                return {'error': 0, 'declared': 0, 'data': b'', 'payload': b''}
+
+        dev = FakeTransport()
+        self.cap.restore_baseline(dev, {3: 0, 192: 0}, (3,), (192,))
+        self.assertEqual(sorted(dev.writes), [(3, 0), (192, 0)])
 
     def test_record_stride_matches_the_packet_sizes_seen_on_the_device(self):
         # A live Pika returned packets of 220, 242 and 286 bytes.
@@ -712,6 +833,430 @@ class PikaCaptureTests(unittest.TestCase):
         # A frame shorter than the subsample step still has to answer.
         self.assertEqual(self.cap.buffer_stats(b"")["mean"], 0.0)
         self.assertEqual(self.cap.mean_abs_diff(b"\x01", b"\x02\x03"), 1.0)
+
+
+class PikaStructureReadTests(unittest.TestCase):
+    """tools/probe_pika_protocol.py: the read-only structure frames, the
+    declared payload length, and the reply checks transceive applies. None of
+    it needs a scanner."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pika = load_module(
+            "probe_pika_protocol", ROOT / "tools" / "probe_pika_protocol.py"
+        )
+
+    def test_structure_read_frames_match_the_sdk_builders(self):
+        # Protocol.cpp: initStartGetStructureDataListReq and friends carry a
+        # bare propertyId (sizeInHalfWords=2); the paged read carries
+        # propertyId + offset + size (sizeInHalfWords=6).
+        for frame, opcode in (
+            (self.pika.build_init_structure_list(4027), 29),
+            (self.pika.build_finish_structure_list(4027), 31),
+            (self.pika.build_get_structure_data(4027), 3),
+            (self.pika.build_command_version(4027), 26),
+        ):
+            magic, size_hw, got, _req = struct.unpack("<HHHH", frame[:8])
+            self.assertEqual(magic, 0x4D47)
+            self.assertEqual(got, opcode)
+            self.assertEqual(size_hw, 2)
+            self.assertEqual(struct.unpack("<I", frame[8:])[0], 4027)
+        for frame, opcode in (
+            (self.pika.build_read_structure_list(4027, 54, 44), 30),
+            (self.pika.build_read_raw(4027, 54, 44), 18),
+        ):
+            _m, size_hw, got, _req = struct.unpack("<HHHH", frame[:8])
+            self.assertEqual((size_hw, got), (6, opcode))
+            self.assertEqual(struct.unpack("<III", frame[8:]), (4027, 54, 44))
+            self.assertEqual(len(frame), 20)
+
+    def test_reply_declares_the_payload_the_device_sent(self):
+        # Measured on this Pika: a GET_PROPERTY answer comes back with
+        # sizeInHalfWords=11, which is (errorCode 2 + 20 bytes of value)/2.
+        body = struct.pack("<5i", 1000, 3000, 10, 1000, 10)
+        reply = struct.pack("<HHHHH", 0x4252, 11, 1, 9, 0) + body + b"\x00" * 34
+        parsed = self.pika.parse_response(reply)
+        self.assertEqual(parsed["declared"], 20)
+        self.assertEqual(parsed["data"], body)
+        # The padding is still in the buffer; it just is not the answer.
+        self.assertEqual(len(parsed["payload"]), 54)
+        self.assertEqual(self.pika.property_values(parsed),
+                         (1000, 3000, 10, 1000, 10))
+
+    def test_padding_past_the_declared_length_is_not_data(self):
+        # A refused structure read declares nothing yet still fills the whole
+        # transfer. Reading the buffer by length would invent five zeroes and
+        # report them as a property range.
+        reply = struct.pack("<HHHHH", 0x4252, 1, 3, 9, 1) + b"\x11" * 54
+        parsed = self.pika.parse_response(reply)
+        self.assertEqual(parsed["declared"], 0)
+        self.assertEqual(parsed["data"], b"")
+        self.assertIsNone(self.pika.property_values(parsed))
+
+    def test_property_values_refuses_an_error_reply(self):
+        reply = struct.pack("<HHHHH", 0x4252, 11, 1, 9, 0x0003) + b"\x00" * 20
+        self.assertIsNone(self.pika.property_values(self.pika.parse_response(reply)))
+
+    def test_reply_with_a_mismatched_opcode_is_drained(self):
+        # Request id alone is not proof a reply is ours: the SDK also rejects a
+        # reply whose opcode does not match the request (checkRespHeader in
+        # Protocol.cpp), and every reply this Pika sends echoes its opcode.
+        pika = self.pika
+        t = pika.XuTransport.__new__(pika.XuTransport)
+        t.length = 64
+        request = pika.build_get_property(2026)
+        mine = struct.unpack("<H", request[6:8])[0]
+        body = struct.pack("<5i", 1000, 3000, 10, 1000, 10)
+        queue = [
+            # right id, wrong opcode: an answer to some other request
+            struct.pack("<HHHHH", 0x4252, 11, 2, mine, 0) + body,
+            struct.pack("<HHHHH", 0x4252, 11, 1, mine, 0) + body,
+        ]
+        t.set_cur = lambda payload: None
+        t.get_cur = lambda length=None: queue.pop(0) if queue else b"\x00" * 64
+        got = t.transceive(request, retries=1)
+        self.assertEqual(got["opcode"], 1)
+        self.assertEqual(self.pika.property_values(got),
+                         (1000, 3000, 10, 1000, 10))
+
+
+class PikaCalibrationReadTests(unittest.TestCase):
+    """tools/pika_calibration.py against a fake transport built from the bytes
+    this Pika actually answers. No scanner, no writes."""
+
+    # Captured from the device (interface 2, xulength=64).
+    DEPTH_CALIB = bytes.fromhex(
+        "01000000a5d087c2000000006430bb440000803f00007a4300000000")
+    CAMERA_PARAM = bytes.fromhex(
+        "6430bb446430bb440a8a014469bef3430005c003"
+        "b8a1b944d3b3b94438d91f4428adef430005c003"
+        "0000000000000000000000000000")
+    WORK_MODES = bytes.fromhex(
+        "0e73d8ce4f934fd38b0e813768728dc34c61736572204c696e6573205363616e"
+        "00000000000000000000000000000000060000009ed3475390ade109c9fc1b2a"
+        "1c71a771537065636b6c65205363616e00000000000000000000000000000000"
+        "00000000060000009c637c5780d64fa572a1e5c2f148184d466163746f727920"
+        "43616c6962726174696f6e0000000000000000000000000006000000")
+
+    class FakeDevice:
+        """Answers the read opcodes the way the measured Pika does: 4034
+        honours the offset field, 4027 hands back its first chunk however the
+        offset reads, and every reply is padded out to the 64-byte transfer."""
+
+        def __init__(self, blobs, paging, refused=(), sizes=None):
+            self.blobs = dict(blobs)
+            self.paging = set(paging)
+            self.refused = set(refused)
+            # What INIT declares the structure to be, which is not the amount
+            # this fixture can actually serve: 4027 declares its full 152-byte
+            # OBCameraParam_Internal_V0 while only its first 54 bytes come back.
+            self.sizes = dict(sizes or {})
+            self.sent = []
+            self.closed = False
+
+        def transceive(self, request, retries=3):
+            _magic, _size, opcode, req = struct.unpack("<HHHH", request[:8])
+            args = struct.unpack("<III", (request[8:20] + b"\x00" * 12)[:12])
+            self.sent.append((opcode, args))
+            if opcode in self.refused:
+                return self._reply(opcode, req, 1, b"")
+            if opcode == 29:
+                blob = self.blobs[args[0]]
+                return self._reply(opcode, req, 0,
+                                   struct.pack("<HI", 0,
+                                               self.sizes.get(args[0], len(blob))))
+            if opcode == 30:
+                blob = self.blobs[args[0]]
+                if args[0] in self.paging:
+                    chunk = blob[args[1]:args[1] + args[2]]
+                else:
+                    # Measured on 4027: the offset is read but does not move
+                    # the device, so the first chunk comes back again.
+                    chunk = blob[:args[2]]
+                return self._reply(opcode, req, 0, chunk)
+            if opcode == 3:
+                # Legacy single-shot read: one transfer, no offset field.
+                return self._reply(opcode, req, 0, self.blobs[args[0]])
+            return self._reply(opcode, req, 0, b"")
+
+        @staticmethod
+        def _reply(opcode, req, err, payload):
+            # sizeInHalfWords counts the errorCode plus the payload; the buffer
+            # is then padded out to the negotiated transfer length.
+            size_hw = (2 + len(payload)) // 2
+            return {"error": err, "declared": size_hw * 2 - 2, "data": payload,
+                    "payload": payload + b"\x00" * (54 - len(payload))}
+
+        def close(self):
+            self.closed = True
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cal = load_module(
+            "pika_calibration", ROOT / "tools" / "pika_calibration.py"
+        )
+
+    def device(self, refused=()):
+        return self.FakeDevice(
+            blobs={4026: self.DEPTH_CALIB, 4027: self.CAMERA_PARAM,
+                   4034: self.WORK_MODES},
+            paging={4026, 4034}, refused=refused,
+            sizes={4027: 152})
+
+    def test_reads_are_read_only(self):
+        # The SDK's write opcodes can rewrite factory calibration, so the tool
+        # must not even name a builder for them.
+        source = (ROOT / "tools" / "pika_calibration.py").read_text()
+        for forbidden in ("build_set_property", "build_set_structure_data",
+                          "OPCODE_SET_PROPERTY", "OPCODE_SET_STRUCTURE_DATA",
+                          "build_write_structure"):
+            self.assertNotIn(forbidden, source)
+        self.assertFalse(hasattr(self.cal, "build_set_property"))
+        for frame in (self.cal.build_init_structure_list(4027),
+                      self.cal.build_read_structure_list(4027, 0, 54),
+                      self.cal.build_finish_structure_list(4027),
+                      self.cal.build_get_structure_data(4027)):
+            self.assertIn(struct.unpack("<H", frame[4:6])[0], (3, 29, 30, 31))
+
+    def test_paged_read_reassembles_a_structure_over_the_transfer_cap(self):
+        # 156 declared bytes against a 64-byte transfer: the only way to get
+        # them is the offset field, and this device honours it for 4034.
+        r = self.cal.read_structure_list(self.device(), 4034)
+        self.assertEqual(r["data"], self.WORK_MODES)
+        self.assertTrue(r["complete"])
+        self.assertTrue(r["offset_honored"])
+        self.assertEqual([p["bytes"] for p in r["pages"]], [54, 54, 48])
+        self.assertEqual([p["offset"] for p in r["pages"]], [0, 54, 108])
+        self.assertEqual(r["pages"][-1]["declared"], 48)
+        self.assertEqual(r["warnings"], [])
+
+    def test_a_property_that_ignores_the_offset_is_reported_not_repeated(self):
+        # Measured: 4027 declares 152 bytes but answers with the same first
+        # chunk at every offset. Stacking those blocks would fabricate a
+        # complete 152-byte structure out of 54 real bytes.
+        r = self.cal.read_structure_list(self.device(), 4027)
+        self.assertEqual(r["data"], self.CAMERA_PARAM)
+        self.assertFalse(r["complete"])
+        self.assertFalse(r["offset_honored"])
+        self.assertEqual(len(r["data"]), 54)
+        self.assertTrue(any("ignores the offset" in w for w in r["warnings"]))
+
+    def test_read_session_is_finished_even_when_the_reads_fail(self):
+        dev = self.device(refused=(30,))
+        r = self.cal.read_structure_list(dev, 4034)
+        self.assertEqual(r["data"], b"")
+        self.assertFalse(r["complete"])
+        self.assertTrue(any("READ at 0 refused" in w for w in r["warnings"]))
+        self.assertIn(31, [o for o, _args in dev.sent])
+
+    def test_init_refusal_falls_back_to_the_single_shot_opcode(self):
+        dev = self.device(refused=(29,))
+        r = self.cal.read_structure_single(dev, 4026)
+        self.assertEqual(r["method"], "get_structure_data")
+        self.assertEqual(r["declared_total"], 28)
+        self.assertEqual(r["data"], self.DEPTH_CALIB)
+
+    def test_dump_repeats_that_agree_leave_no_warning(self):
+        results = self.cal.dump(self.device(), [(4034, "OB_RAW_DATA_DEPTH_ALG_MODE_LIST",
+                                                 "OBDepthWorkMode_Internal[]")],
+                                repeat=2)
+        entry = results[0]
+        self.assertEqual(bytes.fromhex(entry["raw_hex"]), self.WORK_MODES)
+        self.assertEqual(entry["bytes_read"], 156)
+        self.assertEqual(len(set(entry["repeat_hashes"])), 1)
+        self.assertEqual(entry["warnings"], [])
+
+    def test_dump_falls_back_when_the_list_protocol_is_refused(self):
+        # The existing single-shot test calls that reader directly, so it does
+        # not show dump() choosing it. Refusing INIT is the measured condition
+        # that has to route the read through opcode 3.
+        dev = self.device(refused=(29,))
+        results = self.cal.dump(dev, [(4026, "OB_RAW_DATA_DEPTH_CALIB_PARAM",
+                                       "OBDepthCalibrationParam")])
+        entry = results[0]
+        self.assertEqual(entry["method"], "get_structure_data")
+        self.assertEqual(bytes.fromhex(entry["raw_hex"]), self.DEPTH_CALIB)
+        self.assertTrue(entry["complete"])
+        sent = [o for o, _args in dev.sent]
+        self.assertIn(3, sent)
+        self.assertLess(sent.index(29), sent.index(3))
+
+    def test_a_repeat_read_that_comes_back_empty_is_reported(self):
+        # Two reads are asked for so the caller can tell factory-fixed content
+        # from content that moves. Dropping the empty second read from the
+        # comparison silently reports "1 read, all agree".
+        class FlakyDevice(self.FakeDevice):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.sessions = 0
+
+            def transceive(self, request, retries=3):
+                _m, _s, opcode, _r = struct.unpack("<HHHH", request[:8])
+                if opcode == 30:
+                    _prop, offset, _size = struct.unpack("<III", request[8:20])
+                    if offset == 0:
+                        # Fail the second read session, not one page of the
+                        # first: the first read has to finish whole for the
+                        # comparison to be about repeatability at all.
+                        self.sessions += 1
+                        if self.sessions > 1:
+                            return self._reply(opcode, 0, 0, b"")
+                return super().transceive(request, retries=retries)
+
+        dev = FlakyDevice(blobs={4034: self.WORK_MODES}, paging={4034})
+        entry = self.cal.dump(dev, [(4034, "modes", "OBDepthWorkMode_Internal[]")],
+                              repeat=2)[0]
+        self.assertEqual(entry["bytes_read"], 156)
+        self.assertTrue(any("read 2 of 2 came back with no bytes" in w
+                            for w in entry["warnings"]))
+        self.assertNotIn("did not return identical bytes",
+                         " ".join(entry["warnings"]))
+
+    def test_a_read_that_raises_still_finishes_and_does_not_kill_the_dump(self):
+        # FINISH is in a finally for exactly this case, and one property that
+        # dies on the bus must not take the rest of the calibration with it.
+        class RaisingDevice(self.FakeDevice):
+            def transceive(self, request, retries=3):
+                _m, _s, opcode, _r = struct.unpack("<HHHH", request[:8])
+                if opcode == 30:
+                    raise RuntimeError('xfer failed: No such device')
+                return super().transceive(request, retries=retries)
+
+        dev = self.device()
+        raising = RaisingDevice(blobs=dev.blobs, paging=dev.paging,
+                                sizes=dev.sizes)
+        results = self.cal.dump(raising, [(4034, "modes", "OB")])
+        entry = results[0]
+        self.assertEqual(entry["bytes_read"], 0)
+        self.assertFalse(entry["complete"])
+        self.assertTrue(any("READ at 0 failed" in w for w in entry["warnings"]))
+        self.assertIn(31, [o for o, _args in raising.sent])
+
+    def test_a_session_opened_by_init_is_finished_even_if_init_is_malformed(self):
+        # INIT answered, so the device has a read session open. A short reply
+        # tells us nothing usable, but leaving without FINISH hands state to
+        # whatever touches the scanner next.
+        class ShortInitDevice(self.FakeDevice):
+            def transceive(self, request, retries=3):
+                _m, _s, opcode, req = struct.unpack("<HHHH", request[:8])
+                if opcode == 29:
+                    return self._reply(opcode, req, 0, b"\x00\x00")
+                return super().transceive(request, retries=retries)
+
+        dev = ShortInitDevice(blobs={4034: self.WORK_MODES}, paging={4034})
+        r = self.cal.read_structure_list(dev, 4034)
+        self.assertFalse(r["complete"])
+        self.assertTrue(any("need 6" in w for w in r["warnings"]))
+        self.assertIn(31, [o for o, _args in dev.sent])
+
+    def test_main_writes_a_manifest_that_matches_the_bytes_on_disk(self):
+        # The manifest is what a later depth decoder consumes. If it claims a
+        # length the prop_*.bin does not have, the calibration is unusable and
+        # nothing downstream can tell.
+        depth_calib, work_modes = self.DEPTH_CALIB, self.WORK_MODES
+
+        class FakeTransport(self.FakeDevice):
+            def __init__(self, node):
+                super().__init__(blobs={4026: depth_calib, 4034: work_modes},
+                                 paging={4026, 4034})
+                self.length = 64
+
+            def get_len(self):
+                return self.length
+
+        real_transport, real_argv = self.cal.XuTransport, sys.argv
+        self.cal.XuTransport = FakeTransport
+        with tempfile.TemporaryDirectory() as tmp:
+            sys.argv = ["pika_calibration.py", "--node", "/dev/videoX",
+                        "--out", tmp, "--props", "4026,4034"]
+            try:
+                from contextlib import redirect_stdout
+                import io
+                with redirect_stdout(io.StringIO()):
+                    rc = self.cal.main()
+            finally:
+                self.cal.XuTransport, sys.argv = real_transport, real_argv
+            self.assertEqual(rc, 0)
+            manifest = json.loads((Path(tmp) / "manifest.json").read_text())
+            self.assertEqual(manifest["xulength"], 64)
+            by_prop = {e["property"]: e for e in manifest["properties"]}
+            self.assertEqual(sorted(by_prop), [4026, 4034])
+            for prop, entry in by_prop.items():
+                blob = bytes.fromhex(entry["raw_hex"])
+                on_disk = (Path(tmp) / ("prop_%d.bin" % prop)).read_bytes()
+                self.assertEqual(on_disk, blob)
+                self.assertEqual(entry["bytes_read"], len(on_disk))
+                self.assertEqual(entry["sha256"],
+                                 __import__("hashlib").sha256(blob).hexdigest())
+
+    def test_report_carries_the_partial_read_warning_to_the_operator(self):
+        # An operator reading stdout must not see a truncated structure
+        # presented like a complete one.
+        from contextlib import redirect_stdout
+        import io
+        results = self.cal.dump(self.device(), [(4027, "OB_RAW_DATA_ALIGN_CALIB_PARAM",
+                                                 "OBCameraParam_Internal_V0")])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.cal.report(results)
+        text = buf.getvalue()
+        self.assertIn("complete=False", text)
+        self.assertIn("ignores the offset", text)
+
+    def test_depth_calibration_decodes_to_the_measured_values(self):
+        decoded, warnings = self.cal.decode(4026, self.DEPTH_CALIB)
+        self.assertEqual(decoded["depth_mode"], 1)
+        self.assertAlmostEqual(decoded["baseline_mm"], -67.90750885009766)
+        self.assertEqual(decoded["z0"], 0.0)
+        self.assertAlmostEqual(decoded["focal_pix"], 1497.51220703125)
+        self.assertEqual(decoded["unit_mm"], 1.0)
+        self.assertEqual(decoded["disp_offset"], 250.0)
+        self.assertEqual(decoded["invalid_disp"], 0)
+        # z0 is what the SDK would use as the absolute depth scale, so the tool
+        # has to say the baseline/focal pair is not a working depth equation.
+        self.assertTrue(any("z0 is 0" in w for w in warnings))
+        self.assertTrue(any("baseline is negative" in w for w in warnings))
+
+    def test_camera_param_decodes_intrinsics_and_flags_the_unreachable_rest(self):
+        decoded, warnings = self.cal.decode(4027, self.CAMERA_PARAM)
+        depth = decoded["depth_intrinsic"]
+        self.assertAlmostEqual(depth["fx"], 1497.51220703125)
+        self.assertAlmostEqual(depth["cx"], 518.1568603515625)
+        self.assertEqual((depth["width"], depth["height"]), (1280, 960))
+        rgb = decoded["rgb_intrinsic"]
+        self.assertAlmostEqual(rgb["fx"], 1485.0537109375)
+        self.assertAlmostEqual(rgb["cy"], 479.352783203125)
+        self.assertNotIn("depth_distortion", decoded)
+        self.assertNotIn("transform", decoded)
+        self.assertTrue(any("54 of the 152" in w for w in warnings))
+
+    def test_camera_param_flags_a_transform_that_is_not_a_rotation(self):
+        # The SDK puts a 3x3 rotation at offset 104. If the bytes there are not
+        # orthonormal the offset is wrong, and saying so beats reporting a
+        # plausible-looking matrix.
+        decoded, warnings = self.cal.decode(4027, self.CAMERA_PARAM + bytes(98))
+        self.assertIn("transform", decoded)
+        self.assertTrue(any("do not form an orthonormal rotation" in w
+                            for w in warnings))
+
+    def test_work_mode_list_decodes_as_whole_records(self):
+        decoded, warnings = self.cal.decode(4034, self.WORK_MODES)
+        self.assertEqual(warnings, [])
+        self.assertEqual([rec["name"] for rec in decoded],
+                         ["Laser Lines Scan", "Speckle Scan", "Factory Calibration"])
+        self.assertEqual(decoded[0]["checksum"],
+                         "0e73d8ce4f934fd38b0e813768728dc3")
+        self.assertEqual(decoded[2]["option_code"], 6)
+
+    def test_a_part_record_at_the_end_is_flagged(self):
+        _decoded, warnings = self.cal.decode(4034, self.WORK_MODES[:100])
+        self.assertTrue(any("not a whole number" in w for w in warnings))
+
+    def test_a_property_with_no_evidenced_layout_is_left_raw(self):
+        decoded, note = self.cal.decode(4024, bytes.fromhex(
+            "0005c0030005c00303000000803f0000000000000000"))
+        self.assertIsNone(decoded)
+        self.assertIn("no decoder", note[0])
 
 
 if __name__ == "__main__":

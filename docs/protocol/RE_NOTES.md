@@ -221,6 +221,101 @@ Pika: it is recognised and named, and `gui_python/scanners.py` correctly keeps
 it out of `DRIVABLE`. The next milestone is the pattern sequence and a depth
 decoder, not more projector work and not more capture plumbing.
 
+### Reading the calibration back (2026-11-21): paging is per-property, and one property will not give up the whole structure
+
+`tools/pika_calibration.py` reads the factory calibration off the device. It is
+read-only: the only opcodes it puts on the bus are 3, 17, 18, 26, 27, 28, 29,
+30, 31, and the test suite asserts that no write opcode (2, 4, 19) appears in
+any calibration request. Three things had to be settled before the bytes meant
+anything.
+
+**Padding is not content.** Every reply carries `sizeInHalfWords` at word 3.
+The content is `sizeInHalfWords*2 - 2` bytes — the two header words — and
+everything after that inside the URB is padding the device does not count. On
+this unit the negotiated transfer is 64 bytes, so the 28-byte 4026 property
+comes back with 34 bytes of padding behind it. Taking the whole transfer
+appends bytes the device never declared, and a structure decoded from it grows
+members that look plausible.
+
+**A structure read is a three-step session, not one GET.**
+
+| step | opcode | args | reply after the 4-word header |
+| --- | --- | --- | --- |
+| INIT_STRUCTURE_DATA | 29 | `prop:u32, 0:u32` | `cmdVer:u16, dataSize:u32` |
+| READ_STRUCTURE_DATA | 30 | `prop:u32, offset:u32, size:u32` | `dataSize:u32`, then the bytes |
+| FINISH_STRUCTURE_DATA | 31 | `prop:u32` | nothing |
+
+The legacy single-shot `get_structure_data` (opcode 3, `prop:u32`) still
+answers on this firmware and is kept as a fallback for when INIT is refused.
+INIT opening a session means FINISH has to run even when the reply is too
+short to use or a READ dies mid-property; leaving a session open hands state to
+whatever touches the scanner next.
+
+**Paging is per-property, and 4027 lies about it.** Measured on the bench
+unit (interface 2, `xulength=64`, so the reader asks for 54 bytes per READ):
+
+| property | INIT declares | what came back |
+| --- | --- | --- |
+| 4026 `OB_RAW_DATA_DEPTH_CALIB_PARAM` | 28 B | whole, one page, offset honoured |
+| 4034 `OB_RAW_DATA_DEPTH_ALG_MODE_LIST` | 156 B | whole, three pages of 54 + 54 + 48, offset honoured |
+| 4027 `OB_RAW_DATA_ALIGN_CALIB_PARAM` | 152 B | 54 B only — the offset is read but ignored, and every READ returns the bytes already served at offset 0 |
+
+4027 is the one that holds the camera intrinsics and the DE→RGB transform, so
+this is the blocker. The reader compares each page against the page already
+served at offset 0 and stops when they match, rather than concatenating repeats
+into a full-length blob: the dump records `complete=False` with the 54
+reachable bytes and says so. Fabricating 152 bytes out of a 54-byte reply is
+how a decoder ends up with a transform assembled from copies of the intrinsics.
+
+**Layouts, and what this unit reports** (bytes captured to `prop_*.bin` and
+decoded by `tools/pika_calibration.py`; these are the values off one unit, not
+a spec):
+
+- **4026 — `OBDepthCalibrationParam`, 28 B**: `depthMode:u32`, then
+  `baseline, z0, focalPix, unit, dispOffset:f32`, then `invalidDisp:i32`.
+  This unit: depthMode 1, baseline −67.9075 mm, z0 0.0, focalPix 1497.5122 px,
+  unit 1.0, dispOffset 250.0, invalidDisp 0. Two warnings ship with it and
+  neither is cosmetic: `z0 == 0` means the SDK's disparity→depth equation
+  (`zpd = z0`, G2AlgParamManager) gets no absolute scale from this field, and
+  the negative baseline's sign convention is not established.
+- **4027 — `OBCameraParam_Internal_V0`, 152 B declared, 54 reachable**: each
+  camera block is `fx, fy, cx, cy:f32` then `width, height:u16` — 20 B — depth
+  first, then rgb, then distortion (8 f32 each) and the transform (rot 9 f32,
+  trans 3 f32). From the reachable 54: depth fx = fy = 1497.5122,
+  cx = 518.15686, cy = 487.48758, 1280×960; rgb fx = 1485.0537,
+  fy = 1485.6195, cx = 639.39404, cy = 479.35278, 1280×960. The rotation,
+  translation and both distortion vectors — the last 98 bytes — are what the
+  offset bug hides. Two things corroborate the offsets: depth `fx` is exactly
+  4026's `focalPix`, and the depth intrinsic is for 1280×960, which is the
+  `De` capture format the frames arrive in.
+- **4034 — 3 × `OBDepthWorkMode_Internal`, 52 B each**: `checksum:u8[16]`,
+  `name:char[32]`, `optionCode:u32`. This unit: "Laser Lines Scan",
+  "Speckle Scan", "Factory Calibration" — all optionCode 6.
+- **4024 — `OB_RAW_DATA_D2C_ALIGN_SUPPORT_PROFILE_LIST`, 22 B**: read back
+  whole; its layout is not evidenced by these bytes.
+
+Decoded output is cross-checked before it is trusted: non-finite floats, an
+implausible image size, distortion coefficients no distortion model would use,
+a rotation that is not orthonormal, a structure shorter than its layout and a
+record list that is not a whole number of records are all reported as warnings
+rather than passed along as numbers. Two of those warnings came back with the
+real bytes and are findings, not noise: `z0 == 0` and a negative baseline.
+Each property is read twice by default and the hashes compared — a repeat that
+comes back empty is reported as uncomparable, not as agreement.
+
+**Still not settled:** how to reach the remaining 98 bytes of 4027. The
+candidate neighbours were probed read-only on 2026-11-21 — 4036
+`IMU_CALIB_PARAM`, 4037 `DE_IR_RECTIFY_PARAMS`, 4041
+`DEVICE_EXTENSION_INFORMATION`, 4045–4047 `DUAL_CAMERA_PARAMS_0..2`, 4049
+`OPENNI_DEPTH_PROCESSOR_PARAM` — and this firmware refuses every one of them,
+both the INIT (29) and the single-shot (3) route, with `INVALID_REQUEST`. So
+the transform is not hiding under an adjacent id; what is left is a different
+`cmdVer` in the INIT, a property id outside this list, or the HID interface.
+Re-reading the four that do answer, twice each, gave byte-identical content to
+the earlier capture of the same session — the same sha256 for all four — which
+is what "factory-fixed" has to mean before a decoder relies on it. Whether any
+of this holds across units is untested: one unit, one session.
+
 ## The vendor's tracking is geometry, on the host; markers are not tracked here (2026-10-31)
 
 Asked whether the POP 4's "built-in AI" could be retrained for tracking.

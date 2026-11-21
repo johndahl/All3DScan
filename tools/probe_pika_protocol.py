@@ -75,7 +75,20 @@ HP_RESPONSE_MAGIC = 0x4252  # 'BR'
 
 OPCODE_GET_PROPERTY = 1
 OPCODE_SET_PROPERTY = 2
+OPCODE_GET_STRUCTURE_DATA = 3
 OPCODE_HEARTBEAT_AND_STATE = 5
+# The read half of the raw/structure commands. Only the read directions are
+# named here: the SDK's SET_STRUCTURE_DATA (4) and the v1.1 write list commands
+# (32/33/34) can rewrite factory calibration, and nothing in this project has
+# any business sending them.
+OPCODE_INIT_READ_RAW_DATA = 17
+OPCODE_READ_RAW_DATA = 18
+OPCODE_FINISH_READ_RAW_DATA = 19
+OPCODE_GET_COMMAND_VERSION_V1_1 = 26
+OPCODE_GET_STRUCTURE_DATA_V1_1 = 27
+OPCODE_INIT_READ_STRUCT_DATA_LIST_V1_1 = 29
+OPCODE_READ_STRUCT_DATA_LIST_V1_1 = 30
+OPCODE_FINISH_READ_STRUCT_DATA_LIST_V1_1 = 31
 OPCODE_GET_PROTOCOL_VERSION = 0xFE
 
 PROP_LASER = 3
@@ -172,12 +185,82 @@ def build_protocol_version():
     return req_header(OPCODE_GET_PROTOCOL_VERSION, 0)
 
 
+# --- read-only structure / raw-data requests -------------------------------
+# Layouts are the SDK's own (Protocol.cpp initGetStructureDataReq,
+# initStartGetStructureDataListReq, initGetStructureDataListReq,
+# initReadRawDataReq): a bare propertyId is 2 half-words, and the paged reads
+# carry propertyId + offset + size = 6 half-words.
+
+def build_get_structure_data(prop_id):
+    return req_header(OPCODE_GET_STRUCTURE_DATA, 2) + struct.pack('<I', prop_id)
+
+
+def build_command_version(prop_id):
+    return req_header(OPCODE_GET_COMMAND_VERSION_V1_1, 2) + struct.pack('<I', prop_id)
+
+
+def build_init_structure_list(prop_id):
+    return req_header(OPCODE_INIT_READ_STRUCT_DATA_LIST_V1_1, 2) + struct.pack('<I', prop_id)
+
+
+def build_read_structure_list(prop_id, offset, size):
+    return (req_header(OPCODE_READ_STRUCT_DATA_LIST_V1_1, 6)
+            + struct.pack('<III', prop_id, offset, size))
+
+
+def build_finish_structure_list(prop_id):
+    return req_header(OPCODE_FINISH_READ_STRUCT_DATA_LIST_V1_1, 2) + struct.pack('<I', prop_id)
+
+
+def build_init_read_raw(prop_id):
+    return req_header(OPCODE_INIT_READ_RAW_DATA, 2) + struct.pack('<I', prop_id)
+
+
+def build_read_raw(prop_id, offset, size):
+    return (req_header(OPCODE_READ_RAW_DATA, 6)
+            + struct.pack('<III', prop_id, offset, size))
+
+
+def build_finish_read_raw(prop_id):
+    return req_header(OPCODE_FINISH_READ_RAW_DATA, 2) + struct.pack('<I', prop_id)
+
+
 def parse_response(data):
+    """Split one reply frame.
+
+    sizeInHalfWords counts what the device puts after the fixed part of the
+    reply header, errorCode included, so the payload is sizeInHalfWords*2 - 2
+    (the SDK's getStructureDataSize / getStructureDataSizeV1_1 do the same
+    subtraction). The XU transfer is a fixed 64 bytes whatever the device
+    declares, so the buffer always runs past the answer: `data` is the slice
+    the device actually declared, `payload` is everything the ioctl handed back
+    including the padding. Anything that decides how much of a reply is real
+    must use `declared`/`data`, not len(payload).
+    """
     if len(data) < 10:
         return None
     magic, size_hw, opcode, req_id, err = struct.unpack('<HHHHH', data[:10])
+    payload = data[10:]
+    declared = max(0, size_hw * 2 - 2)
     return {'magic': magic, 'size_hw': size_hw, 'opcode': opcode,
-            'req_id': req_id, 'error': err, 'payload': data[10:]}
+            'req_id': req_id, 'error': err, 'payload': payload,
+            'declared': declared, 'data': payload[:declared]}
+
+
+def property_values(parsed):
+    """The five int32s a GET_PROPERTY reply reports, or None if it declares
+    fewer.
+
+    The reply buffer is always the full negotiated transfer length, so
+    `len(payload) >= 20` says nothing: it stays true when the device declared
+    no payload at all and the rest is padding. The declared length is what
+    separates the answer from the padding.
+    """
+    if not parsed or parsed.get('error'):
+        return None
+    if parsed.get('declared', 0) < 20:
+        return None
+    return struct.unpack('<5i', parsed['data'][:20])
 
 
 def describe_error(err):
@@ -252,6 +335,7 @@ class XuTransport:
         what makes a read after a failed write trustworthy.
         """
         want = struct.unpack('<H', request[6:8])[0]
+        want_opcode = struct.unpack('<H', request[4:6])[0]
         last = None
         for attempt in range(retries):
             try:
@@ -263,6 +347,14 @@ class XuTransport:
                         continue
                     if parsed['req_id'] != want:
                         continue  # a stale reply from an earlier request
+                    if parsed['opcode'] != want_opcode:
+                        # The id alone is not enough. The SDK checks the opcode
+                        # of every reply it accepts (Protocol.cpp checkRespHeader
+                        # rejects a mismatch); a reply carrying some other
+                        # opcode is an answer to a request we did not just
+                        # send, whatever its id looks like. Measured on this
+                        # Pika: every reply echoes the opcode it answers.
+                        continue
                     if parsed['error'] == 0x0003 and attempt < retries - 1:
                         time.sleep(0.1)
                         break
@@ -274,7 +366,7 @@ class XuTransport:
             raise last
         # Never hand back None: every caller indexes the result.
         return {'magic': 0, 'size_hw': 0, 'opcode': 0, 'req_id': want,
-                'error': 0xFFFF, 'payload': b''}
+                'error': 0xFFFF, 'payload': b'', 'declared': 0, 'data': b''}
 
 
 def capture_frames(node, width=1280, height=960, fps=30, count=8):
@@ -416,12 +508,19 @@ def restore_baseline(transport, baseline, gates, modifiers, force_clean=False):
             target = baseline[pid]
         try:
             r = transport.transceive(build_get_property(pid))
-            cur = struct.unpack('<i', r['payload'][:4])[0]
-            if cur == target:
-                continue
+            values = property_values(r)
+            if values is None:
+                # Without a declared payload there is no current value to
+                # compare against, so writing the target is the only safe move.
+                print('restore %-4d current value unreadable (%s), writing %d'
+                      % (pid, describe_error(r['error']), target))
+            else:
+                cur = values[0]
+                if cur == target:
+                    continue
             r = transport.transceive(build_set_property(pid, target))
-            print('restore %-4d %d -> %d err=%s'
-                  % (pid, cur, target, describe_error(r['error'])))
+            print('restore %-4d -> %d err=%s'
+                  % (pid, target, describe_error(r['error'])))
         except Exception as e:
             print('restore prop %d failed: %s' % (pid, e))
 
@@ -498,13 +597,14 @@ def main():
         for pid in (PROP_LASER, PROP_FLOOD, PROP_FAN_WORK_MODE, PROP_WATCHDOG):
             try:
                 r = t.transceive(build_get_property(pid))
-                if len(r['payload']) >= 20:
-                    cur, mx, mn, dflt, step = struct.unpack('<5i', r['payload'][:20])
+                values = property_values(r)
+                if values:
+                    cur, mx, mn, dflt, step = values
                     print('GET prop %-4d err=%s cur=%s max=%s min=%s def=%s step=%s'
                           % (pid, describe_error(r['error']), cur, mx, mn, dflt, step))
                 else:
-                    print('GET prop %-4d err=%s payload=%s'
-                          % (pid, describe_error(r['error']), r['payload'][:8].hex()))
+                    print('GET prop %-4d err=%s declared=%d bytes'
+                          % (pid, describe_error(r['error']), r.get('declared', 0)))
             except Exception as e:
                 print('GET prop %d failed: %s' % (pid, e))
 
@@ -514,8 +614,9 @@ def main():
         # Read + set IR exposure (prop 2026) like the reference recorder.
         try:
             r = t.transceive(build_get_property(PROP_EXPOSURE))
-            if len(r['payload']) >= 20:
-                cur, mx, mn, dflt, step = struct.unpack('<5i', r['payload'][:20])
+            values = property_values(r)
+            if values:
+                cur, mx, mn, dflt, step = values
                 print('exposure prop 2026: cur=%s max=%s min=%s def=%s step=%s'
                       % (cur, mx, mn, dflt, step))
                 baseline[PROP_EXPOSURE] = cur
@@ -539,8 +640,9 @@ def main():
         for pid in GATES + MODIFIERS:
             try:
                 r = t.transceive(build_get_property(pid))
-                if len(r['payload']) >= 20:
-                    cur = struct.unpack('<i', r['payload'][:4])[0]
+                values = property_values(r)
+                if values:
+                    cur = values[0]
                     baseline[pid] = cur
                     print('baseline prop %-4d cur=%d' % (pid, cur))
             except Exception as e:
