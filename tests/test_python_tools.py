@@ -1259,5 +1259,350 @@ class PikaCalibrationReadTests(unittest.TestCase):
         self.assertIn("no decoder", note[0])
 
 
+class PikaModeProbeTests(unittest.TestCase):
+    """tools/pika_mode_probe.py against fake transports and synthetic frames."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mode = load_module(
+            "pika_mode_probe", ROOT / "tools" / "pika_mode_probe.py"
+        )
+
+    @staticmethod
+    def _line_frame(width=64, height=64):
+        frame = bytearray(width * height)
+        for y in range(0, height, 4):
+            for x in range(width):
+                frame[y * width + x] = 200
+        return bytes(frame)
+
+    @staticmethod
+    def _speckle_frame(width=64, height=64):
+        frame = bytearray(width * height)
+        for y in range(0, height, 3):
+            for x in range(0, width, 3):
+                frame[y * width + x] = 200
+        return bytes(frame)
+
+    class FakeProbeTransport:
+        def __init__(self):
+            self.sent = []
+
+        @staticmethod
+        def _reply(opcode, req, err, payload=b""):
+            return {
+                "magic": 0x4252,
+                "size_hw": len(payload) // 2 + 1,
+                "opcode": opcode,
+                "req_id": req,
+                "error": err,
+                "payload": payload,
+                "declared": len(payload),
+                "data": payload,
+            }
+
+        def transceive(self, request, retries=3):
+            _magic, _size, opcode, req = struct.unpack("<HHHH", request[:8])
+            args = struct.unpack("<III", (request[8:20] + b"\x00" * 12)[:12])
+            self.sent.append((opcode, args))
+            if opcode == 1:
+                if args[0] == 4033:
+                    return self._reply(opcode, req, 0,
+                                       struct.pack("<5i", 2, 6, 0, 6, 1))
+                return self._reply(opcode, req, 6, b"")
+            if opcode == 26:
+                return self._reply(opcode, req, 0, struct.pack("<H", 1))
+            if opcode == 27:
+                if args[0] == 1043:
+                    name = b"Laser Lines Scan"
+                    record = (b"\x11" * 16 + name + b"\x00" * (32 - len(name))
+                              + struct.pack("<I", 4034))
+                    return self._reply(opcode, req, 0,
+                                       struct.pack("<H", 1) + record)
+                return self._reply(opcode, req, 6, b"")
+            if opcode == 29:
+                return self._reply(opcode, req, 0, struct.pack("<HI", 1, 156))
+            if opcode == 31:
+                return self._reply(opcode, req, 0, b"")
+            return self._reply(opcode, req, 1, b"")
+
+    def test_parse_props_accepts_ranges_and_lists(self):
+        self.assertEqual(self.mode.parse_props("4026,4034-4036"),
+                         (4026, 4034, 4035, 4036))
+        self.assertEqual(self.mode.parse_props(""), self.mode.DEFAULT_PROPS)
+
+    def test_pattern_signature_separates_line_speckle_and_dark(self):
+        line = self.mode.pattern_signature(self._line_frame(), 64, 64, step=1)
+        speckle = self.mode.pattern_signature(self._speckle_frame(), 64, 64, step=1)
+        dark = self.mode.pattern_signature(bytes(64 * 64), 64, 64, step=1)
+        self.assertEqual(line["kind"], "line-like")
+        self.assertEqual(speckle["kind"], "speckle-like")
+        self.assertEqual(dark["kind"], "dark/ambient")
+        self.assertGreater(line["max_run_fraction"], 0.5)
+        self.assertLess(speckle["max_run_fraction"], 0.25)
+        self.assertGreater(speckle["local_diff"], 18.0)
+
+    def test_probe_candidates_uses_read_opcodes_and_finishes_sessions(self):
+        fake = self.FakeProbeTransport()
+        result = self.mode.probe_candidates(fake, props=(4033, 4034))
+        self.assertEqual(result["write_opcodes_sent"], [])
+        self.assertEqual(sorted(set(op for op, _ in fake.sent)),
+                         [1, 26, 29, 31])
+        self.assertEqual([p["property"] for p in result["properties"]],
+                         [4033, 4034])
+        self.assertEqual(result["properties"][0]["values"], (2, 6, 0, 6, 1))
+        self.assertEqual(result["properties"][1]["error"], "NOT_FOUND")
+        self.assertEqual(result["structures"][0]["declared_total"], 156)
+        self.assertEqual([args[0] for op, args in fake.sent if op == 31],
+                         [4033, 4034])
+
+    def test_default_presets_only_touch_known_illumination_properties(self):
+        known = {3, 6, 152, 153, 156, 157, 158, 219, 221, 98, 178, 179, 192}
+        for preset in self.mode.DEFAULT_PRESETS:
+            self.assertIn(preset, self.mode.PRESETS)
+            for prop in self.mode.PRESETS[preset]:
+                self.assertIn(prop, known)
+
+    def test_capture_mode_evidence_classifies_synthetic_frames_and_restores(self):
+        restored = []
+        original = (self.mode.illuminate, self.mode.teardown_illumination,
+                    self.mode.capture)
+        try:
+            self.mode.illuminate = lambda node, preset, exposure: (object(), {"3": 0})
+            self.mode.teardown_illumination = lambda transport, baseline: restored.append(True)
+            frame = self._line_frame()
+            self.mode.capture = lambda node_pair, pix, fps, frames, skip=0, with_meta=True: (
+                [(0, frame, 1000), (1, frame, 1030)],
+                [None, None],
+                {"width": 64, "height": 64, "fourcc": "GREY",
+                 "frame_bytes": len(frame), "fps": 30, "short_frames": 0},
+            )
+            result = self.mode.capture_mode_evidence(
+                {"capture": "/dev/video-test"}, "line-mode-0", 0, 30, 2, 0,
+                64, 64, 1, None, False)
+        finally:
+            self.mode.illuminate, self.mode.teardown_illumination, self.mode.capture = original
+        self.assertEqual(result["dominant_kind"], "line-like")
+        self.assertEqual(restored, [True])
+        self.assertEqual(result["pair_groups"], [[0, 1]])
+
+    def test_read_current_work_mode_uses_opcode_27_and_decodes_record(self):
+        fake = self.FakeProbeTransport()
+        result = self.mode.read_current_work_mode(fake, 1043)
+        self.assertEqual([op for op, _ in fake.sent], [27])
+        self.assertEqual(fake.sent[0][0], 27)
+        self.assertEqual(fake.sent[0][1][0], 1043)
+        self.assertEqual(result["cmd_ver"], 1)
+        self.assertEqual(result["record"]["name"], "Laser Lines Scan")
+        self.assertEqual(result["record"]["option_code"], 4034)
+        self.assertEqual(result["warnings"], [])
+
+    def test_current_mode_matches_the_4034_list(self):
+        fake = self.FakeProbeTransport()
+        current = self.mode.read_current_work_modes(fake, (1043,))
+        modes = {"modes": [{"checksum": current[0]["record"]["checksum"],
+                            "name": "Laser Lines Scan", "option_code": 4034}]}
+        matches = self.mode.match_current_to_list(current, modes)
+        self.assertEqual(matches[0]["matched_by"], "checksum")
+        self.assertTrue(matches[0]["in_list"])
+        self.assertEqual(matches[0]["list_index"], 0)
+
+    def test_capture_mode_timeline_reports_transition_and_restores(self):
+        restored = []
+        original = (self.mode.illuminate, self.mode.teardown_illumination,
+                    self.mode.V4l2Stream)
+        dark = bytes(64 * 64)
+        line = self._line_frame()
+
+        class FakeStream:
+            def __init__(self, node, buf_type, pix=None, fps=None, buffer_count=4):
+                self.node = node
+                self.width, self.height = 64, 64
+                self.fourcc = "GREY"
+                self.frame_bytes = len(line)
+                self.i = 0
+                self.closed = False
+
+            def read(self, timeout=2.0):
+                self.i += 1
+                frame = dark if self.i <= 3 else line
+                # one second of kernel time per frame, so the step the write
+                # lands on is readable rather than sub-millisecond
+                return (self.i, frame, 1000000 * self.i)
+
+            def close(self):
+                self.closed = True
+
+        try:
+            self.mode.illuminate = lambda node, preset, exposure: (object(), {"3": 0})
+            self.mode.teardown_illumination = lambda transport, baseline: restored.append(True)
+            self.mode.V4l2Stream = FakeStream
+            result = self.mode.capture_mode_timeline(
+                {"capture": "/dev/video-test"}, "line-mode-0", 0, 30,
+                seconds=0.05, sample_every=1, width=64, height=64, step=1,
+                baseline_seconds=0.0, mid_stream_write=True)
+        finally:
+            self.mode.illuminate, self.mode.teardown_illumination, self.mode.V4l2Stream = original
+        self.assertEqual(restored, [True])
+        self.assertEqual(result["dominant_kind"], "line-like")
+        kinds = [e["signature"]["kind"] for e in result["frames"]]
+        self.assertEqual(kinds[0], "dark/ambient")
+        self.assertIn("line-like", kinds)
+        self.assertEqual(result["transitions"]["events"][0]["kind"], "dark/ambient")
+        self.assertIn("line-like", result["transitions"]["first_seen"])
+        self.assertGreater(result["transitions"]["first_seen"]["line-like"],
+                           result["transitions"]["first_seen"]["dark/ambient"])
+        # The write is a located step inside the record, not the start of it:
+        # the dark frames before it are what make the step mean anything.
+        self.assertEqual(result["passive"], False)
+        self.assertEqual(result["illumination_order"], "mid-stream")
+        self.assertEqual(result["frames"][0]["since_write_s"], 0.0)
+        self.assertEqual(result["transitions"]["first_seen"]["line-like"], 3.0)
+
+    def test_timeline_writes_before_the_stream_by_default(self):
+        """Mid-stream gate writes do nothing, so the default order is write-first."""
+        events = []
+        original = (self.mode.illuminate, self.mode.teardown_illumination,
+                    self.mode.V4l2Stream)
+        dark = bytes(64 * 64)
+
+        class FakeStream:
+            def __init__(self, node, buf_type, pix=None, fps=None, buffer_count=4):
+                events.append('stream')
+                self.node = node
+                self.width, self.height = 64, 64
+                self.fourcc = "GREY"
+                self.frame_bytes = len(dark)
+                self.i = 0
+
+            def read(self, timeout=2.0):
+                self.i += 1
+                return (self.i, dark, 1000000 * self.i)
+
+            def close(self):
+                pass
+
+        try:
+            self.mode.illuminate = lambda node, preset, exposure: (
+                events.append('write') or (object(), {"3": 0}))
+            self.mode.teardown_illumination = lambda transport, baseline: None
+            self.mode.V4l2Stream = FakeStream
+            result = self.mode.capture_mode_timeline(
+                {"capture": "/dev/video-test"}, "mixed-blue", 0, 30,
+                seconds=0.05, sample_every=1, width=64, height=64, step=1)
+        finally:
+            self.mode.illuminate, self.mode.teardown_illumination, self.mode.V4l2Stream = original
+        self.assertEqual(events, ['write', 'stream'])
+        self.assertEqual(result["illumination_order"], "before-stream")
+        self.assertIsNotNone(result["illumination_applied_at_s"])
+        self.assertIsNotNone(result["stream_opened_at_s"])
+        self.assertTrue(all(e["since_write_s"] is not None
+                            for e in result["frames"]))
+
+    def test_watch_preset_streams_without_a_single_write(self):
+        """'watch' is the firmware-owns-the-laser case: no XU traffic at all."""
+        calls = []
+        restored = []
+        original = (self.mode.illuminate, self.mode.teardown_illumination,
+                    self.mode.V4l2Stream)
+        dark = bytes(64 * 64)
+
+        class FakeStream:
+            def __init__(self, node, buf_type, pix=None, fps=None, buffer_count=4):
+                self.node = node
+                self.width, self.height = 64, 64
+                self.fourcc = "GREY"
+                self.frame_bytes = len(dark)
+                self.i = 0
+
+            def read(self, timeout=2.0):
+                self.i += 1
+                return (self.i, dark, 1000 + self.i)
+
+            def close(self):
+                pass
+
+        try:
+            self.mode.illuminate = lambda *a, **kw: calls.append(a)
+            self.mode.teardown_illumination = lambda transport, baseline: restored.append(transport)
+            self.mode.V4l2Stream = FakeStream
+            result = self.mode.capture_mode_timeline(
+                {"capture": "/dev/video-test"}, self.mode.PASSIVE_PRESET, 0, 30,
+                seconds=0.05, sample_every=1, width=64, height=64, step=1,
+                baseline_seconds=0.0)
+        finally:
+            self.mode.illuminate, self.mode.teardown_illumination, self.mode.V4l2Stream = original
+        self.assertEqual(calls, [])
+        self.assertEqual(restored, [None])
+        self.assertTrue(result["passive"])
+        self.assertIsNone(result["illumination_applied_at_s"])
+        self.assertEqual(result["dominant_kind"], "dark/ambient")
+        self.assertTrue(all(e["since_write_s"] is None for e in result["frames"]))
+
+    def test_resolve_preset_separates_watch_from_the_written_presets(self):
+        self.assertIsNone(self.mode.resolve_preset(self.mode.PASSIVE_PRESET))
+        self.assertEqual(self.mode.resolve_preset("mixed-blue"),
+                         self.mode.PRESETS["mixed-blue"])
+        with self.assertRaises(ValueError):
+            self.mode.resolve_preset("not-a-preset")
+        self.assertNotIn(self.mode.PASSIVE_PRESET, self.mode.PRESETS)
+
+    def test_timeline_settled_is_where_the_pattern_stops_changing(self):
+        def entry(kind, elapsed, since=None):
+            return {"elapsed_s": elapsed, "since_write_s": since, "index": 0,
+                    "signature": {"kind": kind}}
+
+        entries = ([entry("dark/ambient", 0.0, -1.0)] * 2
+                   + [entry("lit/unclassified", 1.0, 0.2)] * 2
+                   + [entry("line-like", 2.0, 5.0)] * 4)
+        got = self.mode._timeline_transitions(entries)
+        self.assertEqual(got["first_seen"]["dark/ambient"], -1.0)
+        self.assertEqual(got["first_seen"]["line-like"], 5.0)
+        self.assertEqual(got["settled"]["kind"], "line-like")
+        self.assertEqual(got["settled"]["at_s"], 5.0)
+        self.assertEqual(got["settled"]["stable_samples"], 4)
+        # No write in the run: fall back to the wall clock, never None.
+        plain = [entry("dark/ambient", 0.0), entry("dark/ambient", 1.0)]
+        self.assertEqual(self.mode._timeline_transitions(plain)["settled"]["at_s"], 0.0)
+
+
+class PikaCalibrationWorkModeRecordTests(unittest.TestCase):
+    """The single-record decoder shared by 1043 and the 4034 list."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cal = load_module(
+            "pika_calibration_for_work_modes",
+            ROOT / "tools" / "pika_calibration.py",
+        )
+
+    @staticmethod
+    def _record(name=b"Laser Lines Scan", checksum=b"\x11" * 16, option=4034,
+                versioned=False):
+        rec = checksum + name + b"\x00" * (32 - len(name)) + struct.pack("<I", option)
+        if versioned:
+            rec += struct.pack("<I", 1) + b"\x00" * 8
+        return rec
+
+    def test_v1_record_is_52_bytes(self):
+        decoded, warnings = self.cal.decode_work_mode_record(self._record())
+        self.assertEqual(warnings, [])
+        self.assertEqual(decoded["name"], "Laser Lines Scan")
+        self.assertEqual(decoded["option_code"], 4034)
+        self.assertNotIn("version", decoded)
+
+    def test_v2_record_carries_version_and_ext_size(self):
+        decoded, warnings = self.cal.decode_work_mode_record(
+            self._record(versioned=True), versioned=True)
+        self.assertEqual(warnings, [])
+        self.assertEqual(decoded["version"], 1)
+        self.assertEqual(decoded["ext_size"], 0)
+
+    def test_short_record_is_reported_not_guessed(self):
+        decoded, warnings = self.cal.decode_work_mode_record(self._record()[:40])
+        self.assertIsNone(decoded)
+        self.assertIn("52 bytes", warnings[0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -195,6 +195,16 @@ def build_get_structure_data(prop_id):
     return req_header(OPCODE_GET_STRUCTURE_DATA, 2) + struct.pack('<I', prop_id)
 
 
+def build_get_structure_data_v1_1(prop_id):
+    """GET_STRUCTURE_DATA_V1_1 (27): read one v1.1 structure.
+
+    The SDK's initGetStructureDataReqV1_1 sends only the property id; the reply
+    carries cmdVer before the structure bytes. This is the read path for
+    OB_STRUCT_CURRENT_DEPTH_ALG_MODE (1043), which is not a paged list.
+    """
+    return req_header(OPCODE_GET_STRUCTURE_DATA_V1_1, 2) + struct.pack('<I', prop_id)
+
+
 def build_command_version(prop_id):
     return req_header(OPCODE_GET_COMMAND_VERSION_V1_1, 2) + struct.pack('<I', prop_id)
 

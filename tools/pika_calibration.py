@@ -284,6 +284,35 @@ def decode_camera_param(b):
     return d, warnings
 
 
+def decode_work_mode_record(b, versioned=False):
+    """Decode one OBDepthWorkMode_Internal/V2 record.
+
+    V1 is 52 bytes: checksum[16], name[32], optionCode. V2 is 64 bytes and
+    appends version, extSize and reserved. The current-mode property 1043 uses
+    V1; 1103 uses V2 when the firmware supports it.
+    """
+    warnings = []
+    minimum = 64 if versioned else 52
+    if len(b) < minimum:
+        return None, ['need %d bytes for %s work-mode record, have %d'
+                      % (minimum, 'V2' if versioned else 'V1', len(b))]
+    rec = b[:minimum]
+    raw_name = rec[16:48].split(b'\x00')[0]
+    if not all(32 <= c < 127 for c in raw_name):
+        warnings.append('work-mode record has a non-printable name')
+    out = {'checksum': rec[:16].hex(),
+           'name': raw_name.decode('ascii', 'replace'),
+           'option_code': struct.unpack('<I', rec[48:52])[0]}
+    if versioned:
+        out['version'] = struct.unpack('<I', rec[52:56])[0]
+        out['ext_size'] = rec[56]
+        out['reserved'] = rec[57:64].hex()
+        if out['ext_size']:
+            warnings.append('V2 work-mode record has extSize=%d, which the SDK '
+                            'says is currently zero' % out['ext_size'])
+    return out, warnings
+
+
 def decode_work_modes(b):
     """OBDepthWorkMode_Internal (SDK InternalTypes.hpp) = 52 bytes:
     uint8 checksum[16]; char name[32]; uint32 optionCode."""

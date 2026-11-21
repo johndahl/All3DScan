@@ -10,6 +10,50 @@ the application around it.
 
 ---
 
+## 2026-11-21 — Watching the Pika's own startup, and the gates refusing to move mid-stream
+
+The official app spends roughly ten seconds in line mode finding the object
+before the line pattern settles. Reproducing that here meant watching the
+scanner without competing with it, because the firmware owns the emitters
+during its own auto-alignment — `OB_PROP_LASER_CONTROL_INT` is the property
+that says so, and writing gates while the firmware is deciding fights it.
+
+**What the tool gained.** `tools/pika_mode_probe.py` takes a `watch` preset
+that opens the stream and writes nothing at all — no SET, no GET, no session.
+It also gained `--baseline-seconds`, `--mid-stream-write`, `--max-frames`,
+kernel-timestamp correlation for every sampled frame, and a `settled` figure:
+the point at which the last pattern kind stops changing, rather than the first
+frame in which it appeared. Frame saving went from every sampled frame to the
+brightest frame plus the first frame of each detected kind, because 1.2 MB
+each buys nothing over those.
+
+**Passive watching shows nothing to watch.** Fifteen seconds on `/dev/video2`:
+869 frames read, 0 dropped, and every one of the 57 sampled frames dark —
+mean 17.0, max 20, bright fraction 0.000, no row or column peak. Opening the
+capture node does not start an emitter. So the ten seconds the app spends
+there is not the firmware reacting to a stream opening; it is driven by
+whatever the app writes first, which is a work-mode switch, not a stream.
+
+**The gates do not move under a running stream.** Written before the stream
+opens, `mixed-blue` lights from the first sampled frame: mean 22.7, max 255,
+bright fraction 0.019, row peak 5.11, column peak 5.72, and it holds for the
+remaining 52 samples with no visible spin-up at one-second granularity. The
+same preset written one second into a running stream changed nothing — every
+frame stayed dark at mean 17.2, max 23 — and the preset after it got
+`SET 3 = 1 err=DEVICE_BUSY(3)`. That is the same restriction the SDK states
+for depth work modes, "cannot switch depth work mode while any stream is
+started", and it evidently covers the emitters too. The write order is now the
+default, with `--mid-stream-write` kept as the way to re-test it.
+
+**What did not resolve.** `line-mode-1` (192=1, 3=1) stayed dark in both
+timeline runs, gate 3 answering `DEVICE_BUSY(3)` there although the identical
+write was accepted in the short captures. Whether a long-running stream leaves
+the device in that state, or whether 192=1 is itself the problem, is not
+established. And the passive run answers the question "does the stream open
+start the laser" with no — it does not yet answer what does.
+
+---
+
 ## 2026-11-21 — The Pika's calibration comes off the bus, and one property keeps its last 98 bytes
 
 The open item left by the entry below was "no calibration has been read from
@@ -411,3 +455,8 @@ band is really narrower — whatever falls outside it is lost.
   here and nothing from it is wired up.
 - **Format readers are checked against Blender only**, not against Revo Scan,
   Creality or Einstar exports — which is where such readers usually break.
+- **The Pika's ~10 s line-mode startup is still not reproduced.** Watching the
+  capture node passively shows only dark frames, and writing gates before the
+  stream lights the projector with no visible spin-up — so the wait belongs to
+  the work-mode switch the vendor app performs, which this project has never
+  issued. Watching it needs the switch, not a longer stream.
