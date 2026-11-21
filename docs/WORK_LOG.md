@@ -10,7 +10,69 @@ the application around it.
 
 ---
 
-## 2026-11-21 — Buffers become observations, and a recording can stand in for the device
+## 2026-11-21 — The device labels its own exposures, and a refused restore turns out to be a work mode
+
+Three things, all of them about trusting the wrong signal.
+
+**The device says which buffer is lit.** The fifth u16 of every metadata record
+carries an exposure tag in its **low bit**: 1 is the pattern-lit exposure, 0 the
+ambient one. Replay now labels from that bit and keeps brightness as the control
+on it, counting any period where the two disagree. The evidence, across every
+infrared capture on this bench: the bit matched the brighter buffer in 11 of 11
+periods in one lit run and 15 of 15 across two runs, with no disagreement
+anywhere; and in an unlit run sitting at level 15.96–15.98 with a max of 17 —
+where the levels are one band and say nothing — the bit still split every period.
+That is the case that makes it worth having.
+
+Only the bit is the tag, which took a second look to see. The field takes exactly
+two values one apart inside a run (50082/50083 in one, 50338/50339 in another),
+so reading the whole field appears correct; but the upper fifteen bits are
+constant within a run and differ *between* runs, so they are per-run state, and a
+whole-field comparison would mislabel the moment they moved mid-run. The tag is
+now masked explicitly, and a period whose two buffers share the bit is left
+unlabelled rather than guessed.
+
+**A refused restore was being printed and dropped.** `restore_baseline` treated a
+`DEVICE_BUSY` answer as a completed write. It is not one: the device did not take
+the value, so the emitter is still in whatever state the run left it, and the next
+session reads that light as the baseline it should preserve. Refusals are now
+retried (bounded, because some clear and some do not) and what is left over is
+returned to the caller, which records it in the session result instead of
+reporting a clean teardown.
+
+**What was left over turned out not to be light at all.** Prop 192 had been
+refusing every SET on this unit for several sessions, and the tooling was warning
+"the unit may still be lit" about it. It is the work mode. In `Speckle Scan` the
+device holds 192 at 6 and refuses every other value — `SET 192 = 0` answers
+`UNKNOWN`, `SET 192 = 1` answers `DEVICE_BUSY`, and the value never moves — while
+in `Laser Lines Scan` writes of 0, 1, 4 and 6 all answer OK and read back what
+was written. No gate unlocks it: 192 was tried with 3, 6, 156, 158 and 221 held
+at 1, and every attempt was refused. So the earlier failures were a baseline read
+as 0 in one work mode being offered back to a unit now sitting in another, which
+refuses by design. The error code is not the signal — it varies between
+`DEVICE_BUSY` and `UNKNOWN` for the same refusal — the work mode is.
+
+The warning now says which kind of leftover it is: a gate left non-zero is light
+and is called that; every gate at 0 says the unit is dark, and a modifier among
+the leftovers points at the work mode rather than at a fault. Gate 152 turns out
+to be pinned the same way — `SET 152 = 1` answers `DEVICE_BUSY` in `Speckle Scan`
+and reads back 0 — so a preset's error code is no longer trusted as the verdict
+anywhere: `pika_capture.py` now reads every property back after writing it and
+says when the device holds something else. A short `--lit mixed-blue` run in
+`Speckle Scan` showed both refusals (192 stays 6, 152 stays 0) while gates 3 and
+158 were taken, and the run still lit — mean 22.3–23.4, max 255, two exposures
+per period — with the pattern left at the mode's own 192=6 rather than the
+requested 4. Bench state after this: unit in `Speckle Scan`, 192 reading 6 (that
+mode's own value), gates 3, 6, 152, 153, 156, 157, 158, 219 and 221 all reading 0
+and exposure back at its default 1000 — dark, and the restore reported the
+leftover as mode state, not as light.
+
+Tests 152 → 158, all passing (2 skipped). Written down in
+[`docs/protocol/RE_NOTES.md`](protocol/RE_NOTES.md): the exposure tag in the
+buffer-to-observation mapping, and a new entry on the work mode pinning props 192
+and 152.
+
+---
 
 Milestone 3 starts on the half that does not need the bench: what the incoming
 buffers mean, and replay so a decoder can be built against a file.
@@ -766,9 +828,14 @@ band is really narrower — whatever falls outside it is lost.
   up. What that is remains unmeasured.
 - **The laser-mode picture is sparse, not yet a line.** Gate 3 alone gives
   1,635 bright pixels over 129 columns and classifies as `dim/unclassified`;
-  adding gate 158 fills the frame instead of sharpening it. Whether the POP 4's
-  line pattern needs a different gate value than 1, an exposure setting, or a
-  pattern upload is the next question.
+  adding gate 158 fills the frame instead of sharpening it. There is now a
+  concrete reason to doubt those runs reached line mode at all: the `line-mode-*`
+  presets work by writing prop 192 to 1..6, and the unit refuses every write to
+  192 while it is in `Speckle Scan` — the mode it rests in. Those presets have to
+  be tried after `pika_session.py --mode 'Laser Lines Scan'`, with the write to
+  192 checked against its read-back rather than against its error code. Whether
+  the Pika's line pattern additionally needs a different gate value than 1, an
+  exposure setting, or a pattern upload is still open behind that.
 - **Whether the projector pattern survives a power cycle is still unknown.** The
   first attempt at that measurement is void: the unit had been nudged before the
   cable was reconnected, and the bright pixels are a pattern reflected off the

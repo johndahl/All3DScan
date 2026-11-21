@@ -1,5 +1,5 @@
 {
- "what": "The buffer timing and metadata counts of one real De-camera run, without the pixel payloads (29 MB of GREY is not a fixture). The kernel timestamps are the device's own, verbatim, so the frame-period grouping is tested against real arrival jitter rather than an idealised 3.1 ms.",
+ "what": "One real De-camera run reduced to what the buffer mapping turns on: the device's own kernel timestamps (verbatim, so the frame-period grouping is tested against real arrival jitter), the metadata record counts, the exposure slot the device tags each buffer with, and the sampled brightness of each buffer. The 29 MB of pixel payloads are not here.",
  "source": "tools/pika_capture.py --camera de --frames 24 --lit laser1 --out /tmp/pika_rec (2026-11-21)",
  "negotiated": {
   "node": "/dev/video2",
@@ -19,7 +19,7 @@
   "frame_periods": 13,
   "one_buffer_periods": 2,
   "two_buffer_periods": 11,
-  "levels": "24.47..29.96, cluster gap 5.43 against noise 0.01",
+  "levels": "24.48..24.50 and 29.93..29.96, cluster gap 5.43 against noise 0.01",
   "order_within_period": {
    "dL": 9,
    "Ld": 2
@@ -32,7 +32,10 @@
    "bytes": 1228800,
    "offset": 0,
    "kernel_ts_us": 87152215882,
-   "metadata_records": 16
+   "metadata_records": 16,
+   "exposure_slot": 50338,
+   "level_mean": 24.47,
+   "level_max": 255
   },
   {
    "index": 1,
@@ -40,7 +43,10 @@
    "bytes": 1228800,
    "offset": 1228800,
    "kernel_ts_us": 87152244134,
-   "metadata_records": 15
+   "metadata_records": 15,
+   "exposure_slot": 50338,
+   "level_mean": 24.49,
+   "level_max": 255
   },
   {
    "index": 2,
@@ -48,7 +54,10 @@
    "bytes": 1228800,
    "offset": 2457600,
    "kernel_ts_us": 87152247552,
-   "metadata_records": 15
+   "metadata_records": 15,
+   "exposure_slot": 50339,
+   "level_mean": 29.94,
+   "level_max": 255
   },
   {
    "index": 3,
@@ -56,7 +65,10 @@
    "bytes": 1228800,
    "offset": 3686400,
    "kernel_ts_us": 87152277408,
-   "metadata_records": 19
+   "metadata_records": 19,
+   "exposure_slot": 50338,
+   "level_mean": 24.49,
+   "level_max": 255
   },
   {
    "index": 4,
@@ -64,7 +76,10 @@
    "bytes": 1228800,
    "offset": 4915200,
    "kernel_ts_us": 87152280521,
-   "metadata_records": 19
+   "metadata_records": 19,
+   "exposure_slot": 50339,
+   "level_mean": 29.93,
+   "level_max": 255
   },
   {
    "index": 5,
@@ -72,7 +87,10 @@
    "bytes": 1228800,
    "offset": 6144000,
    "kernel_ts_us": 87152312693,
-   "metadata_records": 15
+   "metadata_records": 15,
+   "exposure_slot": 50338,
+   "level_mean": 24.49,
+   "level_max": 255
   },
   {
    "index": 6,
@@ -80,7 +98,10 @@
    "bytes": 1228800,
    "offset": 7372800,
    "kernel_ts_us": 87152315780,
-   "metadata_records": 16
+   "metadata_records": 16,
+   "exposure_slot": 50339,
+   "level_mean": 29.95,
+   "level_max": 255
   },
   {
    "index": 7,
@@ -88,7 +109,10 @@
    "bytes": 1228800,
    "offset": 8601600,
    "kernel_ts_us": 87152344180,
-   "metadata_records": 17
+   "metadata_records": 17,
+   "exposure_slot": 50338,
+   "level_mean": 24.49,
+   "level_max": 255
   },
   {
    "index": 8,
@@ -96,7 +120,10 @@
    "bytes": 1228800,
    "offset": 9830400,
    "kernel_ts_us": 87152347304,
-   "metadata_records": 16
+   "metadata_records": 16,
+   "exposure_slot": 50339,
+   "level_mean": 29.95,
+   "level_max": 255
   },
   {
    "index": 9,
@@ -104,7 +131,10 @@
    "bytes": 1228800,
    "offset": 11059200,
    "kernel_ts_us": 87152378105,
-   "metadata_records": 19
+   "metadata_records": 19,
+   "exposure_slot": 50338,
+   "level_mean": 24.48,
+   "level_max": 255
   },
   {
    "index": 10,
@@ -112,7 +142,10 @@
    "bytes": 1228800,
    "offset": 12288000,
    "kernel_ts_us": 87152381375,
-   "metadata_records": 19
+   "metadata_records": 19,
+   "exposure_slot": 50339,
+   "level_mean": 29.96,
+   "level_max": 255
   },
   {
    "index": 11,
@@ -120,7 +153,10 @@
    "bytes": 1228800,
    "offset": 13516800,
    "kernel_ts_us": 87152412058,
-   "metadata_records": 14
+   "metadata_records": 14,
+   "exposure_slot": 50338,
+   "level_mean": 24.48,
+   "level_max": 255
   },
   {
    "index": 12,
@@ -128,7 +164,10 @@
    "bytes": 1228800,
    "offset": 14745600,
    "kernel_ts_us": 87152415323,
-   "metadata_records": 17
+   "metadata_records": 17,
+   "exposure_slot": 50339,
+   "level_mean": 29.95,
+   "level_max": 255
   },
   {
    "index": 13,
@@ -136,7 +175,10 @@
    "bytes": 1228800,
    "offset": 15974400,
    "kernel_ts_us": 87152444450,
-   "metadata_records": 15
+   "metadata_records": 15,
+   "exposure_slot": 50338,
+   "level_mean": 24.5,
+   "level_max": 255
   },
   {
    "index": 14,
@@ -144,7 +186,10 @@
    "bytes": 1228800,
    "offset": 17203200,
    "kernel_ts_us": 87152447479,
-   "metadata_records": 15
+   "metadata_records": 15,
+   "exposure_slot": 50339,
+   "level_mean": 29.94,
+   "level_max": 255
   },
   {
    "index": 15,
@@ -152,7 +197,10 @@
    "bytes": 1228800,
    "offset": 18432000,
    "kernel_ts_us": 87152477815,
-   "metadata_records": 19
+   "metadata_records": 19,
+   "exposure_slot": 50338,
+   "level_mean": 24.49,
+   "level_max": 255
   },
   {
    "index": 16,
@@ -160,7 +208,10 @@
    "bytes": 1228800,
    "offset": 19660800,
    "kernel_ts_us": 87152481120,
-   "metadata_records": 19
+   "metadata_records": 19,
+   "exposure_slot": 50339,
+   "level_mean": 29.96,
+   "level_max": 255
   },
   {
    "index": 17,
@@ -168,7 +219,10 @@
    "bytes": 1228800,
    "offset": 20889600,
    "kernel_ts_us": 87152511185,
-   "metadata_records": 14
+   "metadata_records": 14,
+   "exposure_slot": 50338,
+   "level_mean": 24.49,
+   "level_max": 255
   },
   {
    "index": 18,
@@ -176,7 +230,10 @@
    "bytes": 1228800,
    "offset": 22118400,
    "kernel_ts_us": 87152514495,
-   "metadata_records": 16
+   "metadata_records": 16,
+   "exposure_slot": 50339,
+   "level_mean": 29.95,
+   "level_max": 255
   },
   {
    "index": 19,
@@ -184,7 +241,10 @@
    "bytes": 1228800,
    "offset": 23347200,
    "kernel_ts_us": 87152544700,
-   "metadata_records": 15
+   "metadata_records": 15,
+   "exposure_slot": 50339,
+   "level_mean": 29.95,
+   "level_max": 255
   },
   {
    "index": 20,
@@ -192,7 +252,10 @@
    "bytes": 1228800,
    "offset": 24576000,
    "kernel_ts_us": 87152547767,
-   "metadata_records": 16
+   "metadata_records": 16,
+   "exposure_slot": 50338,
+   "level_mean": 24.48,
+   "level_max": 255
   },
   {
    "index": 21,
@@ -200,7 +263,10 @@
    "bytes": 1228800,
    "offset": 25804800,
    "kernel_ts_us": 87152577905,
-   "metadata_records": 19
+   "metadata_records": 19,
+   "exposure_slot": 50339,
+   "level_mean": 29.95,
+   "level_max": 255
   },
   {
    "index": 22,
@@ -208,7 +274,10 @@
    "bytes": 1228800,
    "offset": 27033600,
    "kernel_ts_us": 87152581029,
-   "metadata_records": 19
+   "metadata_records": 19,
+   "exposure_slot": 50338,
+   "level_mean": 24.49,
+   "level_max": 255
   },
   {
    "index": 23,
@@ -216,7 +285,10 @@
    "bytes": 1228800,
    "offset": 28262400,
    "kernel_ts_us": 87152611525,
-   "metadata_records": 15
+   "metadata_records": 15,
+   "exposure_slot": 50339,
+   "level_mean": 29.96,
+   "level_max": 255
   }
  ]
 }

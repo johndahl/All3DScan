@@ -58,6 +58,30 @@ is property 2026, reported by the device as 10..3000, step 10, default 1000.
 Writing a property to the value it already holds answers `DEVICE_BUSY`, so
 redundant writes must be skipped — they are not harmless.
 
+**Observed — the work mode pins prop 192, and that is why a restore of it is
+refused.** The inconsistency noted below (192 accepted in one run, refused in
+the next) has a cause: prop 192 is writable only in the work mode that owns the
+pattern. In `Speckle Scan` the unit holds 192 at 6 and refuses every other value
+— `SET 192 = 0` answers `UNKNOWN`, `SET 192 = 1` answers `DEVICE_BUSY`, and the
+value never moves — while in `Laser Lines Scan` the same writes to 0, 1, 4 and 6
+all answer OK and read back what was written. The error code varies but the
+refusal does not, so the code is not the signal; the work mode is. Gate 152 is
+pinned the same way: `SET 152 = 1` answers `DEVICE_BUSY` in `Speckle Scan` and
+reads back 0, while gate 3 and gate 158 are accepted there. No gate unlocks 192:
+it was tried with 3, 6, 156, 158 and 221 held at 1 and with 152 and 219, and
+every attempt was refused. Two consequences for tooling. A preset that writes 192
+or 152 only works in the work mode that owns them, so a run must be in that mode
+or must not expect the write to land — `mixed-blue` (192=4, 3, 152, 158) still
+lights a unit in `Speckle Scan`, but through gates 3 and 158 only, with the
+pattern staying at the mode's own 192=6 rather than the requested 4. And a
+baseline captured in one work mode can be unrestorable in another: reading 192 as
+0 while in `Laser Lines Scan`, switching to `Speckle Scan`, then restoring 0 is
+refused by design. Restoring the illumination before the work mode is the order
+that avoids it. What actually matters for a clean bench is whether a *gate* was
+left non-zero — that is light — so the tools now report what is left off its
+target and say which kind it is, rather than calling any leftover "the unit may
+be lit".
+
 **Observed — whether a preset lights depends on the device's state, so a lit
 run has to verify its own light.** The same `mixed-blue` write that produced
 saturated pixels (max 255) in one session produced a max of 38 in the next, and
@@ -237,13 +261,26 @@ records. Stated in order:
 3. **A period is an observation only if it holds exactly two whole buffers.**
    Two-buffer periods become observations; one-buffer periods are rejected as
    `incomplete-period`, three-or-more as `period-buffer-count`.
-4. **Each buffer of an observation is classified by its level, not its position**
-   — and only when the run's levels are genuinely two clusters. In the run that
-   pins this (`--lit laser1`, 24 buffers at 30 fps) the levels sat at 24.48–24.50
+4. **Each buffer of an observation is classified as the device says, not as the
+   scene suggests.** The fifth u16 of every metadata record carries an exposure
+   tag in its **low bit**: 1 is the pattern-lit exposure, 0 the ambient one.
+   Across every infrared capture on this bench the field takes exactly two values
+   one apart (50082/50083 in one run, 50338/50339 in another) and the upper
+   fifteen bits are constant within a run but differ between runs, so they are
+   per-run state and only the bit is the label. The bit is right wherever
+   brightness can tell the two buffers apart at all — 11 of 11 periods in one lit
+   run, 15 of 15 across two runs, never once in disagreement — and it still
+   separates them where brightness cannot: an unlit run sits at level 15.96–15.98
+   with a max of 17, where the levels say nothing, and the bit splits every
+   period. A period whose two buffers carry the same bit is left unlabelled.
+   Brightness is kept as the control on the tag: where both speak and pick
+   different buffers the run counts the disagreement rather than picking one.
+   The level test itself is a two-cluster check, not a threshold — in the run that
+   pins it (`--lit laser1`, 24 buffers at 30 fps) the levels sat at 24.48–24.50
    and 29.93–29.96, a cluster gap of 5.43 against cluster noise of 0.01, and 11
    of 11 complete periods held one of each; the order was dim-then-lit 9 times
-   and lit-then-dim twice. Without that gap-to-noise separation the observation
-   carries no lit/ambient labels at all.
+   and lit-then-dim twice, which is why neither the level nor the tag is ever
+   read off position in the pair.
 5. **Metadata rides with the buffers and is correlated by its record clock**, not
    by any count: 30 to 38 records landed inside each of those 11 periods.
 6. **Nothing broken is repaired.** A buffer shorter than the negotiated frame
@@ -261,10 +298,17 @@ makes the recording usable as a stand-in for the device: the decoder can be
 developed against `frames.raw` and get the same grouping it would get live.
 
 What the mapping does **not** yet say, and milestone 3 still has to: what the
-seven u16s after each record clock mean, how the lit and ambient exposures
-relate to the exposure property, whether the device already produces disparity
-or depth before any host reconstruction, and what a controlled scene does to the
-pair. Those need the unit held still and targets on the bench.
+other six u16s after each record clock mean. From a 24-buffer run, read as the
+first record of each buffer: fields 0 and 6 are a frame counter that advances
+~30 per frame period and ~3 between the two buffers of one period (6 trailing 0
+by 0–5); field 1 takes exactly two values 256 apart (3084, 3340) alternating
+*per buffer*, independently of the exposure bit; field 3 ticks once per frame
+period; field 2 moves by tens of thousands between periods and by 10–20 within
+one, wrapping at 65536, so it is some clock's low half; field 5 takes only 0,
+4112 and 64248 (−1288 signed). None of those is decoded. Still open: how the lit
+and ambient exposures relate to the exposure property, whether the device already
+produces disparity or depth before any host reconstruction, and what a controlled
+scene does to the pair. Those need the unit held still and targets on the bench.
 
 ### Reading the calibration back (2026-11-21): the paging that works is a big enough control IN, not the offset field
 

@@ -483,11 +483,31 @@ def run_session(args, log=echo):
             # died here cannot hand a lit scanner - and a wrong baseline - to
             # the next one.
             from pika_capture import teardown_illumination  # noqa: PLC0415
+            def mark_cleanup_failure(status, detail):
+                # Only an otherwise-clean run gets downgraded by the cleanup:
+                # a unit that left the bus mid-session fails its teardown too,
+                # and calling that 'restore-failed' would blame this tool for
+                # the cable, while a refused write already says what went wrong.
+                if result['status'] == 'ok':
+                    result['status'] = status
+                log(detail)
+
             try:
-                teardown_illumination(*illumination)
-                log('illumination gates restored to dark')
+                unrestored = teardown_illumination(*illumination)
+                if unrestored:
+                    # The gates are what this tool lit, and the device left some
+                    # property elsewhere than it was found. Saying "restored"
+                    # over that would be the one lie this tool cannot tell: the
+                    # next run reads whatever is left as its own baseline.
+                    result['left_unrestored'] = unrestored
+                    mark_cleanup_failure(
+                        'left-unrestored',
+                        'illumination gates NOT all restored: %s' % (unrestored,))
+                else:
+                    log('illumination gates restored to dark')
             except OSError as exc:
-                log('illumination teardown failed: %s' % exc)
+                mark_cleanup_failure('restore-failed',
+                                     'illumination teardown failed: %s' % exc)
         if transport is not None:
             try:
                 if (result['wrote'] and not args.keep_mode

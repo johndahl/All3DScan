@@ -21,11 +21,18 @@ The mapping, in the words the measurements force:
     and live capture cannot drift apart.
   * The two buffers of a period are **one pattern-lit and one ambient**, but
     **which comes first is not fixed** - one run gave dim-then-lit 20/20,
-    another lit-then-dim 17/19. So each buffer is labelled by its level, and
-    only when the run's levels really are two clusters: `bimodality` is what
-    separates a lit run (gap 6.66 against noise 0.03) from an unlit one
-    (gap 0.02 against noise 0.01), where labelling by midpoint would be
-    splitting noise.
+    another lit-then-dim 17/19, so position in the pair means nothing. The
+    device itself says which is which: the low bit of the fifth u16 of every
+    metadata record is an exposure tag, one buffer of each per period, and 1 is
+    the pattern-lit exposure. The bit is right wherever brightness can tell the
+    two apart at all - 15 of 15 buffers across two runs, never once disagreeing -
+    and it still separates them in an unlit run where the levels say nothing. Only
+    the bit is the tag: the field takes two values one apart inside a run and its
+    upper bits differ between runs, so they are per-run state. A period whose two
+    buffers share the bit falls back to the level, and only when the run's levels
+    really are two clusters: `bimodality` is what separates a lit run (gap 6.66
+    against noise 0.03) from an unlit one (gap 0.02 against noise 0.01), where
+    labelling by midpoint would be splitting noise.
   * An observation that is **not whole is rejected, not repaired**. A period
     holding one buffer means a buffer was dropped; a buffer shorter than the
     negotiated frame size was truncated on the way in; a timestamp that goes
@@ -51,6 +58,28 @@ MANIFEST_NAME = 'manifest.json'
 RAW_NAME = 'frames.raw'
 
 REQUIRED_ENTRY_KEYS = ('index', 'sequence', 'bytes', 'offset', 'kernel_ts_us')
+
+# The fifth u16 of every metadata record carries the device's own exposure tag in
+# its low bit: 1 is the pattern-lit exposure, 0 the ambient one. Measured on the
+# bench the bit is right wherever brightness can tell the two buffers apart at
+# all - 11 of 11 periods in a lit run, 15 of 15 across two runs, never once in
+# disagreement - and it still separates them where brightness cannot: an unlit
+# run sits at level 15.96-15.98 with a max of 17, where the levels say nothing,
+# and the bit still splits every period.
+#
+# Only the bit is the tag. Across every infrared capture on this bench the field
+# takes exactly two values one apart (50082/50083 in one run, 50338/50339 in
+# another), and the upper fifteen bits are constant within a run but differ
+# between runs - so they are some per-run state, not part of the label. Reading
+# the whole field happens to work while those bits hold still and silently stops
+# working if they ever move mid-run, which is why the bit is taken explicitly.
+EXPOSURE_SLOT_FIELD = 4
+EXPOSURE_SLOT_MASK = 0x0001
+
+
+def exposure_tag(field_value):
+    """The exposure tag out of the fifth u16 of a metadata record."""
+    return field_value & EXPOSURE_SLOT_MASK
 
 
 class RecordingError(Exception):
@@ -155,6 +184,21 @@ def metadata_record_count(entry):
     return entry.get('metadata_records', 0)
 
 
+def exposure_slot(entry):
+    """The device's exposure tag for a buffer, or None if it has nothing to say.
+
+    Every metadata record of a buffer carries the same field, so a buffer whose
+    records disagree has no safe answer and gets None. A timing-only fixture
+    carries the field directly instead of the records.
+    """
+    slots = {exposure_tag(record['fields'][EXPOSURE_SLOT_FIELD])
+             for record in (entry.get('metadata') or {}).get('records') or []}
+    if len(slots) == 1:
+        return slots.pop()
+    field = entry.get('exposure_slot')
+    return None if field is None else exposure_tag(field)
+
+
 def observations(recording, fps=None, label=True):
     """Map recorded buffers to (observations, rejects, summary).
 
@@ -206,6 +250,7 @@ def observations(recording, fps=None, label=True):
         mid, level_of = 0.0, {}
 
     found = []
+    disagreements = 0
     for position, group in enumerate(group_frame_pairs(usable, fps or 0)):
         if len(group) != 2:
             rejects.append({'reason': 'incomplete-period' if len(group) == 1
@@ -221,20 +266,39 @@ def observations(recording, fps=None, label=True):
             'gap_us': group[1]['kernel_ts_us'] - group[0]['kernel_ts_us'],
             'metadata_records': sum(metadata_record_count(entry) for entry in group),
         }
+        slot_a, slot_b = exposure_slot(group[0]), exposure_slot(group[1])
+        tagged = slot_a is not None and slot_b is not None and slot_a != slot_b
+        bright = dim = None
         if labelled:
             bright = [e for e in group if level_of[e['index']] > mid]
             dim = [e for e in group if level_of[e['index']] <= mid]
-            if len(bright) == 1 and len(dim) == 1:
-                observation['lit'] = bright[0]
-                observation['ambient'] = dim[0]
-                observation['lit_level'] = level_of[bright[0]['index']]
-                observation['ambient_level'] = level_of[dim[0]['index']]
+            if len(bright) != 1 or len(dim) != 1:
+                bright = dim = None
+        if tagged:
+            # The tag is a statement about the stream rather than an inference
+            # from the scene, so it comes first and the levels become the control
+            # on it. Where both speak and disagree, that is counted - it has not
+            # been seen, and if it ever is, the mapping above is wrong.
+            observation['exposure_slots'] = (slot_a, slot_b)
+            observation['lit'] = group[0] if slot_a > slot_b else group[1]
+            observation['ambient'] = group[0] if slot_a < slot_b else group[1]
+            observation['lit_by'] = 'device exposure tag'
+            if bright is not None and bright[0] is not observation['lit']:
+                disagreements += 1
+                observation['level_lit'] = bright[0]['index']
+        elif bright is not None:
+            observation['lit'] = bright[0]
+            observation['ambient'] = dim[0]
+            observation['lit_level'] = level_of[bright[0]['index']]
+            observation['ambient_level'] = level_of[dim[0]['index']]
+            observation['lit_by'] = 'brightness level'
         found.append(observation)
 
     summary = {'buffers': len(entries), 'usable_buffers': len(usable),
                'observations': len(found), 'rejects': len(rejects),
                'levels_checked': bool(label), 'levels_bimodal': bimodal,
-               'cluster_gap': gap, 'cluster_noise': noise}
+               'cluster_gap': gap, 'cluster_noise': noise,
+               'tag_level_disagreements': disagreements}
     return found, rejects, summary
 
 
@@ -258,19 +322,23 @@ def report(recording, found, rejects, summary):
                  ', '.join('buffer %d' % e['index'] for e in reject['entries'])))
         print('    %s' % reject['detail'])
     for observation in found:
+        detail = 'unlabelled'
         if 'lit' in observation:
-            print('  period %2d: buffers %d+%d  gap %6d us  lit %d (%.2f) '
-                  'ambient %d (%.2f)  meta %d'
-                  % (observation['period'], observation['buffers'][0]['index'],
-                     observation['buffers'][1]['index'], observation['gap_us'],
-                     observation['lit']['index'], observation['lit_level'],
-                     observation['ambient']['index'], observation['ambient_level'],
-                     observation['metadata_records']))
-        else:
-            print('  period %2d: buffers %d+%d  gap %6d us  unlabelled  meta %d'
-                  % (observation['period'], observation['buffers'][0]['index'],
-                     observation['buffers'][1]['index'], observation['gap_us'],
-                     observation['metadata_records']))
+            detail = 'lit %d ambient %d by %s' % (
+                observation['lit']['index'], observation['ambient']['index'],
+                observation['lit_by'])
+            if 'lit_level' in observation:
+                detail += ' (%.2f vs %.2f)' % (observation['lit_level'],
+                                               observation['ambient_level'])
+            if 'exposure_slots' in observation:
+                detail += ' slots %d/%d' % observation['exposure_slots']
+        print('  period %2d: buffers %d+%d  gap %6d us  %-52s meta %d'
+              % (observation['period'], observation['buffers'][0]['index'],
+                 observation['buffers'][1]['index'], observation['gap_us'],
+                 detail, observation['metadata_records']))
+    if summary['tag_level_disagreements']:
+        print('  %d periods where the device tag and the brightness disagree about '
+              'which buffer is the lit one' % summary['tag_level_disagreements'])
     print('%d buffers -> %d observations, %d rejected'
           % (summary['buffers'], summary['observations'], summary['rejects']))
 
@@ -306,6 +374,8 @@ def main():
                  'gap_us': o['gap_us'],
                  'lit': (o.get('lit') or {}).get('index'),
                  'ambient': (o.get('ambient') or {}).get('index'),
+                 'lit_by': o.get('lit_by'),
+                 'exposure_slots': o.get('exposure_slots'),
                  'metadata_records': o['metadata_records']}
                 for o in found],
             'rejects': [{'reason': r['reason'],

@@ -67,6 +67,7 @@ import ctypes
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -121,8 +122,42 @@ REJECTED_ON_PIKA = (PROP_START_DEPTH_STREAM, PROP_START_IR_STREAM)
 # (doolan-oss/crealityscan-linux-compat, src/usb-bridge/illumination.py) and
 # confirmed on this unit: the gates are the on/off switches, the modifiers
 # choose how the lit emitters are driven.
+#
+# The modifiers are not freely writable. Prop 192 is pinned by the unit's work
+# mode (prop 4035): in 'Speckle Scan' it reads 6 and refuses every other value,
+# in 'Laser Lines Scan' it takes 0, 1, 4 and 6 alike. The refusal code varies -
+# DEVICE_BUSY or UNKNOWN - but the value never moves, so a preset that writes
+# 192 only works in the work mode that owns that pattern. A restore of 192
+# refused in Speckle Scan is therefore the device holding its mode, not a fault;
+# what matters is whether a *gate* was left non-zero, which is light.
 ILLUMINATION_GATES = (3, 6, 152, 153, 156, 157, 158, 219, 221)
 ILLUMINATION_MODIFIERS = (98, 178, 179, 192)
+
+
+def describe_unrestored(unrestored):
+    """Human-readable lines for properties the device left off their target.
+
+    Which property matters, not merely that something is off: a gate left
+    non-zero is light, and light is what contaminates the next run. A modifier
+    left elsewhere is usually the work mode holding it, which is state rather
+    than light, and saying "the unit is lit" about it would send the next person
+    chasing the wrong thing.
+    """
+    if not unrestored:
+        return []
+    lit = [pid for pid, held, _want in unrestored
+           if pid in ILLUMINATION_GATES and held]
+    lines = ['left %s off the values it was given' % (unrestored,)]
+    if lit:
+        lines.append('a gate is still non-zero (%s), so the unit may be '
+                     'emitting light' % (lit,))
+    else:
+        lines.append('every emitter gate reads 0, so the unit is dark')
+    if any(pid in ILLUMINATION_MODIFIERS for pid, _held, _want in unrestored):
+        lines.append('a modifier is among them, and the work mode pins some of '
+                     'those (prop 192 is held at its mode value in Speckle '
+                     'Scan) - check the work mode before treating this as a fault')
+    return lines
 
 # IR exposure (prop 2026) as the device reports it: 10..3000, step 10, default 1000.
 EXPOSURE_MIN, EXPOSURE_MAX, EXPOSURE_STEP, EXPOSURE_DEFAULT = 10, 3000, 10, 1000
@@ -351,6 +386,12 @@ def describe_error(err):
             0x0003: 'DEVICE_BUSY', 0x0004: 'FORBIDDEN', 0x0005: 'ERROR_COMMAND',
             0x0006: 'NOT_FOUND', 0x8000: 'REPETITIVE(warn)',
             0xFFFF: 'UNKNOWN'}.get(err, hex(err))
+
+
+# The device answers this when it is still busy with what we asked it to do -
+# most often a property written while its stream is being torn down. It is a
+# "not yet", not a "no", so the write has to be tried again rather than believed.
+ERROR_DEVICE_BUSY = 0x0003
 
 UVC_SET_CUR = 1
 UVC_GET_CUR = 0x81
@@ -658,7 +699,8 @@ def find_pika_nodes(vendor_id=PIKA_VENDOR_ID, product_id=PIKA_PRODUCT_ID,
     return found
 
 
-def restore_baseline(transport, baseline, gates, modifiers, force_clean=False):
+def restore_baseline(transport, baseline, gates, modifiers, force_clean=False,
+                     retries=2, retry_delay=0.3):
     """Put every property the run touched back to the value it had at connect.
 
     Modifiers and exposure first, gates last, so the pattern mode is put back
@@ -670,37 +712,77 @@ def restore_baseline(transport, baseline, gates, modifiers, force_clean=False):
     default instead of to what was found at connect. Needed after a run that
     died mid-session: whatever it left lit becomes the "baseline" otherwise,
     and restoring that keeps the projector on.
+
+    Returns the properties still off their target when the restore finished, as
+    (prop, value it holds, value wanted). A DEVICE_BUSY answer is retried,
+    because the device did not take the value and a restore that was refused is
+    not a restore; a refusal that never clears is reported rather than assumed
+    away - prop 192 on this unit has been measured refusing every SET, stream
+    closed and seconds apart. The caller decides what the leftover means: a gate
+    left non-zero means light, a mode selector left elsewhere does not.
     """
     if not baseline and not force_clean:
-        return
+        return []
     print('\nrestoring baseline...' if not force_clean else '\nforcing clean state...')
     # Reversed below, so list gates first: they go dark before the pattern mode
     # and exposure are put back.
-    order = list(gates) + [PROP_EXPOSURE] + list(modifiers)
-    for pid in reversed(order):
-        if force_clean:
-            target = EXPOSURE_DEFAULT if pid == PROP_EXPOSURE else 0
-        else:
-            if pid not in baseline:
-                continue
-            target = baseline[pid]
-        try:
-            r = transport.transceive(build_get_property(pid))
-            values = property_values(r)
-            if values is None:
-                # Without a declared payload there is no current value to
-                # compare against, so writing the target is the only safe move.
-                print('restore %-4d current value unreadable (%s), writing %d'
-                      % (pid, describe_error(r['error']), target))
+    pending = list(reversed(list(gates) + [PROP_EXPOSURE] + list(modifiers)))
+    unrestored = {}
+    attempt = 0
+    while pending:
+        attempt += 1
+        refused = []
+        for pid in pending:
+            if force_clean:
+                target = EXPOSURE_DEFAULT if pid == PROP_EXPOSURE else 0
             else:
-                cur = values[0]
-                if cur == target:
+                if pid not in baseline:
                     continue
-            r = transport.transceive(build_set_property(pid, target))
-            print('restore %-4d -> %d err=%s'
-                  % (pid, target, describe_error(r['error'])))
-        except Exception as e:
-            print('restore prop %d failed: %s' % (pid, e))
+                target = baseline[pid]
+            current = None
+            try:
+                r = transport.transceive(build_get_property(pid))
+                values = property_values(r)
+                if values is None:
+                    # Without a declared payload there is no current value to
+                    # compare against, so writing the target is the only safe move.
+                    print('restore %-4d current value unreadable (%s), writing %d'
+                          % (pid, describe_error(r['error']), target))
+                else:
+                    current = values[0]
+                    if current == target:
+                        continue
+                r = transport.transceive(build_set_property(pid, target))
+                print('restore %-4d -> %d err=%s'
+                      % (pid, target, describe_error(r['error'])))
+                if r['error'] == ERROR_DEVICE_BUSY and attempt <= retries:
+                    # The device did not take the value, so it is still in
+                    # whatever state the run left it. Some refusals clear on
+                    # their own, so the write is tried again before it is given
+                    # up on; the retries are bounded because not all of them do.
+                    refused.append(pid)
+                elif r['error'] != 0x0000:
+                    unrestored[pid] = (current, target)
+            except Exception as e:
+                print('restore prop %d failed: %s' % (pid, e))
+                unrestored[pid] = (current, target)
+        pending = refused
+        if pending and attempt <= retries:
+            print('restore: %s refused, retrying in %.2fs (attempt %d of %d)'
+                  % (pending, retry_delay, attempt + 1, retries + 1))
+            time.sleep(retry_delay)
+    for pid in pending:
+        # Never took, busy or otherwise. Re-read so what is reported is what the
+        # device holds now rather than what it held before the last attempt.
+        try:
+            values = property_values(transport.transceive(build_get_property(pid)))
+            unrestored[pid] = (values[0] if values else None,
+                               (EXPOSURE_DEFAULT if force_clean and pid == PROP_EXPOSURE
+                                else 0) if force_clean else baseline.get(pid))
+        except Exception:
+            unrestored[pid] = (None, None)
+    return sorted((pid, held, want) for pid, (held, want) in unrestored.items()
+                  if held != want)
 
 
 def main():
@@ -878,13 +960,19 @@ def main():
         # Always put the scanner back: leaving it lit, or with the exposure
         # raised, changes what the vendor software and the next run see. In the
         # `finally` so a capture failure cannot leave the projector on.
-        restore_baseline(t, baseline, ILLUMINATION_GATES, ILLUMINATION_MODIFIERS,
-                         force_clean=args.force_clean)
+        unrestored = restore_baseline(
+            t, baseline, ILLUMINATION_GATES, ILLUMINATION_MODIFIERS,
+            force_clean=args.force_clean)
         t.close()
+    if unrestored:
+        for line in describe_unrestored(unrestored):
+            print('WARNING: %s' % line)
+        return 1
     print('\ndone')
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
 
 

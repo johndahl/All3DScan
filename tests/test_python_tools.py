@@ -767,7 +767,60 @@ class PikaCaptureTests(unittest.TestCase):
         self.assertTrue(dev.closed)
         # No transport, nothing to do: a session that never opened must not
         # reach for a handle it does not have.
-        self.assertIsNone(self.cap.teardown_illumination(None, {3: 0}))
+        self.assertEqual(self.cap.teardown_illumination(None, {3: 0}), [])
+
+    def test_a_restore_the_device_refused_is_reported_not_printed_and_dropped(self):
+        # Measured on the bench: a modifier written while the device is still
+        # tearing its stream down comes back DEVICE_BUSY while a gate written a
+        # moment later is taken. A refused restore is not a restore - the
+        # emitter is still running - so it is retried, and what is left over is
+        # handed to the caller instead of being a line on the console.
+        class FakeTransport:
+            def __init__(self, refusals):
+                self.writes = []
+                self.refusals = dict(refusals)
+
+            def transceive(self, request, retries=3):
+                opcode = struct.unpack('<H', request[4:6])[0]
+                if opcode == 1:
+                    # Current value 1, so the write is not skipped as redundant.
+                    return {'error': 0, 'declared': 20,
+                            'data': struct.pack('<5i', 1, 0, 0, 0, 0),
+                            'payload': b''}
+                prop = struct.unpack('<I', request[8:12])[0]
+                value = struct.unpack('<i', request[12:16])[0]
+                self.writes.append((prop, value))
+                if self.refusals.get(prop, 0) > 0:
+                    self.refusals[prop] -= 1
+                    return {'error': 0x0003, 'declared': 0, 'data': b'',
+                            'payload': b''}
+                return {'error': 0, 'declared': 0, 'data': b'', 'payload': b''}
+
+        dev = FakeTransport({192: 1})
+        self.assertEqual(self.cap.restore_baseline(dev, {3: 0, 192: 0}, (3,), (192,),
+                                                   retry_delay=0),
+                         [])
+        self.assertEqual([p for p, _v in dev.writes].count(192), 2)
+
+        # A refusal that never clears has to reach the caller: the property is
+        # still where the run left it, and the next session reads that as its
+        # baseline. It comes back with the value the device holds now, so the
+        # caller can tell a gate left lit from a mode selector left elsewhere.
+        dev = FakeTransport({192: 99})
+        self.assertEqual(self.cap.restore_baseline(dev, {3: 0, 192: 0}, (3,), (192,),
+                                                   retry_delay=0),
+                         [(192, 1, 0)])
+
+    def test_readback_mismatch_is_quiet_when_the_device_holds_the_value(self):
+        # The SET's error code is not the verdict: prop 192 answers UNKNOWN for
+        # one refused write and DEVICE_BUSY for the next while holding 6 through
+        # both. Only the read-back says what the device is doing.
+        self.assertIsNone(self.cap.readback_mismatch(192, 6, 6))
+        self.assertIsNone(self.cap.readback_mismatch(192, None, 6))  # read failed
+        warning = self.cap.readback_mismatch(192, 6, 0)
+        self.assertIn('prop 192 reads 6, not 0', warning)
+        self.assertIn('did not take the write', warning)
+        self.assertIn('work mode', warning)
 
     def test_restore_writes_the_target_when_the_current_value_is_unreadable(self):
         # A reply that declares no payload has no current value in it. Reading
@@ -790,6 +843,23 @@ class PikaCaptureTests(unittest.TestCase):
         dev = FakeTransport()
         self.cap.restore_baseline(dev, {3: 0, 192: 0}, (3,), (192,))
         self.assertEqual(sorted(dev.writes), [(3, 0), (192, 0)])
+
+    def test_what_is_left_over_is_reported_as_light_or_as_state(self):
+        # Both cases were measured. A gate left non-zero is light and contaminates
+        # the next run. Prop 192 left at 6 is the work mode holding it: in
+        # 'Speckle Scan' the device refuses every other value for it, in 'Laser
+        # Lines Scan' it takes 0, 1, 4 and 6. Calling that "the unit may be lit"
+        # sends the next person chasing a projector that is demonstrably dark.
+        self.assertEqual(self.cap.describe_unrestored([]), [])
+
+        dark = self.cap.describe_unrestored([(192, 6, 0)])
+        self.assertTrue(any('dark' in line for line in dark))
+        self.assertFalse(any('emitting light' in line for line in dark))
+        self.assertTrue(any('work mode' in line for line in dark))
+
+        lit = self.cap.describe_unrestored([(3, 1, 0), (192, 6, 0)])
+        self.assertTrue(any('emitting light' in line and '[3]' in line
+                            for line in lit))
 
     def test_record_stride_matches_the_packet_sizes_seen_on_the_device(self):
         # A live Pika returned packets of 220, 242 and 286 bytes.
@@ -2816,16 +2886,22 @@ class PikaReplayTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
-    def write_recording(self, buffers, fps=30, frame_bytes=None, fourcc="GREY"):
+    def write_recording(self, buffers, fps=30, frame_bytes=None, fourcc="GREY",
+                        slots=None):
         """Write frames.raw + manifest.json the way pika_capture.main() does.
 
         `buffers` is a list of (level, kernel_ts_us, byte_count); a level is the
         constant byte value the buffer is filled with, which is what makes the
-        brightness statistics deterministic.
+        brightness statistics deterministic. `slots`, when given, becomes the
+        exposure tag of each buffer's metadata records.
         """
         frames = [(seq, bytes([level]) * size, ts)
                   for seq, (level, ts, size) in enumerate(buffers)]
         entries = self.capture._frame_records(frames, [None] * len(frames))
+        if slots:
+            for entry, slot in zip(entries, slots):
+                entry["metadata"] = {"records": [
+                    {"device_clock_ns": 0, "fields": [0, 0, 0, 0, slot, 0, 0]}]}
         raw = b"".join(data for _seq, data, _ts in frames)
         manifest = {
             "device": "2bc5:0c0b", "interface": 0, "role": "de",
@@ -2879,6 +2955,58 @@ class PikaReplayTests(unittest.TestCase):
         gaps = [o["gap_us"] for o in found]
         self.assertTrue(all(2500 <= g <= 4000 for g in gaps), gaps)
         self.assertTrue(all(28 <= o["metadata_records"] <= 40 for o in found))
+        # The device tag splits every real period, and the buffer it calls lit is
+        # the brighter one in all 11 - the fixture carries the sampled levels, so
+        # this cross-check runs on real data without shipping 29 MB of pixels.
+        self.assertTrue(all(o["exposure_slots"] in ((0, 1), (1, 0))
+                            for o in found))
+        levels = {b["index"]: b["level_mean"] for b in fixture["buffers"]}
+        self.assertTrue(all(levels[o["lit"]["index"]] > levels[o["ambient"]["index"]]
+                            for o in found))
+
+    def test_the_exposure_tag_labels_buffers_the_levels_cannot_tell_apart(self):
+        # The control that makes the tag worth having: an unlit run sits at
+        # 15.96-15.98 with a max of 17, brightness says nothing, and the tag
+        # still separates the two buffers of every period.
+        recording = self.write_recording(self.steady([16] * 6),
+                                         slots=[50338, 50339] * 3)
+        found, _rejects, summary = self.replay.observations(recording)
+        self.assertFalse(summary["levels_bimodal"])
+        self.assertEqual(len(found), 3)
+        self.assertTrue(all(o["lit_by"] == "device exposure tag" for o in found))
+        self.assertTrue(all(o["lit"]["index"] % 2 == 1 for o in found))
+
+    def test_only_the_low_bit_of_the_field_is_the_tag(self):
+        # Measured: the field takes two values one apart inside a run, and the
+        # upper fifteen bits are constant there but differ between runs (50082/
+        # 50083 in one, 50338/50339 in another). Reading the whole field works
+        # while those bits hold still and mislabels the moment they move, so the
+        # bit is what the label is taken from - a period whose two buffers share
+        # it is untagged, whatever the rest of the field says.
+        recording = self.write_recording(self.steady([16] * 4),
+                                         slots=[50338, 50339, 50082, 50083])
+        found, _rejects, _summary = self.replay.observations(recording)
+        self.assertEqual(len(found), 2)
+        self.assertTrue(all(o["lit_by"] == "device exposure tag" for o in found))
+        self.assertTrue(all(o["lit"]["index"] % 2 == 1 for o in found))
+
+        # Same bit both sides: nothing to say, so nothing is labelled.
+        recording = self.write_recording(self.steady([16] * 4),
+                                         slots=[50338, 50082, 50339, 50083])
+        found, _rejects, _summary = self.replay.observations(recording)
+        self.assertTrue(all("lit" not in o for o in found))
+
+    def test_a_tag_that_disagrees_with_the_levels_is_counted_not_hidden(self):
+        # Never seen on hardware. If it ever is, the mapping is wrong somewhere,
+        # and the run has to say so instead of quietly picking one of them.
+        recording = self.write_recording(self.steady([20, 200, 20, 200]),
+                                         slots=[50339, 50338] * 2)
+        found, _rejects, summary = self.replay.observations(recording)
+        self.assertEqual(summary["tag_level_disagreements"], 2)
+        for observation in found:
+            self.assertEqual(observation["lit_by"], "device exposure tag")
+            self.assertEqual(observation["level_lit"],
+                             observation["buffers"][1]["index"])
 
     def test_which_buffer_is_lit_comes_from_its_level_not_its_place(self):
         # Measured on hardware: one run gave dim-then-lit in 20/20 periods,

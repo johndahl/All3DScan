@@ -75,8 +75,8 @@ from probe_pika_protocol import (
     EXPOSURE_MAX, EXPOSURE_MIN, ILLUMINATION_GATES, ILLUMINATION_MODIFIERS,
     PIKA_PRODUCT_ID, PIKA_VENDOR_ID, PRESETS, PROP_EXPOSURE, PROP_KEEP_ALIVE,
     WARMUP_FRAMES, XuTransport, build_get_property, build_heartbeat,
-    build_set_property, describe_error, find_pika_nodes, property_values,
-    restore_baseline)
+    build_set_property, describe_error, describe_unrestored, find_pika_nodes,
+    property_values, restore_baseline)
 
 # ---------------------------------------------------------------------------
 # V4L2 ABI
@@ -500,14 +500,39 @@ def teardown_illumination(transport, baseline, force_clean=False):
     that raises would otherwise leave the fd open, and a leaked handle on the
     XU node leaves every later run unable to open the device at all - which
     reads as a dead scanner rather than as a missed write.
+
+    Returns the properties the device left off their target, as
+    (prop, value it holds, value wanted). A refused restore is not a restore, so
+    the caller is told rather than the line being printed and dropped; what it
+    means depends on which property: a gate left non-zero is light, a mode
+    selector left elsewhere is only state.
     """
     if transport is None:
-        return
+        return []
     try:
-        restore_baseline(transport, baseline, ILLUMINATION_GATES,
-                         ILLUMINATION_MODIFIERS, force_clean=force_clean)
+        unrestored = restore_baseline(transport, baseline, ILLUMINATION_GATES,
+                                      ILLUMINATION_MODIFIERS, force_clean=force_clean)
     finally:
         transport.close()
+    if unrestored:
+        for line in describe_unrestored(unrestored):
+            print('  WARNING: %s' % line)
+    return unrestored
+
+
+def readback_mismatch(prop_id, held, val):
+    """None when the device holds what was written; the sentence saying it did
+    not otherwise. The SET's error code is not consulted: prop 192 refuses every
+    write while the unit is in 'Speckle Scan' and answers different codes for
+    them (UNKNOWN for 0, DEVICE_BUSY for 1) while holding 6 throughout, so only
+    the read-back says what the device is actually doing."""
+    if held is None or held == val:
+        return None
+    return ('prop %d reads %d, not %d - the device did not take the write. The '
+            'work mode pins some properties: in Speckle Scan prop 192 is held at '
+            'its mode value and gate 152 refuses its own write, while both are '
+            'accepted in Laser Lines Scan. Check the work mode before treating '
+            'this as a fault' % (prop_id, held, val))
 
 
 def illuminate(node, preset, exposure=0):
@@ -562,6 +587,16 @@ def illuminate(node, preset, exposure=0):
                 # cannot be looked up later.
                 print('  SET %-4d = %d err=%s(%d)'
                       % (pid, val, describe_error(r['error']), r['error']))
+            # The error code is not the verdict (see readback_mismatch): the
+            # value is read back and the run says what the device holds, which
+            # is the only thing a lit run can claim to have driven.
+            try:
+                values = property_values(t.transceive(build_get_property(pid)))
+            except Exception:
+                values = None
+            warning = readback_mismatch(pid, values[0] if values else None, val)
+            if warning:
+                print('  %s' % warning)
             time.sleep(0.02)
         for _ in range(5):
             try:
