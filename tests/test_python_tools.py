@@ -2801,5 +2801,179 @@ class PikaSessionTests(unittest.TestCase):
         self.assertIn("illumination gates restored to dark", "\n".join(unit.log))
 
 
+class PikaReplayTests(unittest.TestCase):
+    """The buffer -> observation mapping, against synthetic recordings."""
+
+    FRAME_BYTES = 64  # buffer_stats samples every byte below its 97-byte step
+
+    @classmethod
+    def setUpClass(cls):
+        cls.replay = load_module("pika_replay", ROOT / "tools" / "pika_replay.py")
+        cls.capture = load_module("pika_capture_for_replay_tests",
+                                  ROOT / "tools" / "pika_capture.py")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def write_recording(self, buffers, fps=30, frame_bytes=None, fourcc="GREY"):
+        """Write frames.raw + manifest.json the way pika_capture.main() does.
+
+        `buffers` is a list of (level, kernel_ts_us, byte_count); a level is the
+        constant byte value the buffer is filled with, which is what makes the
+        brightness statistics deterministic.
+        """
+        frames = [(seq, bytes([level]) * size, ts)
+                  for seq, (level, ts, size) in enumerate(buffers)]
+        entries = self.capture._frame_records(frames, [None] * len(frames))
+        raw = b"".join(data for _seq, data, _ts in frames)
+        manifest = {
+            "device": "2bc5:0c0b", "interface": 0, "role": "de",
+            "negotiated": {"node": "/dev/video2", "fourcc": fourcc,
+                           "width": 8, "height": 8,
+                           "frame_bytes": frame_bytes or self.FRAME_BYTES,
+                           "fps": fps, "metadata_node": None,
+                           "skipped_warmup": 0, "dropped_reads": 0,
+                           "short_frames": 0},
+            "frames": entries,
+        }
+        with open(os.path.join(self.tmp.name, "frames.raw"), "wb") as handle:
+            handle.write(raw)
+        with open(os.path.join(self.tmp.name, "manifest.json"), "w") as handle:
+            json.dump(manifest, handle)
+        return self.replay.load_recording(self.tmp.name)
+
+    def steady(self, levels, fps=30):
+        """Levels at the measured cadence: 3.1 ms inside a period, the rest between."""
+        period = int(round(1000000.0 / fps))
+        out = []
+        for position, level in enumerate(levels):
+            base = position // 2 * period
+            out.append((level, 1000000 + base + (3100 if position % 2 else 0),
+                        self.FRAME_BYTES))
+        return out
+
+    def test_two_buffers_of_a_period_are_one_observation(self):
+        recording = self.write_recording(self.steady([20, 200, 20, 200, 20, 200]))
+        found, rejects, summary = self.replay.observations(recording)
+        self.assertEqual(summary["observations"], 3)
+        self.assertEqual(rejects, [])
+        self.assertEqual([len(o["buffers"]) for o in found], [2, 2, 2])
+        self.assertEqual([o["gap_us"] for o in found], [3100, 3100, 3100])
+
+    def test_a_real_run_groups_the_way_its_live_report_said(self):
+        # The thresholds pinned against real arrival jitter rather than against
+        # the idealised 3.1 ms / 30.2 ms this file's own helper generates: the
+        # kernel timestamps here came off the bus.
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "pika" /
+                              "de-buffer-timing.json").read_text())
+        recording = {"directory": "fixture", "entries": fixture["buffers"],
+                     "raw": b"", "fourcc": "GREY", "compressed": False,
+                     "frame_bytes": 1228800, "fps": 30}
+        found, rejects, summary = self.replay.observations(recording, label=False)
+        report = fixture["live_report"]
+        self.assertEqual(summary["observations"], report["two_buffer_periods"])
+        self.assertEqual([r["reason"] for r in rejects],
+                         ["incomplete-period"] * report["one_buffer_periods"])
+        self.assertEqual([e["index"] for r in rejects for e in r["entries"]], [0, 23])
+        gaps = [o["gap_us"] for o in found]
+        self.assertTrue(all(2500 <= g <= 4000 for g in gaps), gaps)
+        self.assertTrue(all(28 <= o["metadata_records"] <= 40 for o in found))
+
+    def test_which_buffer_is_lit_comes_from_its_level_not_its_place(self):
+        # Measured on hardware: one run gave dim-then-lit in 20/20 periods,
+        # another lit-then-dim in 17/19. Position in the pair means nothing.
+        recording = self.write_recording(self.steady([20, 200, 200, 20]))
+        found, _rejects, summary = self.replay.observations(recording)
+        self.assertTrue(summary["levels_bimodal"])
+        self.assertEqual(len(found), 2)
+        for observation in found:
+            self.assertEqual(observation["lit_level"], 200.0)
+            self.assertEqual(observation["ambient_level"], 20.0)
+
+    def test_a_dropped_buffer_rejects_that_period_and_not_the_ones_around_it(self):
+        # The reason grouping is by gap: a dropped buffer must cost one period,
+        # not shift every later pairing the way index parity would.
+        buffers = self.steady([20, 200, 20, 200, 20, 200])
+        del buffers[2]  # the first buffer of the second period never arrived
+        recording = self.write_recording(buffers)
+        found, rejects, summary = self.replay.observations(recording)
+        self.assertEqual(summary["observations"], 2)
+        self.assertEqual([r["reason"] for r in rejects], ["incomplete-period"])
+        self.assertEqual([e["index"] for e in rejects[0]["entries"]], [2])
+
+
+    def test_a_truncated_buffer_is_rejected_rather_than_padded(self):
+        buffers = self.steady([20, 200, 20, 200])
+        buffers[1] = (200, buffers[1][1], self.FRAME_BYTES - 11)
+        recording = self.write_recording(buffers)
+        found, rejects, summary = self.replay.observations(recording)
+        reasons = [r["reason"] for r in rejects]
+        self.assertIn("truncated-buffer", reasons)
+        # Its partner is now alone in that period, which is a second, separate
+        # fact about the same period - both are reported.
+        self.assertIn("incomplete-period", reasons)
+        self.assertEqual(summary["observations"], 1)
+        self.assertEqual([o["buffers"][0]["index"] for o in found], [2])
+
+    def test_timestamps_out_of_order_are_reported_not_absorbed(self):
+        # group_frame_pairs accepts a negative gap as "close enough", so without
+        # this check an out-of-order buffer quietly makes a three-buffer period.
+        buffers = self.steady([20, 200, 20, 200])
+        buffers[2] = (20, buffers[1][1] - 500, self.FRAME_BYTES)
+        recording = self.write_recording(buffers)
+        found, rejects, summary = self.replay.observations(recording)
+        self.assertEqual(rejects[0]["reason"], "out-of-order-timestamp")
+        self.assertEqual([e["index"] for e in rejects[0]["entries"]], [1, 2])
+        # The two buffers either side of the inversion are the only ones the
+        # grouping can be trusted about, and neither has a partner left.
+        self.assertEqual(summary["observations"], 0)
+        self.assertTrue(all(len(o["buffers"]) == 2 for o in found))
+
+    def test_levels_that_are_one_band_leave_every_period_unlabelled(self):
+        # Splitting a band of noise at its midpoint also puts one buffer either
+        # side of it in every pair, so the labels have to be withheld. A ramp of
+        # +-1 is exactly that: its biggest jump is its own noise.
+        recording = self.write_recording(self.steady([16, 17, 16, 18, 15, 17]))
+        found, _rejects, summary = self.replay.observations(recording)
+        self.assertFalse(summary["levels_bimodal"])
+        self.assertEqual(summary["observations"], 3)
+        self.assertFalse(any("lit" in o for o in found))
+
+    def test_replay_reads_back_what_the_writer_wrote(self):
+        recording = self.write_recording(self.steady([20, 200, 20, 200]))
+        self.assertEqual(recording["fourcc"], "GREY")
+        self.assertEqual(recording["fps"], 30)
+        self.assertEqual(len(recording["entries"]), 4)
+        self.assertEqual(len(recording["raw"]), 4 * self.FRAME_BYTES)
+        for entry in recording["entries"]:
+            self.assertEqual(len(self.replay.buffer_of(recording, entry)),
+                             entry["bytes"])
+
+    def test_a_manifest_that_disagrees_with_the_payload_is_refused(self):
+        self.write_recording(self.steady([20, 200]))
+        with open(os.path.join(self.tmp.name, "frames.raw"), "wb") as handle:
+            handle.write(b"short")
+        with self.assertRaises(self.replay.RecordingError) as caught:
+            self.replay.load_recording(self.tmp.name)
+        self.assertIn("frames.raw holds 5", str(caught.exception))
+
+    def test_a_directory_that_is_not_a_recording_is_refused(self):
+        with self.assertRaises(self.replay.RecordingError):
+            self.replay.load_recording(os.path.join(self.tmp.name, "nothing"))
+
+    def test_the_command_line_exits_nonzero_when_nothing_survives(self):
+        buffers = self.steady([20, 200, 20, 200])
+        buffers[1] = (200, buffers[1][1], self.FRAME_BYTES - 1)
+        buffers[3] = (200, buffers[3][1], self.FRAME_BYTES - 1)
+        self.write_recording(buffers)
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "pika_replay.py"), self.tmp.name],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("truncated-buffer", result.stdout)
+        self.assertIn("0 observations", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

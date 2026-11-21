@@ -221,6 +221,51 @@ Pika: it is recognised and named, and `gui_python/scanners.py` correctly keeps
 it out of `DRIVABLE`. The next milestone is the pattern sequence and a depth
 decoder, not more projector work and not more capture plumbing.
 
+### The mapping from buffers to one reconstructable observation (2026-11-21)
+
+Milestone 3 asks for the mapping from what arrives on the wire to the unit a
+reconstruction consumes, and for replay that reproduces it. `tools/pika_replay.py`
+is that mapping written as code, reading back what `pika_capture.py --out`
+records. Stated in order:
+
+1. **A buffer is not the unit; a frame period is.** The De function delivers two
+   whole buffers per frame period. One observation is one period.
+2. **Periods are cut by kernel timestamp gap**, with the threshold at half the
+   negotiated frame period — the intra-period gap measured 3.03–3.42 ms at 30 fps
+   against an inter-period gap of ~30.2 ms. Never by index parity: a dropped
+   buffer shifts every later pairing.
+3. **A period is an observation only if it holds exactly two whole buffers.**
+   Two-buffer periods become observations; one-buffer periods are rejected as
+   `incomplete-period`, three-or-more as `period-buffer-count`.
+4. **Each buffer of an observation is classified by its level, not its position**
+   — and only when the run's levels are genuinely two clusters. In the run that
+   pins this (`--lit laser1`, 24 buffers at 30 fps) the levels sat at 24.48–24.50
+   and 29.93–29.96, a cluster gap of 5.43 against cluster noise of 0.01, and 11
+   of 11 complete periods held one of each; the order was dim-then-lit 9 times
+   and lit-then-dim twice. Without that gap-to-noise separation the observation
+   carries no lit/ambient labels at all.
+5. **Metadata rides with the buffers and is correlated by its record clock**, not
+   by any count: 30 to 38 records landed inside each of those 11 periods.
+6. **Nothing broken is repaired.** A buffer shorter than the negotiated frame
+   size is rejected as `truncated-buffer`; a timestamp that runs backwards marks
+   both neighbours `out-of-order-timestamp` and they are excluded from grouping
+   rather than absorbed — `group_frame_pairs` tests a gap against a threshold,
+   and a negative gap passes it, which would otherwise turn a two-buffer period
+   into a three-buffer one.
+
+Replayed against the recording above: **24 buffers → 11 observations, 2
+rejected** — buffers 0 and 23, each the half of a period that fell outside the
+capture window. That is the same split the live report gave in the same session
+("24 buffers -> 13 frame periods: 1-buffer x 2, 2-buffer x 11"), which is what
+makes the recording usable as a stand-in for the device: the decoder can be
+developed against `frames.raw` and get the same grouping it would get live.
+
+What the mapping does **not** yet say, and milestone 3 still has to: what the
+seven u16s after each record clock mean, how the lit and ambient exposures
+relate to the exposure property, whether the device already produces disparity
+or depth before any host reconstruction, and what a controlled scene does to the
+pair. Those need the unit held still and targets on the bench.
+
 ### Reading the calibration back (2026-11-21): the paging that works is a big enough control IN, not the offset field
 
 `tools/pika_calibration.py` reads the factory calibration off the device. It is

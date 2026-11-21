@@ -10,6 +10,55 @@ the application around it.
 
 ---
 
+## 2026-11-21 — Buffers become observations, and a recording can stand in for the device
+
+Milestone 3 starts on the half that does not need the bench: what the incoming
+buffers mean, and replay so a decoder can be built against a file.
+
+`tools/pika_replay.py` reads back what `pika_capture.py --out` writes
+(`frames.raw` + `manifest.json`), checks the manifest actually tiles the payload
+— offsets contiguous, total length agreeing, entries in capture order — and
+refuses the recording if it does not. It then applies the mapping now written
+down in
+[`docs/protocol/RE_NOTES.md`](protocol/RE_NOTES.md#the-mapping-from-buffers-to-one-reconstructable-observation-2026-11-21):
+a frame period, cut by kernel timestamp gap, is the unit; a period is an
+observation only if it holds exactly two whole buffers; each buffer is
+classified by its level and only when the run's levels are genuinely two
+clusters; and nothing broken is repaired — a one-buffer period, a short buffer
+or a backwards timestamp is rejected with a reason.
+
+Measured against a fresh recording rather than a fixture
+(`--camera de --frames 24 --lit laser1`): **24 buffers → 11 observations, 2
+rejected**, buffers 0 and 23 each being the half of a period that fell outside
+the capture window. The levels sat in two tight clusters, 24.48–24.50 and
+29.93–29.96, a gap of 5.43 against a noise of 0.01, and 11 of 11 complete
+periods held one of each — dim-then-lit 9 times, lit-then-dim twice, which is
+why classification is by level. Intra-period gaps ran 3.03–3.42 ms against an
+inter-period ~30.2 ms. The replay's split matches the live report's
+("1-buffer x 2, 2-buffer x 11") buffer for buffer, which is the claim that makes
+a recording a stand-in for the device.
+
+One trap that turned up while writing it: `group_frame_pairs` accepts any gap
+under the threshold, and a **negative** gap passes that test — so an
+out-of-order buffer would quietly join the previous period and turn a
+two-buffer period into a three-buffer one. Replay detects the inversion, names
+both neighbours and excludes them from grouping instead of absorbing them.
+
+The timing of that real run is kept as a fixture
+(`tests/fixtures/pika/de-buffer-timing.json`, 4.4 kB: the kernel timestamps and
+metadata record counts verbatim, the 29 MB of pixel payloads not) so the
+grouping thresholds are pinned against real arrival jitter and not only against
+an idealised 3.1 ms.
+
+What milestone 3 still needs is the bench half: controlled scenes with the unit
+held still, what the seven u16s after each record clock mean, how the lit and
+ambient exposures relate to the exposure property, and whether the device
+already produces disparity before any host reconstruction.
+
+Tests 141 → 152, all passing (2 skipped).
+
+---
+
 ## 2026-11-21 — The work-mode switch is issued, and it changes what the sensor sees
 
 `tools/pika_session.py` is no longer read-only. It resolves a mode name against
