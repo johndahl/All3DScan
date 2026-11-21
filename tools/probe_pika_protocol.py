@@ -127,6 +127,12 @@ PRESETS = {
     'mixed-blue': {192: 4, 3: 1, 152: 1, 158: 1},
     'marker-laser': {192: 0, 3: 1, 158: 1},
     'speckle-gate-off': {192: 6},
+    # Measured on this unit, not from the reference: the combination that
+    # reliably produces the lit/ambient alternation the De camera delivers
+    # (one bright and one dim buffer in every frame period). Reproduced 3/3
+    # runs at exposure 2000. 192=6 on its own does nothing; gate 3 is what
+    # carries the light.
+    'speckle-lit': {192: 6, 3: 1, 152: 1},
 }
 for _mode in range(7):
     PRESETS['line-mode-%d' % _mode] = {192: _mode, 3: 1}

@@ -43,13 +43,22 @@ This is still not a driver. It produces raw frames and the device's metadata;
 there is no depth decoder and no calibration reader, so what comes out of the
 "De" camera is an infrared image, not a range image.
 
+--lit writes one of the projector presets over the vendor protocol for the
+duration of the capture and puts the device back afterwards in a finally, so a
+capture that dies cannot leave the projector on. The measured settling is ~0.2 s
+at 30 fps, so --lit also raises --skip to the measured warm-up (8 frames) unless
+a larger skip was asked for: a capture that straddles the spin-up dip gives a
+median that reads as "the projector did not light" when it did.
+
 Usage:
   python3 tools/pika_capture.py --list
   python3 tools/pika_capture.py --camera de --frames 12 --out /tmp/pika_ir
   python3 tools/pika_capture.py --camera rg --format YUYV --frames 5 --out /tmp/pika_rgb
+  python3 tools/pika_capture.py --camera de --frames 24 --lit mixed-blue --exposure 2000
 """
 
 import argparse
+import collections
 import ctypes
 import errno
 import fcntl
@@ -62,7 +71,11 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from probe_pika_protocol import PIKA_PRODUCT_ID, PIKA_VENDOR_ID, find_pika_nodes
+from probe_pika_protocol import (
+    EXPOSURE_MAX, EXPOSURE_MIN, ILLUMINATION_GATES, ILLUMINATION_MODIFIERS,
+    PIKA_PRODUCT_ID, PIKA_VENDOR_ID, PRESETS, PROP_EXPOSURE, PROP_KEEP_ALIVE,
+    WARMUP_FRAMES, XuTransport, build_get_property, build_heartbeat,
+    build_set_property, describe_error, find_pika_nodes, restore_baseline)
 
 # ---------------------------------------------------------------------------
 # V4L2 ABI
@@ -197,7 +210,9 @@ def _ioctl_retrying_busy(fd, request, arg, tries=5, delay=0.25):
     Measured on a live Pika: asking for buffers within about a second of a
     previous capture releasing its own fails with EBUSY, and goes through a
     moment later - the kernel is still tearing the earlier stream down. Failing
-    to retry makes a second run of the tool look broken when it is not.
+    to retry makes a second run of the tool look broken when it is not. The
+    whole setup path needs it, not just REQBUFS: S_FMT was seen to fail this way
+    too, and every ioctl here is one that can be re-issued unchanged.
     """
     for attempt in range(tries):
         try:
@@ -229,7 +244,7 @@ class V4l2Stream:
                 pix_fmt = PixFormat(width=width, height=height,
                                     pixelformat=fourcc(tag), field=V4L2_FIELD_NONE)
                 ctypes.memmove(fmt.raw, ctypes.byref(pix_fmt), ctypes.sizeof(pix_fmt))
-            fcntl.ioctl(self.fd, VIDIOC_S_FMT, fmt)
+            _ioctl_retrying_busy(self.fd, VIDIOC_S_FMT, fmt)
 
             if pix is None:
                 meta = MetaFormat.from_buffer_copy(bytes(fmt.raw))
@@ -249,7 +264,7 @@ class V4l2Stream:
                     cap = CaptureParm(timeperframe=Fract(numerator=1,
                                                          denominator=fps))
                     ctypes.memmove(parm.raw, ctypes.byref(cap), ctypes.sizeof(cap))
-                    fcntl.ioctl(self.fd, VIDIOC_S_PARM, parm)
+                    _ioctl_retrying_busy(self.fd, VIDIOC_S_PARM, parm)
 
             req = RequestBuffers(count=buffer_count, type=buf_type,
                                  memory=V4L2_MEMORY_MMAP)
@@ -465,6 +480,214 @@ def _frame_records(frames, packets):
     return entries
 
 
+# ---------------------------------------------------------------------------
+# Illumination
+#
+# The projector is driven over the vendor XU protocol, which
+# tools/probe_pika_protocol.py already speaks, so this reuses that framing
+# rather than duplicating it. The XU control path and the video queue are
+# independent - the probe tool has always streamed over v4l2-ctl while holding
+# its own XU handle - so lighting the projector and streaming from this tool at
+# the same time works.
+# ---------------------------------------------------------------------------
+
+
+def illuminate(node, preset, exposure=0):
+    """Apply an illumination preset; return (transport, baseline) to restore.
+
+    The caller must call restore_baseline() in a finally: a capture that dies
+    mid-run must not leave the projector lit. Gates and modifiers are put back
+    to dark rather than to whatever was found at connect, so a run that died
+    cannot hand a lit scanner to the next one.
+    """
+    if preset not in PRESETS:
+        raise KeyError('unknown preset %r (try: %s)'
+                       % (preset, ', '.join(sorted(PRESETS))))
+    t = XuTransport(node)
+    baseline = {}
+    try:
+        t.get_len()
+        t.transceive(build_heartbeat())
+        r = t.transceive(build_get_property(PROP_EXPOSURE))
+        if len(r['payload']) >= 20:
+            baseline[PROP_EXPOSURE] = struct.unpack('<i', r['payload'][:4])[0]
+        found = {}
+        for pid in ILLUMINATION_GATES + ILLUMINATION_MODIFIERS:
+            r = t.transceive(build_get_property(pid))
+            if len(r['payload']) >= 20:
+                found[pid] = struct.unpack('<i', r['payload'][:4])[0]
+            # Gates and modifiers are restored to dark, never to whatever was
+            # found at connect. A non-zero value found there is not a state
+            # worth preserving - it is what an earlier run that died left
+            # behind, and treating it as the baseline hands the lit scanner to
+            # everything that comes next. Measured: one run left modifier 192 at
+            # 6, the next took that as its baseline, and the scanner stayed lit.
+            baseline[pid] = 0
+        # Everything to zero before the preset is written, so a gate left over
+        # from an earlier run cannot be mistaken for part of this one. A
+        # property already at zero is skipped: a redundant SET answers
+        # DEVICE_BUSY, which would read as a fault here.
+        for pid in ILLUMINATION_GATES + ILLUMINATION_MODIFIERS:
+            if not found.get(pid):
+                continue
+            t.transceive(build_set_property(pid, 0))
+            time.sleep(0.02)
+        if exposure:
+            t.transceive(build_set_property(PROP_EXPOSURE, exposure))
+        for pid, val in PRESETS[preset].items():
+            r = t.transceive(build_set_property(pid, val))
+            if r['error']:
+                # The numeric code too: the device answers codes the table does
+                # not name (one was seen refusing 192=6), and 'UNKNOWN' alone
+                # cannot be looked up later.
+                print('  SET %-4d = %d err=%s(%d)'
+                      % (pid, val, describe_error(r['error']), r['error']))
+            time.sleep(0.02)
+        for _ in range(5):
+            try:
+                t.transceive(build_set_property(PROP_KEEP_ALIVE, 1))
+            except Exception:
+                pass
+            time.sleep(0.2)
+    except Exception:
+        t.close()
+        raise
+    return t, baseline
+
+
+# ---------------------------------------------------------------------------
+# The two-buffers-per-period structure
+#
+# The De camera delivers two buffers per frame period ~3 ms apart. Whether those
+# are the same exposure twice or two different exposures decides how a pattern
+# sequence has to be counted, and it is measured here rather than assumed: if
+# the two are the same exposure, the difference within a period is the same size
+# as the difference across periods; if they are different, it is larger.
+#
+# Pairing is by kernel timestamp gap, never by index parity: one dropped buffer
+# shifts every later pairing, and dropped reads are counted for a reason.
+# ---------------------------------------------------------------------------
+
+
+def group_frame_pairs(entries, fps):
+    """Group captured buffer entries into frame periods by their timestamps."""
+    if fps <= 0:
+        return [[e] for e in entries]
+    # Half the negotiated period separates the ~3.1 ms intra-pair gap from the
+    # ~5.2 ms inter-pair gap even at 120 fps.
+    threshold = 1000000.0 / fps / 2.0
+    groups = []
+    for entry in entries:
+        if groups and entry['kernel_ts_us'] - groups[-1][-1]['kernel_ts_us'] <= threshold:
+            groups[-1].append(entry)
+        else:
+            groups.append([entry])
+    return groups
+
+
+def buffer_stats(data, step=97):
+    """Mean and max of a subsample of a raw frame - enough to see a lit frame."""
+    sample = data[::step]
+    if not sample:
+        return {'mean': 0.0, 'max': 0}
+    return {'mean': round(sum(sample) / len(sample), 2), 'max': max(sample)}
+
+
+def mean_abs_diff(a, b, step=97):
+    """Mean absolute difference between subsamples of two raw frames."""
+    sa, sb = a[::step], b[::step]
+    n = min(len(sa), len(sb))
+    if not n:
+        return 0.0
+    return round(sum(abs(x - y) for x, y in zip(sa, sb)) / n, 3)
+
+
+def bimodality(means):
+    """Is the set of buffer levels two clusters, or one drifting band?
+
+    Returns (gap, noise, bimodal). Sorting the levels and taking the largest
+    jump between neighbours finds the split if there is one; the noise is the
+    largest of the remaining jumps. This is the statistic that separates a lit
+    run from an unlit one: measured, a lit run sits in two clusters 3.7 apart
+    whose own spread is 0.02, while an unlit run drifts over 0.3 with no jump
+    larger than its own spread.
+
+    It exists because counting "one bright and one dim per period" is not
+    evidence on its own - splitting a band of pure noise at its midpoint also
+    puts one buffer either side of it in every pair.
+
+    The split also has to be roughly balanced: the alternation puts about half
+    the buffers on each side, so a flat band with a couple of outliers in it is
+    not two exposures and must not read as one.
+    """
+    s = sorted(means)
+    if len(s) < 4:
+        return 0.0, 0.0, False
+    jumps = [round(s[i + 1] - s[i], 6) for i in range(len(s) - 1)]
+    gap = max(jumps)
+    rest = [j for j in jumps if j != gap] or [0.0]
+    noise = max(rest)
+    split = jumps.index(gap)
+    balanced = min(split + 1, len(s) - split - 1) >= max(2, len(s) // 4)
+    return round(gap, 3), round(noise, 3), (gap > 4 * noise and gap > 0.5 and balanced)
+
+
+def report_pairs(entries, raw, fps):
+    """Print the period structure and whether a period's two buffers differ.
+
+    Measured on hardware with the projector driven: every two-buffer period
+    holds exactly one bright and one dim buffer, so the two are two
+    illuminations and not one exposure delivered twice. With the emitters off
+    the levels collapse together and the pairs come out same/same, which is why
+    the level spread is printed rather than a bare pair count.
+    """
+    pairs = group_frame_pairs(entries, fps)
+    sizes = {}
+    for g in pairs:
+        sizes[len(g)] = sizes.get(len(g), 0) + 1
+    print('  %d buffers -> %d frame periods: %s'
+          % (len(entries), len(pairs),
+             ', '.join('%d-buffer x %d' % (n, c) for n, c in sorted(sizes.items()))))
+    two = [g for g in pairs if len(g) == 2]
+    if len(two) < 2:
+        print('  not enough two-buffer periods to compare within/across periods')
+        return
+
+    def buf(entry):
+        return raw[entry['offset']:entry['offset'] + entry['bytes']]
+
+    means = [buffer_stats(buf(e))['mean'] for e in entries]
+    lo, hi = min(means), max(means)
+    gap, noise, bimodal = bimodality(means)
+    print('  buffer levels %.2f..%.2f; cluster gap %.2f vs cluster noise %.2f -> %s'
+          % (lo, hi, gap, noise,
+             'two exposures per period' if bimodal else 'no lit/ambient split'))
+    if not bimodal:
+        # Without a real split the bright/dim labels below are noise, and so is
+        # any count made from them. Saying so is the point.
+        print('  the levels are one band, so the two buffers of a period cannot '
+              'be told apart by brightness in this run')
+        return
+    mid = (lo + hi) / 2.0
+    cls = ['L' if m > mid else 'd' for m in means]
+    mixed = sum(1 for g in two if cls[g[0]['index']] != cls[g[1]['index']])
+    order = collections.Counter(''.join(cls[e['index']] for e in g) for g in two)
+    print('  %d of %d periods hold one bright and one dim buffer; order: %s'
+          % (mixed, len(two), dict(order)))
+
+    intra, cross = [], []
+    for i, g in enumerate(two):
+        intra.append(mean_abs_diff(buf(g[0]), buf(g[1])))
+        if i + 1 < len(two):
+            cross.append(mean_abs_diff(buf(g[1]), buf(two[i + 1][0])))
+    intra.sort()
+    cross.sort()
+    print('  within one period: mean abs diff %.2f (median %.2f, n=%d)'
+          % (sum(intra) / len(intra), intra[len(intra) // 2], len(intra)))
+    print('  across periods:    mean abs diff %.2f (median %.2f, n=%d)'
+          % (sum(cross) / len(cross), cross[len(cross) // 2], len(cross)))
+
+
 def main():
     ap = argparse.ArgumentParser(
         description='Capture frames from the Creality Pika infrared (De) or '
@@ -489,6 +712,14 @@ def main():
                     help='frames to discard before the ones that are kept')
     ap.add_argument('--no-meta', action='store_true',
                     help='do not stream the paired metadata node')
+    ap.add_argument('--lit', default=None, choices=sorted(PRESETS),
+                    help='illuminate with this preset for the duration of the '
+                         'capture, then put the device back; --skip is raised '
+                         'to the measured %d-frame warm-up if it is lower'
+                         % WARMUP_FRAMES)
+    ap.add_argument('--exposure', type=int, default=0,
+                    help='IR exposure (prop %d); 0 leaves it alone, else %d..%d'
+                         % (PROP_EXPOSURE, EXPOSURE_MIN, EXPOSURE_MAX))
     ap.add_argument('--out', default=None,
                     help='write frames.raw and manifest.json here')
     args = ap.parse_args()
@@ -516,9 +747,39 @@ def main():
     tag = args.format or {'de': 'GREY', 'rg': 'MJPG'}[role]
     print('capturing %s from %s as %s %dx%d @ %d fps'
           % (role, pair['capture'], tag, args.width, args.height, args.fps))
-    frames, packets, info = capture(pair, (tag, args.width, args.height),
-                                    args.fps, args.frames, skip=args.skip,
-                                    with_meta=not args.no_meta)
+    if args.exposure and not EXPOSURE_MIN <= args.exposure <= EXPOSURE_MAX:
+        ap.error('--exposure must be 0 (leave it alone) or %d..%d'
+                 % (EXPOSURE_MIN, EXPOSURE_MAX))
+
+    skip = args.skip
+    if args.lit and skip < WARMUP_FRAMES:
+        # Measured: the emitters take ~0.2 s to settle after the gates are
+        # written, and the frames before that are the spin-up ramp - a sample
+        # that straddles the dip gives a median reading of "not lit" for a
+        # projector that is lit.
+        skip = WARMUP_FRAMES
+        print('  --lit: raising --skip to %d (measured projector warm-up)' % skip)
+
+    info = None
+    transport = None
+    baseline = {}
+    try:
+        if args.lit:
+            print('  illuminating: preset %r%s'
+                  % (args.lit,
+                     '' if not args.exposure else ', exposure %d' % args.exposure))
+            transport, baseline = illuminate(pair['capture'], args.lit, args.exposure)
+        frames, packets, info = capture(pair, (tag, args.width, args.height),
+                                        args.fps, args.frames, skip=skip,
+                                        with_meta=not args.no_meta)
+    finally:
+        # In a finally: a capture that dies mid-run must not leave the
+        # projector lit, or the next run reads that as its baseline.
+        if transport is not None:
+            restore_baseline(transport, baseline, ILLUMINATION_GATES,
+                             ILLUMINATION_MODIFIERS)
+            transport.close()
+
     if info['short_frames']:
         print('  %d of %d frames were shorter than the %d bytes %s declares:'
               % (info['short_frames'], len(frames),
@@ -526,17 +787,24 @@ def main():
         print('  %s accepts %s but does not deliver whole frames of it; the '
               'payloads are partial' % (info['node'], info['fourcc']))
 
+    # Brightness only means anything for an uncompressed format: the bytes of
+    # an MJPG frame are entropy-coded, so their mean says nothing about light.
+    uncompressed = info['fourcc'] not in COMPRESSED_FORMATS
     for i, (seq, data, _ts) in enumerate(frames):
         note = ''
+        if uncompressed:
+            st = buffer_stats(data)
+            note = '  mean=%6.2f max=%3d' % (st['mean'], st['max'])
         if packets[i]:
             records = split_meta_records(packets[i][1])
             if records:
-                note = '  meta=%d bytes, %d records, clock %d ns' % (
+                note += '  meta=%d bytes, %d records, clock %d ns' % (
                     len(packets[i][1]), len(records), records[0]['device_clock_ns'])
             else:
-                note = '  meta=%d bytes, no whole record in it' % len(packets[i][1])
+                note += '  meta=%d bytes, no whole record in it' % len(packets[i][1])
         print('  frame %2d seq=%-5d %d bytes%s' % (i, seq, len(data), note))
 
+    entries = _frame_records(frames, packets)
     if args.out:
         os.makedirs(args.out, exist_ok=True)
         raw = os.path.join(args.out, 'frames.raw')
@@ -548,11 +816,16 @@ def main():
             'interface': interface, 'role': role, 'negotiated': info,
             # Offsets are recorded because MJPG frames are variable-sized, so
             # frames.raw cannot be split by arithmetic the way GREY can.
-            'frames': _frame_records(frames, packets),
+            'frames': entries,
         }
         with open(os.path.join(args.out, 'manifest.json'), 'w') as f:
             json.dump(manifest, f, indent=1)
         print('wrote %s (%d frames) and manifest.json' % (raw, len(frames)))
+
+    if uncompressed:
+        # Offsets in `entries` are relative to the concatenated buffers, which
+        # is exactly how frames.raw is laid out.
+        report_pairs(entries, b''.join(d for _s, d, _t in frames), args.fps)
     return 0
 
 

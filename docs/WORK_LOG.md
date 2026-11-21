@@ -10,6 +10,65 @@ the application around it.
 
 ---
 
+## 2026-11-20 — What the two buffers per frame period are: a lit exposure and an ambient one
+
+The open question left by the entry below was whether the De camera's two
+buffers per frame period are the same exposure twice or two different ones.
+Settled, on hardware, with the projector driven.
+
+**The answer.** They are two exposures. Driven with gates 3 and 152 and modifier
+192=6 at exposure 2000, the buffer levels fall into two tight clusters — 16.0
+and 22.8 — a cluster gap of 6.66 against cluster noise of 0.03, and **20 of 20
+frame periods hold exactly one buffer from each cluster**. Subtracting the
+ambient buffer of a pair from the lit one moves 13.5% of pixels by more than 20
+levels, and those pixels sit in columns 192–704 of 1280 across the full height:
+a projected band crossing the frame, not the scene brightening overall. With the
+emitters off the same statistic reports one band (gap 0.02, noise 0.01) — the
+control that makes the lit reading mean anything.
+
+**How it is measured, because the obvious statistic lies.** "One bright and one
+dim buffer in every pair" is also what a band of pure noise gives once it is
+split at its midpoint, and an unlit control run scored 20/20 on that count. What
+separates the two cases is the gap between the level clusters against the spread
+within them, so that is what `pika_capture.py` prints, and it says in words when
+the levels are one band rather than two.
+
+**Two rules this puts on the next step.** Pair by kernel timestamp gap, never by
+index parity — one dropped buffer shifts every later pairing, and dropped reads
+happen. And do not assume which buffer of a period carries the light: one run
+gave dim-then-lit in 20/20 periods, another lit-then-dim in 17/19, so a consumer
+classifies by brightness.
+
+**What the tool gained.** `--lit PRESET` drives the projector for the duration of
+a capture and puts the device back in a `finally`, and raises `--skip` to the
+measured 8-frame warm-up so the spin-up ramp cannot be read as signal. Every
+uncompressed run now prints per-buffer brightness and the pair analysis. The
+combination that reliably produced the alternation is a named preset,
+`speckle-lit` (192=6 with gates 3 and 152). Five tests cover the pairing, the
+brightness statistics and the restore rule below; the suite is 40 tests.
+
+**What did not hold.** Writing the exposure before the gates was suspected of
+being silently clamped — while every gate is off `GET 2026` answers a degenerate
+range (max 1) instead of 10..3000 — but reordering the write changed nothing, so
+the observation is recorded and the code was left as it was. Whether a preset
+lights is a property of the device's state, not of the write: the same
+`mixed-blue` command gave a brightest pixel of 255 in one session and 38 in the
+next, and `SET 192 = 6` was refused with an unnamed error code in one run and
+accepted in the next. That is exactly why the tool now reports the light it
+actually got instead of being trusted to have applied one. `S_FMT` also needed
+the EBUSY retry that `REQBUFS` and `STREAMON` already had — back-to-back runs
+were failing there.
+
+**A restore bug, caught by checking the device afterwards.** One run left
+modifier 192 at 6. The next run read that as its baseline, so "restoring" it put
+6 back and the scanner stayed lit — the exact failure the restore exists to
+prevent, reproduced by the restore itself. Gates and modifiers now go back to
+dark whatever was found at connect; only the exposure keeps its observed
+baseline. The device was verified clean at the end of the session: every gate and
+modifier 0, exposure back to its own default of 1000.
+
+---
+
 ## 2026-11-20 — The Pika's frames come off the bus: whole infrared frames, and the device's own metadata
 
 The capture path was the open item from the entry below. It exists now as
@@ -28,7 +87,8 @@ and 120 fps — and it delivers *two* of them per frame period, ~3.1 ms apart,
 the pair period being the negotiated frame period (3.1 + 30.2 ms at 30 fps,
 3.1 + 13.5 ms at 60, 3.1 + 5.2 ms at 120). Every buffer of a run hashed
 distinct, so they are not duplicates; with the emitters off the two buffers of
-a pair are indistinguishable, so whether a pair is two exposures is not settled.
+a pair are indistinguishable, so what a pair *is* was not settled by that run —
+the entry above settles it.
 The RG camera's YUYV is a trap: the
 device accepts the format, declares 2457600 bytes a frame, and delivers
 44011–300000 byte payloads that are neither JPEG nor whole frames. MJPG on the

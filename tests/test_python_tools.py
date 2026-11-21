@@ -609,6 +609,65 @@ class PikaCaptureTests(unittest.TestCase):
         self.assertEqual([e['bytes'] for e in entries], [10, 250, 7])
         self.assertEqual([e['metadata'] for e in entries], [None, None, None])
 
+    def test_a_lit_run_splits_into_two_clusters_and_an_unlit_one_does_not(self):
+        # Measured shape of a lit run: two tight clusters ~3.7 apart.
+        lit = [21.39] * 10 + [25.11] * 10
+        gap, noise, bimodal = self.cap.bimodality(lit)
+        self.assertTrue(bimodal)
+        self.assertAlmostEqual(gap, 3.72)
+        self.assertAlmostEqual(noise, 0.0)
+        # An unlit run drifts over a fraction of a level with no jump bigger
+        # than its own spread.
+        unlit = [16.00, 16.05, 16.10, 16.15, 16.20, 16.25, 16.30, 16.33]
+        self.assertFalse(self.cap.bimodality(unlit)[2])
+        # A flat band with a couple of outliers is not two exposures: the split
+        # has to be balanced, not just large.
+        outliers = [16.0] * 18 + [22.7, 22.8]
+        self.assertFalse(self.cap.bimodality(outliers)[2])
+        # Too few samples to claim anything.
+        self.assertEqual(self.cap.bimodality([1.0, 9.0]), (0.0, 0.0, False))
+
+    def test_gates_are_restored_to_dark_not_to_what_was_found_lit(self):
+        # A run that died mid-way leaves emitters on. If the next run takes that
+        # as its baseline, "restoring" it keeps the scanner lit for everything
+        # after. Measured on hardware: one run left modifier 192 at 6, the next
+        # treated 6 as its baseline, and the scanner stayed lit. Gates and
+        # modifiers therefore go back to dark whatever was found at connect.
+        class FakeTransport:
+            def __init__(self, node):
+                self.writes = []
+
+            def get_len(self):
+                return 64
+
+            def close(self):
+                pass
+
+            def transceive(self, request, retries=3):
+                opcode = struct.unpack('<H', request[4:6])[0]
+                if opcode == 5:                       # heartbeat
+                    return {'error': 0, 'payload': b''}
+                prop = struct.unpack('<I', request[8:12])[0]
+                if opcode == 1:                       # GET_PROPERTY
+                    cur = {2026: 1000, 192: 6, 3: 1}.get(prop, 0)
+                    return {'error': 0, 'payload': struct.pack('<5i', cur, 6, 0, 0, 1)}
+                self.writes.append((prop, struct.unpack('<i', request[12:16])[0]))
+                return {'error': 0, 'payload': b''}
+
+        real_transport, real_sleep = self.cap.XuTransport, self.cap.time.sleep
+        self.cap.XuTransport, self.cap.time.sleep = FakeTransport, lambda *_: None
+        try:
+            transport, baseline = self.cap.illuminate('/dev/videoX', 'mixed-blue', 2000)
+        finally:
+            self.cap.XuTransport, self.cap.time.sleep = real_transport, real_sleep
+        self.assertEqual(baseline[192], 0)
+        self.assertEqual(baseline[3], 0)
+        self.assertEqual(baseline[self.cap.PROP_EXPOSURE], 1000)
+        # Both non-zero properties were zeroed before the preset was written.
+        self.assertIn((192, 0), transport.writes)
+        self.assertIn((3, 0), transport.writes)
+        self.assertEqual(transport.writes[-1], (self.cap.PROP_KEEP_ALIVE, 1))
+
     def test_record_stride_matches_the_packet_sizes_seen_on_the_device(self):
         # A live Pika returned packets of 220, 242 and 286 bytes.
         for size, records in ((220, 10), (242, 11), (286, 13)):
@@ -616,6 +675,43 @@ class PikaCaptureTests(unittest.TestCase):
         # A fragment shorter than one record must not become one.
         self.assertEqual(
             self.cap.split_meta_records(b"\x00" * (self.cap.META_RECORD_BYTES - 1)), [])
+
+    def test_buffers_are_paired_by_gap_not_by_index(self):
+        # The De camera delivers two buffers ~3.1 ms apart per frame period.
+        # Index parity would pair them until a buffer is dropped, after which
+        # every later pairing is wrong, so the gap is the key. Here the second
+        # period lost a buffer and the pairing must still come out right.
+        times = [0, 3100, 33300, 66600, 69700]
+        entries = [{"index": i, "kernel_ts_us": t} for i, t in enumerate(times)]
+        groups = self.cap.group_frame_pairs(entries, 30)
+        self.assertEqual([[e["index"] for e in g] for g in groups],
+                         [[0, 1], [2], [3, 4]])
+
+    def test_pairing_threshold_follows_the_negotiated_rate(self):
+        # At 120 fps the inter-pair gap is only ~5.2 ms, so a fixed threshold
+        # that works at 30 fps merges everything into one period. Half the
+        # negotiated period separates 3.1 ms from 5.2 ms.
+        times = [0, 3100, 8300, 11400, 16600, 19700]
+        entries = [{"index": i, "kernel_ts_us": t} for i, t in enumerate(times)]
+        groups = self.cap.group_frame_pairs(entries, 120)
+        self.assertEqual([[e["index"] for e in g] for g in groups],
+                         [[0, 1], [2, 3], [4, 5]])
+        # An unknown rate must not invent structure.
+        self.assertEqual(len(self.cap.group_frame_pairs(entries, 0)), len(entries))
+
+    def test_a_lit_buffer_reads_different_from_an_ambient_one(self):
+        # What the lit run measures: one buffer of each period is pattern-lit
+        # and the other is ambient. These two helpers are what say so.
+        lit = bytes([200]) * 970
+        ambient = bytes([100]) * 970
+        dark = bytes([10]) * 970
+        self.assertEqual(self.cap.buffer_stats(lit)["mean"], 200.0)
+        self.assertEqual(self.cap.buffer_stats(lit)["max"], 200)
+        self.assertAlmostEqual(self.cap.mean_abs_diff(lit, ambient), 100.0)
+        self.assertAlmostEqual(self.cap.mean_abs_diff(ambient, dark), 90.0)
+        # A frame shorter than the subsample step still has to answer.
+        self.assertEqual(self.cap.buffer_stats(b"")["mean"], 0.0)
+        self.assertEqual(self.cap.mean_abs_diff(b"\x01", b"\x02\x03"), 1.0)
 
 
 if __name__ == "__main__":

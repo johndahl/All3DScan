@@ -58,6 +58,21 @@ is property 2026, reported by the device as 10..3000, step 10, default 1000.
 Writing a property to the value it already holds answers `DEVICE_BUSY`, so
 redundant writes must be skipped — they are not harmless.
 
+**Observed — whether a preset lights depends on the device's state, so a lit
+run has to verify its own light.** The same `mixed-blue` write that produced
+saturated pixels (max 255) in one session produced a max of 38 in the next, and
+`SET 192 = 6` was answered with an unnamed error code in one run and accepted in
+the one after it. Gates read back 0 after a run that had written them 1, with no
+error on the write. An ignored exposure write is not reported either: while
+every gate is off, `GET 2026` answers a degenerate range (cur 0, max 1, min 0,
+default 0, step 1) instead of the real 10..3000, and `SET 2026 = 2000` inside
+that window answers OK without taking effect. Moving that write to after the
+gates was tried and changed nothing, so the degenerate range is recorded as
+observed and not as a fix. What does hold is reading the frames back:
+`pika_capture.py` prints the cluster gap against the cluster noise for every
+uncompressed run and says in words when the levels are one band, so a run that
+did not light cannot be mistaken for one that did.
+
 **Observed — the projector lights up, measured.** With preset `mixed-blue`
 (192=4, 3=1, 152=1, 158=1) and exposure 2000, at 1280x960 GREY @ 30 fps:
 mean 36.8, max 175–255, ~137 000 pixels above 50. Local pattern contrast
@@ -106,9 +121,33 @@ longer one, and the **pair** period equals the negotiated frame period:
 the De function delivers two full buffers per frame period at every rate —
 about 240 buffers a second at 120 fps — not one. Every buffer of a test run
 hashed distinct, so they are not duplicates. With the emitters off the two
-buffers of a pair are indistinguishable (mean 15.96–16.11, max 17), so whether
-a pair is two exposures is *not* established; settling it needs a lit run, and
-it decides how a pattern sequence has to be counted.
+buffers of a pair are indistinguishable (mean 15.96–16.11, max 17), which is why
+saying what they *are* needed the projector driven — the next entry settles it.
+
+**Observed — the two buffers of a frame period are two exposures: one
+pattern-lit, one ambient.** Driven with gates 3 and 152 and modifier 192=6 at
+exposure 2000, the buffer levels split into two tight clusters — 16.0 and 22.8,
+a cluster gap of 6.66 against cluster noise of 0.03 — and **20 of 20 frame
+periods hold exactly one buffer from each cluster**. `mixed-blue` gave the same
+structure in a session where it took (levels 21.4 and 25.1, 19 of 19 periods,
+brightest pixel 255). With the emitters off the same statistic finds one band
+(gap 0.02 against noise 0.01) and the two buffers cannot be told apart, which is
+the control that makes the lit reading mean anything: counting "one bright and
+one dim per period" without the gap-to-noise comparison is worthless, because
+splitting a band of pure noise at its midpoint also puts one buffer either side
+of it in every pair.
+
+The difference is spatially localized, not global. Subtracting the ambient
+buffer of a pair from the lit one puts 13.5% of pixels more than 20 levels
+apart, and those pixels sit in columns 192–704 of 1280 spread over the full
+height — a projected band crossing the frame, not the whole scene brightening.
+
+Two consequences for a pattern sequence. The pair has to be counted by
+**timestamp gap, never by index parity**: one dropped buffer shifts every later
+pairing, and dropped reads do happen. And the **order within a period is not
+fixed** — one run gave dim-then-lit in 20/20 periods, another lit-then-dim in
+17/19 — so a consumer classifies each buffer by brightness, not by its position
+in the pair.
 
 **Observed — the RG camera's YUYV is negotiable and unusable.** It accepts
 YUYV 1280x960 and declares `sizeimage` 2457600, then delivers payloads of
