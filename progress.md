@@ -8,21 +8,33 @@ bench and is qualified except for one case (pulling the cable mid-stream), which
 needs a hand on the cable. Milestone 3's offline half is done — framing, replay,
 the axis, the tracer, control subtraction, and a distance fit that now reports
 its own validity, and that fit has been run on a real sweep: `captures/m4`, four
-measured distances, the held-out 250 mm recovered to 3.17 mm against a 10 mm
-tolerance. What is left of milestone 4's metric half is the error bar under that
-number — two repeats never captured, and a sweep taken by the tool itself rather
-than measured again from frames already on disk.** The unit is on the bus at port
-`2-1` (`2bc5:0c0b`, bus 002 device 011) and was left in
+measured distances, the held-out 250 mm recovered to 4.4 mm worst against a 10 mm
+tolerance — and the fit now enforces the identity rule it has documented since
+it was written and never applied, which is what withdrew the 3.17 mm this file
+used to carry. What is left of milestone 4's metric half is the error bar under
+that number — two repeats never captured, and a sweep taken by the tool itself
+rather than measured again from frames already on disk.** The unit is on the bus
+at port `2-1` (`2bc5:0c0b`, bus 002 device 011) and was left in
 `Laser Lines Scan` with every emitter gate at 0 and exposure at the device
 default.
 
 The one distance claim in this file is `captures/m4`: a flat target at 150, 200,
-250 and 298 mm, the 250 mm held out of the fit and recovered to 3.17 mm worst,
-against a tolerance of 10 mm fixed before the sweep started. It carries an error
-bar of 1.0 mm at 150 and 200 mm — the widest gap between a placement and its
-back-to-back repeat — and no bar at all at 250 and 300 mm, whose repeats were
-never captured. Every other capture on this bench is at one distance, 200 mm, and
-the fit says so instead of printing slopes and exiting 0.
+250 and 298 mm, the 250 mm held out of the fit and recovered to **4.44 mm** worst
+with the 150 mm placement in the fit, **4.52 mm** without it, against a tolerance
+of 10 mm fixed before the sweep started. It carries an error bar of 1.0 mm at 150
+and 200 mm — the widest gap between a placement and its back-to-back repeat — and
+no bar at all at 250 and 300 mm, whose repeats were never captured. Every other
+capture on this bench is at one distance, 200 mm, and the fit says so instead of
+printing slopes and exiting 0.
+
+**The 3.17 mm this file carried until 2026-11-22 is withdrawn.** It came from a
+fit that was handed `flat-150mm-r2`, which traces six lines where every other
+capture in the sweep traces seven. A traced identity is a rank across the frame,
+so `line-3` in that capture is a different physical laser line from `line-3` in
+the rest of the sweep, and the fit merged the two into one curve — which showed
+up as a 29.7-column residual on that line against 0.78 on the lines that agree.
+That sweep is refused now, and the two numbers above are what an
+identity-consistent fit of these captures actually gives.
 
 The distinction that matters when reading the rest of this file: a tool that
 exists and a milestone that is *qualified* are not the same thing. Running
@@ -36,7 +48,7 @@ written up under "Milestone 2 acceptance" below.
 | 1 Evidence and baselines | done |
 | 2 Reliable laser-mode session | **run on the bench 2026-11-22**; unplug case not run |
 | 3 Data and timing model | offline half done — framing, replay, axis, tracer, control subtraction, distance-fit code; **bench half run 2026-11-22 at 150/200/250/300 mm (`captures/m4`); repeats captured at 150 and 200 mm, missing at 250 and 300** |
-| 4 Calibration for reconstruction | 4027 access closed; the fit tool exists, runs on the captures and reports its own validity; **m4 came back validated — the held-out 250 mm recovered to 3.17 mm against a 10 mm tolerance, with a 1.0 mm repeatability bar at 150 and 200 mm** |
+| 4 Calibration for reconstruction | 4027 access closed; the fit tool exists, runs on the captures and reports its own validity; **m4 came back validated at 4.44 mm worst against a 10 mm tolerance, with a 1.0 mm repeatability bar at 150 and 200 mm. The 3.17 mm this row carried is withdrawn: that fit merged two different physical laser lines into one curve, and the tool refuses that sweep now** |
 | 5 Laser depth offline | not started — waiting on milestone 3's bench half |
 | 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
@@ -1083,18 +1095,111 @@ sweep where they stopped. The skip test now also checks that a re-measure leaves
 the frames' own timestamp alone. `python3 -m unittest tests.test_python_tools`:
 289 tests, OK (2 skipped, device-dependent).
 
+## The fit now states the geometry, not just the curve (2026-11-22)
+
+`plan.md` was read again from the other end this time. The previous passes asked
+what the calibration could not *defend*; this pass asked what the model actually
+*is*, and the answer turned out to be worth more than the question.
+
+**The coefficients are a laser plane's shadow, not the geometry.** The model is
+`across = A + B/Z + sum_k c_k t**k`. Put the pinhole image equations into it and
+clear `Z`, and it collapses to one linear equation in X, Y, Z per line — so each
+fitted line *is* a plane through the camera origin's neighbourhood, and its
+normal and offset come out of `A`, `B` and the `c_k` with nothing added. That is
+`line_plane`. The exactness of it is testable, so it is tested: a synthetic scene
+built from four planes through a known apex is recovered as that apex to six
+decimal places, and each recovered plane's angle and offset match the plane the
+scene was made from to six decimal places.
+
+**Planes from one rigid projector have to meet, and that is a check the
+residuals cannot make.** `laser_fan` fits one line to all the planes by total
+least squares and reports how far they miss it. On the bench sweep it is
+**0.0194 mm** of non-concurrency against a **2.06 mm** spread of plane offsets —
+the projector is one rigid fan, and that is now a measured fact rather than an
+assumption in the reconstruction. The reason this matters is visible in the
+synthetic test: shift one line sideways and **every per-line residual stays
+exactly 0.0 columns**, because a curve through one line's samples can always be
+found, while the fan goes from 3.6e-13 mm to 0.16 mm. The residuals are silent
+about whether the device behind them exists. The fan is not.
+
+**What the fan does *not* buy, and it is worth being exact about this.** The
+non-concurrency residual is invariant to `fx` and `fy`: scaling the focal length
+scales every lateral coordinate, the apex absorbs it, and the residual does not
+move. So the fan proves the device is one fan and says nothing about how large
+it is. That is the same obstruction the lateral caveat has always stated, and
+this time it was pinned down instead of apologised for:
+
+* The caveat is now a **test**, not a confession. Scale `fx` and `fy` by 1.1:
+  every depth comes back identical to nine decimals, every lateral coordinate
+  comes back divided by 1.1, and the fan's residual does not move. If that test
+  ever fails, the sentence printed beside every calibration is no longer true of
+  this model.
+* The calibration now **states what the missing measurement would have to come
+  back as**: `lateral_prediction` gives where each fitted plane puts its line on
+  a target at a given depth, in millimetres — on the bench, 14.4-15.2 mm between
+  neighbouring lines and **88.30 mm** from the first line to the last at 250 mm.
+  `--lateral-span-mm` scores a tape read across the target against it, and since
+  the predicted span goes as `1/fx`, the disagreement *is* the focal length's
+  error. A calibration measured wrong on that axis keeps its depth and loses its
+  clean exit: exit 3, not 0.
+
+**Two things the fan says that were not wanted.** The apex is a line the fan
+rotates about, not a point: its formal error bars on the bench are ±0.9, 26.3,
+±0.4 mm, and refitting the same captures on different distance subsets moves the
+apex by millimetres while the dihedral angles stay at 3.40 ± 0.10 deg. So the
+angles are the measurement and the apex position is not, and the report says so
+rather than printing a coordinate with a reassuring number after it. And the
+angles themselves are a real result worth carrying: seven planes at 3.35-3.54
+deg apart, evenly enough to be a designed fan.
+
+**And the angle found a defect that had been reported as a result.** The
+identity rule — runs must trace the same set of lines — has been written in this
+tool's docstring since the tool existed, and was never applied. Applying it
+refuses `flat-150mm` with `flat-150mm-r2`: seven lines against six, so `line-3`
+names one physical laser line in one and a different one in the other. That is
+exactly the pair the recorded sweep was fitted on, and the fit had averaged the
+two into one curve and reported a 29.7-column residual on that line against 0.78
+on the lines that agree — in a run whose status line said `validated`. So the
+**3.17 mm headline this project has carried since the bench sweep is withdrawn**:
+re-fitting with the identity-consistent captures gives 4.52 mm worst, and with
+the 150 mm placement included, 4.44 mm. Still inside the 10 mm tolerance fixed
+before the run, still the only held-out distance this bench has recovered, but
+40% worse than the number in the notes, and the reason it was better is the
+reason it was wrong.
+
+**Tests.** Nine more, all against a synthetic scene whose geometry is known
+before the tool sees it: a sweep that loses a line is refused and named; a sweep
+that agrees is not refused for agreeing; a capture that traced nothing is not
+mistaken for a rank shift; the recovered planes are the planes that made the
+scene; planes no projector could build are reported as not meeting while every
+residual stays zero; the fit predicts the lateral span the geometry says it
+predicts; a measured span scores the focal length and moves the exit code; the
+focal-length invariance holds. `python3 -m unittest tests.test_python_tools`:
+**321 tests, OK (2 skipped, device-dependent)**.
+
 ## Blockers
 
 **None on the bench.** The unit is on the bus (`lsusb` shows `2bc5:0c0b`), left
-clean after every run. The distance model is still unwritten, and the reason is
-narrower than it was: the pattern is resolvable, the axis is read, the lines are
-tracked one-per-line rather than one-per-peak, and the fit code exists, runs on
-the captures, and now refuses to report a calibration it does not have. What
-stands between the captures and a distance number is measurements, not code:
-several target distances read with a tape, each with its closed-gate control
-beside it. Every `lines1000-*` and `cardboard-*` capture on this bench is at the
-same 200 mm, so there is nothing for the fit to be a line through — and the tool
-now says that and exits 2 instead of printing slopes.
+clean after every run. The distance model is written and has been run: the fit
+exists, runs on `captures/m4`, refuses what it cannot defend, and recovered the
+held-out 250 mm to 4.44 mm against the 10 mm fixed before the sweep. What stands
+between that and a *qualified* milestone 4 is measurements, not code:
+
+* **The repeats.** `flat-250mm-r2` and `flat-300mm-r2` have no frames on disk, so
+  the two distances that carry the claim have no error bar, and the sweep has
+  still never been taken by `pika_collect_distance.py` itself — every placement
+  in the run on record had its frames already.
+* **The lateral scale, which is now a number to read rather than a caveat to
+  carry.** The calibration says what it expects: 14.4-15.2 mm between
+  neighbouring lines and 88.30 mm from the first line to the last at 250 mm.
+  Read that across the target with a steel rule and pass it to
+  `--lateral-span-mm`; the disagreement is the focal length's error directly.
+  Until then XYZ is provisional and the depth is not.
+* **The 150 mm placement is one of two candidates for the same physical
+  placement**, and `flat-150mm-r2` traces six lines where the rest of the sweep
+  traces seven. Whether that is the target angled, a line out of frame, or the
+  projector genuinely losing an emitter at 150 mm is not established, and it is
+  the difference between a capture to discard and a fact about the device.
 
 The open questions in `plan.md` ("What is not established") are work, not
 blockers — they are answered by captures and experiments, not by waiting.

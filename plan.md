@@ -16,13 +16,21 @@ tracer that keeps a drifting line one thing, control subtraction, and a distance
 fit that reports its own validity — and refuses it: a fit whose runs disagree on
 which lines they traced, or were taken at different device settings, is refused
 rather than warned over, and a holdout only counts as validated against a
-tolerance fixed before the run. Milestone 4's code half is that fit; its
-metric half, and the rest of milestone 3, are one bench session: captures at
-several measured distances, each with its closed-gate control beside it, which
-`tools/pika_collect_distance.py` now walks and refuses to waste. **No
-distance on this bench has ever been recovered from a fit that did not see it**,
-so nothing here is a validated metric depth yet, and the tool now refuses to be
-read as if it were.
+tolerance fixed before the run. Milestone 4's code half is that fit, and it has
+now been run on a real sweep: `captures/m4` validates at **4.44 mm** worst on the
+held-out 250 mm against a 10 mm tolerance fixed before the sweep. The 3.17 mm this
+plan and `progress.md` carried is withdrawn — that fit merged two different
+physical laser lines into one curve, and the tool refuses that sweep now. The fit
+also states its own geometry now: each line is carried as a laser plane, the
+planes are checked as one fan, and on the bench they meet to 0.019 mm, which says
+the projector is one rigid device and is a check no per-line residual can make.
+What is left of milestone 4's metric half, and of milestone 3, is one bench
+session: the two missing repeats, and a tape read across the lines on the target —
+which the calibration now says what to expect (88.30 mm from the first line to the
+last at 250 mm) so the reading can be scored instead of described. **No distance
+on this bench has ever been recovered from a fit that did not see it** other than
+that held-out 250 mm, so nothing here is a validated metric depth yet, and the
+tool refuses to be read as if it were.
 
 ## Scope
 
@@ -177,7 +185,15 @@ supply it, define an explicit external calibration against measured targets
 instead of inventing one. Cache it by device, firmware and mode, with provenance.
 
 **Done when:** independent measured targets validate absolute scale, and an
-invalid or mismatched calibration stops the scan with a clear reason.
+invalid or mismatched calibration stops the scan with a clear reason. The scale
+question is now two questions with different answers, and the plan should say so:
+distance along the viewing direction is validated by the held-out distance in a
+sweep, and no such sweep can validate the lateral scale — scaling the focal length
+scales every lateral coordinate and leaves every depth exactly as it was. The
+lateral scale needs a lateral measurement, so `tools/pika_depth.py` now states
+what that measurement would come back as (the spacing of the laser lines on a
+target at a given depth, in millimetres) and scores the reading against it, which
+makes the factory focal length a measured quantity rather than a trusted one.
 
 Depth-to-colour alignment can wait. Calibration needed for metric depth cannot.
 

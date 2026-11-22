@@ -6397,6 +6397,255 @@ class PikaDepthTests(unittest.TestCase):
             self.depth.load_calibration(refused)
         self.assertIn("not a depth calibration", str(caught.exception))
 
+    # --- one sweep, one set of physical lines -----------------------------
+
+    def dropped_capture(self, label, distance, dropped):
+        """A capture in which one laser line is not visible at all.
+
+        This is what the bench leaves behind when a card is angled or partly
+        out of frame: the tracer reports fewer lines, and because a traced
+        identity is a rank across the frame, every line after the missing one
+        is now numbered after a different physical line. The positions written
+        here are the positions of the lines that are still visible; only their
+        numbers have moved up.
+        """
+        summary = self.capture(label, distance)
+        tracks = []
+        for rank, physical in enumerate(line for line in (0, 1, 2)
+                                        if line != dropped):
+            positions = [[float(row), self.across(physical, distance, row)]
+                         for row in self.ROWS]
+            tracks.append({"id": rank,
+                           "mid": positions[len(positions) // 2][1],
+                           "rows": positions})
+        summary["tracks"] = tracks
+        return summary
+
+    def test_a_sweep_whose_captures_lose_a_line_is_refused_not_fitted(self):
+        # The defect this guards, seen on the bench: `flat-150mm` traced seven
+        # lines and `flat-150mm-r2` traced six, so `line-3` named one physical
+        # laser line in one capture and a different one in the other. The fit
+        # ran anyway, averaged the two into one curve, and reported that line
+        # with a residual of 29.7 columns against 0.78 for the lines that
+        # agreed - while saying nothing about it.
+        sweep = self.sweep()
+        sweep[3] = self.dropped_capture("flat-300mm-r2", 300.0, dropped=0)
+        calibration = self.depth.build_calibration(sweep)
+        self.assertEqual(calibration["status"], "refused")
+        named = [problem for problem in calibration["problems"]
+                 if "not trace the same set of lines" in problem]
+        self.assertEqual(len(named), 1)
+        self.assertIn("line-0", named[0])
+        self.assertIn("line-2", named[0])
+
+    def test_captures_that_agree_on_their_lines_are_not_refused_for_their_ranks(self):
+        # The guard has to be able to say yes. A sweep whose captures all trace
+        # the same lines is an ordinary sweep, and refusing one would trade a
+        # real defect for a tool that cannot be run.
+        calibration = self.depth.build_calibration(self.sweep())
+        self.assertEqual([problem for problem in calibration["problems"]
+                          if "not trace the same set of lines" in problem],
+                         [])
+
+    def test_a_capture_that_traced_nothing_is_not_read_as_a_rank_shift(self):
+        # There are no ranks to compare, which is a different complaint: the
+        # source list already says that capture contributed no samples. Calling
+        # it a rank mismatch would name the other captures as the problem.
+        sweep = self.sweep()
+        sweep[3] = self.capture("flat-300mm-r2", 300.0, lines=())
+        calibration = self.depth.build_calibration(sweep)
+        self.assertEqual([problem for problem in calibration["problems"]
+                          if "not trace the same set of lines" in problem],
+                         [])
+
+    # --- the geometry stated as laser planes ------------------------------
+
+    # Four laser planes through one known apex, stated as planes. The scene is
+    # made from these, so the apex the tool recovers is checked against the
+    # device that made the scene and not against the tool's own arithmetic.
+    FAN_APEX = (12.0, -40.0, -60.0)
+    FAN_PLANES = ((0, (1.0, 0.00, 0.04)), (1, (1.0, 0.02, -0.05)),
+                  (2, (1.0, -0.01, 0.13)), (3, (1.0, 0.03, -0.19)))
+
+    def fan_across(self, normal, distance, row):
+        """Where laser plane `normal` lands, from the plane and nothing else.
+
+        The intrinsics these are built against are the ones `intrinsics()`
+        writes: fx = fy = 657, cx = 640, cy = 480.
+        """
+        nx, ny, nz = normal
+        offset = sum(a * b for a, b in zip(self.FAN_APEX, normal))
+        return (640.0 + 657.0 / nx * (offset / distance - nz -
+                                      ny * (row - 480.0) / 657.0))
+
+    def fan_capture(self, label, distance, shift_of=None, shift=0.0):
+        tracks = []
+        for identity, normal in self.FAN_PLANES:
+            move = shift if shift_of == identity else 0.0
+            positions = [[float(row),
+                          self.fan_across(normal, distance, row) + move]
+                         for row in self.ROWS]
+            tracks.append({"id": identity,
+                           "mid": positions[len(positions) // 2][1],
+                           "rows": positions})
+        return {"recording": os.path.join(self.session, label),
+                "label": label, "distance_mm": distance,
+                "line_axis": "vertical", "width": 1280, "height": 960,
+                "illumination": {"preset": "line-mode-0",
+                                 "as_read_back": {"192": 0, "3": 1}},
+                "tracks": tracks}
+
+    def fan_sweep(self, shift_of=None, shift=0.0):
+        return [self.fan_capture(label, distance, shift_of, shift)
+                for distance, labels in
+                ((200.0, ("fan-200mm", "fan-200mm-r2")),
+                 (250.0, ("fan-250mm",)),
+                 (300.0, ("fan-300mm", "fan-300mm-r2")))
+                for label in labels]
+
+    def fan_fit(self, shift_of=None, shift=0.0, **kwargs):
+        return self.depth.build_calibration(
+            self.fan_sweep(shift_of, shift), intrinsics=self.intrinsics(),
+            **kwargs)
+
+    def test_a_fitted_line_is_the_laser_plane_it_was_made_from(self):
+        # The point of stating the fit as a plane: the plane the tool derives
+        # from its coefficients has to be the plane the scene was built from,
+        # to the last decimal, because the scene is exact.
+        calibration = self.fan_fit()
+        fan = calibration["fan"]
+        self.assertIsNotNone(fan)
+        self.assertEqual(fan["planes"], 4)
+        self.assertLess(fan["non_concurrency_rms_mm"], 1e-9)
+        for got, want in zip(fan["apex_mm"], self.FAN_APEX):
+            self.assertAlmostEqual(got, want, places=6)
+        for identity, normal in self.FAN_PLANES:
+            line = self.fit_of(calibration, "line-%d" % identity)
+            norm = math.sqrt(sum(value * value for value in normal))
+            self.assertAlmostEqual(
+                line["plane"]["triangulation_deg"],
+                math.degrees(math.asin(abs(normal[2]) / norm)), places=6)
+            self.assertAlmostEqual(
+                line["plane"]["offset_mm"],
+                sum(a * b for a, b in zip(self.FAN_APEX, normal)) / norm,
+                places=6)
+
+    def test_planes_that_no_one_projector_could_make_are_said_not_to_meet(self):
+        # One line moved sideways. Every per-line fit still nails its own
+        # pixels exactly - a curve through one line's samples can always be
+        # found - so the per-line residuals carry no signal at all about
+        # whether the device behind them exists. The fan is the only thing in
+        # the report that says so, and it says so below the noise of a real
+        # trace: a third of a column already puts it ten orders of magnitude
+        # off the exact scene, which sits at 3.6e-13 mm on float noise alone.
+        exact = self.fan_fit()["fan"]
+        self.assertLess(exact["non_concurrency_rms_mm"], 1e-9)
+        bent = {}
+        for shift in (0.3, 1.0, 3.0):
+            calibration = self.fan_fit(shift_of=2, shift=shift)
+            fan = calibration["fan"]
+            bent[shift] = fan["non_concurrency_rms_mm"]
+            for line in calibration["lines"]:
+                self.assertAlmostEqual(line["residual_rms_columns"], 0.0,
+                                       places=9)
+        self.assertGreater(bent[3.0], 0.1)
+        self.assertLess(bent[0.3], bent[1.0])
+        self.assertLess(bent[1.0], bent[3.0])
+        self.assertGreater(bent[0.3], 1e8 * exact["non_concurrency_rms_mm"])
+
+    def test_the_fit_predicts_the_span_a_tape_across_the_target_reads(self):
+        # The lateral quantity, checked against the geometry that made it: at
+        # depth Z on the height of the optical axis, laser plane i crosses at
+        # (n_i . apex - n_iz * Z) / n_ix millimetres.
+        lateral = self.depth.lateral_prediction(self.fan_fit(), 250.0)
+        self.assertAlmostEqual(lateral["distance_mm"], 250.0)
+        for identity, normal in self.FAN_PLANES:
+            nx, _ny, nz = normal
+            want = (sum(a * b for a, b in zip(self.FAN_APEX, normal)) -
+                    nz * 250.0) / nx
+            got = [point for point in lateral["lines"]
+                   if point["identity"] == "line-%d" % identity][0]["x_mm"]
+            self.assertAlmostEqual(got, want, places=6)
+        self.assertGreater(lateral["span_mm"], 0.0)
+        self.assertEqual(len(lateral["spacing_mm"]), len(self.FAN_PLANES) - 1)
+
+    def test_a_lateral_span_measured_on_the_target_scores_the_focal_length(self):
+        # The measurement the depth sweep cannot make for itself, and what it
+        # does to the focal length: the predicted span goes as 1/fx, so a span
+        # measured 10% wide means the intrinsics are 10% too large.
+        calibration = self.fan_fit()
+        span = self.depth.lateral_prediction(calibration, 250.0)["span_mm"]
+        near = self.depth.check_lateral_scale(calibration, span * 1.005, 250.0)
+        self.assertEqual(near["status"], "consistent")
+        self.assertAlmostEqual(near["implied_fx"], 657.0 / 1.005, places=6)
+        far = self.depth.check_lateral_scale(calibration, span * 1.10, 250.0)
+        self.assertEqual(far["status"], "inconsistent")
+        self.assertAlmostEqual(far["implied_fx"], 657.0 / 1.10, places=6)
+
+    def test_a_measured_lateral_scale_that_disagrees_does_not_exit_clean(self):
+        # A calibration can answer the depth question and fail the XYZ one, and
+        # 0 is what a pipeline would read as both. The depth is kept and the
+        # verdict is kept with it; what goes is the clean exit.
+        span = self.depth.lateral_prediction(self.fan_fit(),
+                                             250.0)["span_mm"]
+        disagree = self.fan_fit(holdout_mm=[250.0], max_error_mm=10.0,
+                                lateral_span_mm=span * 1.10,
+                                lateral_distance_mm=250.0)
+        self.assertEqual(disagree["status"], "validated")
+        self.assertEqual(self.depth.calibration_exit_code(disagree), 3)
+        self.assertTrue(any("lateral scale is wrong" in problem
+                            for problem in disagree["problems"]))
+        agree = self.fan_fit(holdout_mm=[250.0], max_error_mm=10.0,
+                             lateral_span_mm=span, lateral_distance_mm=250.0)
+        self.assertEqual(agree["status"], "validated")
+        self.assertEqual(self.depth.calibration_exit_code(agree), 0)
+
+    def test_the_report_stops_calling_xyz_provisional_once_the_span_agrees(self):
+        # The caveat says XYZ is provisional until a lateral span is measured.
+        # Once it has been measured and agrees, printing the caveat on its own
+        # would understate this calibration as badly as printing it without the
+        # measurement would overstate the others.
+        span = self.depth.lateral_prediction(self.fan_fit(),
+                                             250.0)["span_mm"]
+        lines = []
+        self.depth.format_calibration(
+            self.fan_fit(holdout_mm=[250.0], max_error_mm=10.0,
+                         lateral_span_mm=span, lateral_distance_mm=250.0),
+            log=lines.append)
+        report = "\n".join(lines)
+        self.assertIn("caveat is closed for this calibration", report)
+        self.assertIn("lateral scale, measured", report)
+        lines = []
+        self.depth.format_calibration(self.fan_fit(), log=lines.append)
+        self.assertNotIn("caveat is closed", "\n".join(lines))
+
+    def test_the_focal_length_moves_no_depth_and_all_of_the_lateral(self):
+        # The caveat is a theorem, so it is testable rather than a confession.
+        # Scale fx and fy and every depth comes back exactly as it was, every
+        # lateral coordinate comes back scaled by the same factor, and the
+        # fan's non-concurrency - the one geometry check this sweep can make by
+        # itself - does not move. If this test ever fails, the caveat printed
+        # beside every calibration is no longer the truth about this model.
+        summary = self.fan_capture("fan-250mm", 250.0)
+        calibration = self.fan_fit()
+        scaled = json.loads(json.dumps(calibration))
+        scaled["intrinsics"]["fx"] *= 1.1
+        scaled["intrinsics"]["fy"] *= 1.1
+        before = self.depth.reconstruct(summary, calibration,
+                                        distance_mm=250.0)
+        after = self.depth.reconstruct(summary, scaled, distance_mm=250.0)
+        self.assertEqual(len(before["points"]), len(after["points"]))
+        for first, second in zip(before["points"], after["points"]):
+            self.assertAlmostEqual(first["depth_mm"], second["depth_mm"],
+                                   places=9)
+            self.assertAlmostEqual(second["x_mm"], first["x_mm"] / 1.1,
+                                   places=9)
+            self.assertAlmostEqual(second["y_mm"], first["y_mm"] / 1.1,
+                                   places=9)
+        self.assertAlmostEqual(
+            self.depth.laser_fan(scaled)["non_concurrency_rms_mm"],
+            calibration["fan"]["non_concurrency_rms_mm"], places=9)
+
 
 if __name__ == "__main__":
     unittest.main()
