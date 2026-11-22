@@ -9,6 +9,29 @@ be committed by accident. They are also large. If the machine goes away, the
 captures go with it — the small fixtures under `tests/fixtures/pika/` exist so
 that the specific claims in the notes can still be tested without them.
 
+The same rule covers the recordings this repo's own tools write here.
+`pika_capture.py --out` and `pika_session.py --out` produce a directory of
+`frames.raw` plus `manifest.json`, which is not a `.pcapng` and so was not
+covered by that line; `captures/*/` is what keeps them out. Only this README is
+in git.
+
+## Recordings of the unit, not of the bus
+
+`m2-acceptance/` holds what milestone 2's bench run left behind — `frames.raw`
+of the infrared function plus a manifest naming the negotiated format, the
+function's interface and role, and the exposure the run ran at. These are read
+back by `tools/pika_replay.py`, which is the point of them: the milestone 2
+session tool's output has to be workable offline by milestone 3's decoder.
+
+```sh
+python3 tools/pika_replay.py captures/m2-acceptance/warm-1
+```
+
+About 29 MB each. What the run said, and what the replay made of it, is written
+up under "Milestone 2 acceptance" in `progress.md`, which is the durable record;
+these directories are the evidence behind it and are expected to be regenerated
+rather than kept.
+
 ## What is here
 
 | File | Bytes | SHA-256 |

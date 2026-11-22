@@ -7,6 +7,11 @@ artifacts/
 # Whole captures stay out of the repository, but the small ones carved out of
 # them for the protocol tests are the evidence those tests rest on.
 !tests/fixtures/pika/*.pcapng
+# The other half of that rule: `pika_capture.py --out` and `pika_session.py
+# --out` write frames.raw + manifest.json directories, which are not .pcapng and
+# so were not covered by it - 29 MB a run. Every subdirectory of captures/ is
+# bench data; only captures/README.md is in git.
+captures/*/
 # Default output of tools/pika_calibration.py - regenerated off the device.
 calibration/
 compile_commands.json

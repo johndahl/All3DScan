@@ -48,7 +48,12 @@ implemented anywhere.
 
 The mode is restored on the way out unless --keep-mode says otherwise, because
 a tool that leaves the unit in "Laser Lines Scan" hands a changed device to
-everything that runs next, including the vendor app.
+everything that runs next, including the vendor app. The restore is confirmed by
+a second read of 1043 after a settle, not the first one: measured on this unit
+2026-11-22, the read immediately after the restore write agreed and the unit was
+back in the selected mode seconds later. A run whose mode did not stick exits 1
+as `mode-not-restored`. tools/pika_state.py is the independent check of the same
+claim, and it is what caught this.
 """
 import argparse
 import errno
@@ -81,6 +86,13 @@ MODE_ALIASES = {
 #: How long the app lets the unit settle between the write and the stream.
 #: Measured: commit 328 ms after the write, first bytes 601 ms after it.
 SETTLE_SECONDS = 0.4
+
+#: How long to wait before reading 1043 a second time after a restore write.
+#: Measured on this unit 2026-11-22: a Speckle->Laser restore read back
+#: 'Laser Lines Scan' immediately, and the state audit run seconds later found
+#: the unit answering 'Speckle Scan' again. The first agreement is the switch
+#: still landing, not the settled mode.
+RESTORE_CONFIRM_SECONDS = 3.0
 
 
 class SessionError(RuntimeError):
@@ -219,6 +231,52 @@ def write_work_mode(transport, mode, cmd_ver=0,
             'error_text': describe_error(r['error'])}
 
 
+def read_property_value(transport, prop_id):
+    """One GET_PROPERTY of an int property: the value it holds, or None.
+
+    None means unreadable, not zero. `property_values()` is what keeps that
+    distinction: the transfer buffer is always the full negotiated length, so a
+    property the device does not report would otherwise read as a plausible zero.
+    A channel that will not answer is unreadable the same way - this runs inside
+    a finally, where raising would replace the status the run is reporting with a
+    traceback. tools/pika_state.py audits the same properties the same way.
+    """
+    from probe_pika_protocol import (  # noqa: PLC0415
+        build_get_property, property_values)
+    try:
+        values = property_values(transport.transceive(build_get_property(prop_id)))
+    except XuError:
+        return None
+    return None if values is None else values[0]
+
+
+def recheck_mode_pinned_properties(transport, unrestored, log=echo):
+    """Re-read what the illumination teardown could not set, once the mode is back.
+
+    Some properties are held by the work mode rather than left set by this run.
+    Measured on this unit 2026-11-22: prop 192 answers DEVICE_BUSY to every write
+    while the unit is in 'Speckle Scan' and reads 0 by itself once the mode is
+    back in 'Laser Lines Scan'. The gates go dark before the mode goes back - the
+    order pika_capture uses, state after emitters - so a write refused there says
+    the mode was still pinning the property, not that the bench was left lit.
+    Reporting the refusal rather than the unit is the difference between a run
+    that exits 1 over a clean device and one that says what the device is.
+
+    Returns the properties that still read elsewhere than they were asked for,
+    which is the only part of the list the run has to report.
+    """
+    still = []
+    for prop, _held, want in unrestored:
+        now = read_property_value(transport, prop)
+        if now == want:
+            log('  prop %d reads %d again now the mode is back: it was held by '
+                'the work mode, not left set by this run' % (prop, now))
+        else:
+            log('  prop %d still reads %s, asked for %d' % (prop, now, want))
+            still.append((prop, now, want))
+    return still
+
+
 def restore_mode(transport, previous, log=echo):
     """Put the mode back from the record read at connect, best-effort.
 
@@ -241,7 +299,30 @@ def restore_mode(transport, previous, log=echo):
             return False
         ok, why = verify_selection(check, mode)
         log('  restore: %s' % why)
-        return ok
+        if not ok:
+            return False
+        # The first agreement is not the settled state. Measured on this unit
+        # (2026-11-22): the read above said 'Laser Lines Scan', the run printed
+        # `restored: True` and exited 0, and the state audit run seconds later
+        # found the unit back in 'Speckle Scan' - the mode the run had selected.
+        # A mode write is still landing when the first GET agrees, so the read
+        # is repeated after a settle and the second answer is the one reported.
+        time.sleep(RESTORE_CONFIRM_SECONDS)
+        settled = read_current_mode(transport)
+        if settled['error']:
+            log('  restore: %r read back, but the confirming read failed (%s) '
+                '- the mode is not confirmed' % (mode['name'],
+                                                 settled['error_text']))
+            return False
+        holds, why_holds = verify_selection(settled, mode)
+        if not holds:
+            log('  restore: %s - the unit left %r again after the first read '
+                'back, so the mode was not put back' % (why_holds,
+                                                        mode['name']))
+            return False
+        log('  restore: still %r %.1f s later'
+            % (mode['name'], RESTORE_CONFIRM_SECONDS))
+        return True
     except OSError as exc:
         if exc.errno == errno.ENODEV:
             log('  restore: the unit is gone (ENODEV) - nothing left to restore')
@@ -346,7 +427,7 @@ def run_session(args, log=echo):
     """
     result = {'node': args.node, 'status': 'ok', 'wrote': False,
               'verified': False, 'restored': None, 'selected': None,
-              'previous': None}
+              'previous': None, 'left_unrestored': None}
     transport = None
     previous = None
     illumination = None
@@ -461,9 +542,28 @@ def run_session(args, log=echo):
                                           args.exposure)
             log('opening the de function (interface %s) %.1f s after the write'
                 % (interface, args.settle))
-            result['stream'] = stream_evidence(node_pair, args.fps, args.capture,
-                                               args.skip, log, args.pgm, args.out,
-                                               interface, role)
+            try:
+                result['stream'] = stream_evidence(node_pair, args.fps,
+                                                   args.capture, args.skip, log,
+                                                   args.pgm, args.out,
+                                                   interface, role)
+            except SessionError:
+                # SessionError is a RuntimeError, and the outer handler below
+                # already knows what to do with it. Only the V4L2 side - which
+                # raises bare RuntimeError from pika_capture - is reclassified
+                # here; swallowing a protocol error as a stream failure would
+                # lose which control the unit refused.
+                raise
+            except RuntimeError as exc:
+                # A stream that will not start is a result the run reports, not
+                # a crash it prints. Measured on this unit (2026-11-22): one run
+                # in twelve answered no frame at all, and the traceback that came
+                # out of it read as a broken tool rather than as a device that
+                # did not deliver - and it buried the fact that the gates were
+                # still put back by the finally below. The state audit, not this
+                # process, is what says whether the unit came out clean.
+                result['status'] = 'stream-failed'
+                log('  stream failed: %s' % exc)
         return result
     except Interrupted as exc:
         result['status'] = 'interrupted'
@@ -528,6 +628,28 @@ def run_session(args, log=echo):
                         and result['status'] != 'device-gone'):
                     log('putting the unit back the way it was found')
                     result['restored'] = restore_mode(transport, previous, log)
+                    if result['restored'] is False and result['status'] == 'ok':
+                        # The run did what it was asked and the gates went dark,
+                        # but the unit is not in the mode it was found in. That
+                        # is the one claim this tool exists to make, so it has to
+                        # be a claim it can fail on: measured on this unit, a run
+                        # printed `restored: True` and exited 0 with the unit left
+                        # in the mode the run had selected.
+                        result['status'] = 'mode-not-restored'
+                        log('the unit was NOT put back in the mode it was found '
+                            'in - run tools/pika_state.py to see where it is')
+                    if result['restored'] and result['left_unrestored']:
+                        # Only a mode that came back can unpin what it was
+                        # holding. A run that failed to restore the mode has no
+                        # basis for re-judging the gates, and keeps its warning.
+                        result['left_unrestored'] = recheck_mode_pinned_properties(
+                            transport, result['left_unrestored'], log)
+                        if (not result['left_unrestored']
+                                and result['status'] == 'left-unrestored'):
+                            result['status'] = 'ok'
+                            log('the unit is dark and back in the mode it was '
+                                'found in: the refused write was the work mode '
+                                'holding its own property')
                 elif args.keep_mode and result['wrote']:
                     log('--keep-mode: leaving the unit in %r'
                         % (result['selected'] or {}).get('name'))

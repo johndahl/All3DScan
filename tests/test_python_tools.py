@@ -2529,9 +2529,15 @@ class PikaSessionTests(unittest.TestCase):
         """Answers opcode 27 (read 1043) and 28 (write 1043) like the unit."""
 
         def __init__(self, current, write_error=None, blow_on_read=None,
-                     lie_on_read=None, lie_with=None, gone_on_read=None):
+                     lie_on_read=None, lie_with=None, gone_on_read=None,
+                     props=None):
             self.current = dict(current)
             self.write_error = write_error
+            # GET_PROPERTY (opcode 1) answers for the properties named here and
+            # declares nothing for the rest, which is how an unreadable property
+            # reaches the tool: the transfer buffer is always the full length, so
+            # only the declared byte count separates a zero from a non-answer.
+            self.props = dict(props or {})
             # Reads of 1043 are numbered from 1: the first is the connect read,
             # the second the read-back after a write, the third the restore's
             # confirmation. `blow_on_read` raises there (a signal landing
@@ -2579,6 +2585,13 @@ class PikaSessionTests(unittest.TestCase):
                 self.current = {"name": name, "checksum": record[:16].hex(),
                                 "option_code": struct.unpack("<I", record[48:52])[0]}
                 return {"error": 0, "data": b""}
+            if opcode == 1:
+                prop = struct.unpack("<I", request[8:12])[0]
+                if prop not in self.props:
+                    return {"error": 0, "declared": 0, "data": b""}
+                return {"error": 0, "declared": 20,
+                        "data": struct.pack("<5i", self.props[prop],
+                                            3000, 0, 1000, 1)}
             return {"error": 0, "data": b""}
 
         def close(self):
@@ -2870,6 +2883,155 @@ class PikaSessionTests(unittest.TestCase):
         self.assertEqual(unit.writes, ["Laser Lines Scan", "Speckle Scan"])
         self.assertTrue(unit.closed)
         self.assertIn("illumination gates restored to dark", "\n".join(unit.log))
+
+    def test_a_stream_that_never_starts_is_a_status_not_a_traceback(self):
+        # Measured on the bench 2026-11-22: one run in twelve answered no frame at
+        # all. The gates were still put back, but the run ended in a RuntimeError
+        # traceback, which reads as a broken tool and says nothing about the
+        # unit. A stream that will not start is a result the tool reports.
+        unit = self.FakeUnit(self.speckle)
+        probe = importlib.import_module("probe_pika_protocol")
+        capture_mod = importlib.import_module("pika_capture")
+        nodes = {0: {"capture": "/dev/video2", "metadata": "/dev/video0"}}
+        dark = []
+
+        def illuminate(node, preset, exposure):
+            return ("transport", "baseline")
+
+        def never_starts(*_args):
+            raise RuntimeError("no frame from /dev/video2 after 3 waits")
+
+        original = (probe.find_pika_nodes, capture_mod.pick_function,
+                    capture_mod.illuminate, capture_mod.teardown_illumination,
+                    self.session.stream_evidence)
+        probe.find_pika_nodes = lambda: nodes
+        capture_mod.pick_function = lambda found, want: (0, nodes[0], want)
+        capture_mod.illuminate = illuminate
+        capture_mod.teardown_illumination = lambda *args: dark.append(args)
+        self.session.stream_evidence = never_starts
+        try:
+            result, _ = self.run_with(unit, capture=6, lit="laser1")
+        finally:
+            (probe.find_pika_nodes, capture_mod.pick_function,
+             capture_mod.illuminate, capture_mod.teardown_illumination,
+             self.session.stream_evidence) = original
+        self.assertEqual(result["status"], "stream-failed")
+        self.assertEqual(dark, [("transport", "baseline")])
+        self.assertEqual(unit.writes, ["Laser Lines Scan", "Speckle Scan"])
+        self.assertTrue(unit.closed)
+        self.assertIn("stream failed: no frame", "\n".join(unit.log))
+
+    def test_a_protocol_error_on_the_stream_path_is_not_a_stream_failure(self):
+        # SessionError is a RuntimeError subclass, so the handler that turns a
+        # dead stream into a status would otherwise catch it too and report the
+        # wrong thing: "the stream did not deliver" for a unit that refused a
+        # control. The two have to stay distinguishable.
+        unit = self.FakeUnit(self.speckle)
+        probe = importlib.import_module("probe_pika_protocol")
+        capture_mod = importlib.import_module("pika_capture")
+        nodes = {0: {"capture": "/dev/video2", "metadata": "/dev/video0"}}
+
+        def refused(*_args):
+            raise self.session.DeviceBusy("the unit answered DEVICE_BUSY to 1043")
+
+        original = (probe.find_pika_nodes, capture_mod.pick_function,
+                    self.session.stream_evidence)
+        probe.find_pika_nodes = lambda: nodes
+        capture_mod.pick_function = lambda found, want: (0, nodes[0], want)
+        self.session.stream_evidence = refused
+        try:
+            result, _ = self.run_with(unit, capture=6)
+        finally:
+            (probe.find_pika_nodes, capture_mod.pick_function,
+             self.session.stream_evidence) = original
+        self.assertEqual(result["status"], "device-busy")
+        self.assertNotIn("stream failed", "\n".join(unit.log))
+
+    def fake_streaming(self, teardown=lambda *_: None):
+        """Patch the plumbing run_session reaches for under --capture.
+
+        Node discovery, the illumination call, its teardown and the stream itself
+        are all replaced; the patches come off through addCleanup so a failing
+        assertion cannot leave them on the module for the next test.
+        """
+        probe = importlib.import_module("probe_pika_protocol")
+        capture_mod = importlib.import_module("pika_capture")
+        nodes = {0: {"capture": "/dev/video2", "metadata": "/dev/video0"}}
+        original = (probe.find_pika_nodes, capture_mod.pick_function,
+                    capture_mod.illuminate, capture_mod.teardown_illumination,
+                    self.session.stream_evidence)
+
+        def undo():
+            (probe.find_pika_nodes, capture_mod.pick_function,
+             capture_mod.illuminate, capture_mod.teardown_illumination,
+             self.session.stream_evidence) = original
+
+        probe.find_pika_nodes = lambda: nodes
+        capture_mod.pick_function = lambda found, want: (0, nodes[0], want)
+        capture_mod.illuminate = lambda node, preset, exposure: ("t", "b")
+        capture_mod.teardown_illumination = teardown
+        self.session.stream_evidence = lambda *_a, **_k: {
+            "frames": 0, "kinds": {}, "setup": {}, "brightest_mean": None,
+            "recording": None}
+        self.addCleanup(undo)
+
+    def test_a_property_the_work_mode_holds_is_not_reported_left_set(self):
+        # Measured on the bench 2026-11-22: a --mode speckle run exited 1 with
+        # "illumination gates NOT all restored: [(192, 6, 0)]" while the audit
+        # minutes later found the unit dark and back in Laser Lines Scan. Prop
+        # 192 answers DEVICE_BUSY to every write while Speckle pins it and reads
+        # 0 by itself once the mode is back. The gates go dark before the mode
+        # does, so the run has to re-read the property rather than report the
+        # refusal as a bench left lit.
+        unit = self.FakeUnit(self.laser, props={192: 0})
+        self.fake_streaming(teardown=lambda *_: [(192, 6, 0)])
+        result, _ = self.run_with(unit, mode="speckle", capture=6,
+                                  lit="speckle-lit")
+        self.assertEqual(unit.writes, ["Speckle Scan", "Laser Lines Scan"])
+        self.assertEqual(result["left_unrestored"], [])
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("held by the work mode", "\n".join(unit.log))
+
+    def test_a_property_still_elsewhere_when_the_mode_is_back_stays_reported(self):
+        # The re-check is not a way to make the warning go away: a property that
+        # still reads elsewhere than it was asked for after the mode came back is
+        # a real leftover, and the run has to say so and fail on it.
+        unit = self.FakeUnit(self.laser, props={192: 6})
+        self.fake_streaming(teardown=lambda *_: [(192, 6, 0)])
+        result, _ = self.run_with(unit, mode="speckle", capture=6,
+                                  lit="speckle-lit")
+        self.assertEqual(result["left_unrestored"], [(192, 6, 0)])
+        self.assertEqual(result["status"], "left-unrestored")
+        self.assertIn("still reads 6", "\n".join(unit.log))
+
+    def test_a_property_that_cannot_be_read_is_not_treated_as_restored(self):
+        # The re-read runs inside a finally. A channel that will not answer, or a
+        # property the device does not report at all, has to leave the warning
+        # standing: an unreadable property that read as a zero would match the
+        # zero we asked for and clear a bench nobody confirmed.
+        unit = self.FakeUnit(self.laser)
+        self.fake_streaming(teardown=lambda *_: [(192, 6, 0)])
+        result, _ = self.run_with(unit, mode="speckle", capture=6,
+                                  lit="speckle-lit")
+        self.assertEqual(result["left_unrestored"], [(192, None, 0)])
+        self.assertEqual(result["status"], "left-unrestored")
+        self.assertIn("still reads None", "\n".join(unit.log))
+
+    def test_a_mode_the_unit_leaves_again_is_not_reported_restored(self):
+        # Measured on the bench 2026-11-22: the restore's own read-back agreed,
+        # the run printed `restored: True` and exited 0, and the state audit run
+        # seconds later found the unit back in the mode the run had selected. The
+        # first agreement is the switch still landing, so the read is repeated -
+        # and a unit that moves again has not been put back.
+        unit = self.FakeUnit(self.laser, lie_on_read=4,
+                             lie_with=dict(self.MODES[1]))
+        result, _ = self.run_with(unit, mode="speckle")
+        self.assertEqual(unit.writes, ["Speckle Scan", "Laser Lines Scan"])
+        self.assertFalse(result["restored"])
+        self.assertEqual(result["status"], "mode-not-restored")
+        report = "\n".join(unit.log)
+        self.assertIn("again after the first read back", report)
+        self.assertIn("NOT put back", report)
 
     def test_a_laser_session_records_what_it_streamed(self):
         # Milestone 2's product has to be readable by milestone 3's replay. A

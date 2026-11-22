@@ -3,23 +3,24 @@
 Companion to `plan.md`. Update this after every milestone, including the ones
 that do not go well.
 
-Status as of 2026-11-22: **milestone 1 is done. Milestone 2 is built and
-unit-tested but not yet qualified on hardware. Milestone 3 is half done — the
-offline half.** Everything through `9b422d7` is committed on `main` and the tree
-is clean; the earlier "uncommitted protocol work" note in this file is out of
-date.
+Status as of 2026-11-22: **milestone 1 is done. Milestone 2 has been run on the
+bench and is qualified except for one case (pulling the cable mid-stream), which
+needs a hand on the cable. Milestone 3 is half done — the offline half, plus real
+laser-mode recordings its replay now reads.** The unit is on the bus at port
+`2-1` (`2bc5:0c0b`, bus 002 device 011) and was left in `Laser Lines Scan` with
+every emitter gate at 0 and exposure at the device default.
 
 The distinction that matters when reading the rest of this file: a tool that
-exists and a milestone that is *qualified* are not the same thing. Milestone 2's
-exit paths are covered by tests run against a fake unit, which is evidence about
-the code and not about the scanner. The bench runs that would qualify it have not
-been done, and as of this writing no Pika is on the bus (`lsusb` shows no
-`2bc5:0c0b`).
+exists and a milestone that is *qualified* are not the same thing. Running
+milestone 2 on the unit found two defects that the fake-unit tests could not
+have found — a mode restore the unit walked back after the tool had reported it
+done, and a stream that failed as a traceback instead of as a result. Both are
+written up under "Milestone 2 acceptance" below.
 
 | Milestone | State |
 | --- | --- |
 | 1 Evidence and baselines | done |
-| 2 Reliable laser-mode session | tooling done, **bench acceptance not run** |
+| 2 Reliable laser-mode session | **run on the bench 2026-11-22**; unplug case not run |
 | 3 Data and timing model | framing and replay done for both paths; controlled-scene captures not run |
 | 4 Calibration for reconstruction | 4027 access closed; metric scale not validated |
 | 5 Laser depth offline | not started — waiting on milestone 3's bench half |
@@ -95,16 +96,18 @@ python3 tools/re_probe/pcapng_usb_extract.py captures/pika-laser-startup.pcapng 
       out of `/tmp` into `captures/`, and the fixtures the decoder tests need are
       in `tests/fixtures/pika/`. Cutting them exposed a wrong finding: see
       "Corrections the fixtures forced" below.
-- [ ] **2. Reliable laser-mode session** — *tooling done, bench acceptance not
-      run.* `tools/pika_session.py` reads the unit's own 4034 list, writes the
+- [ ] **2. Reliable laser-mode session** — *run on the bench 2026-11-22, which
+      found two defects since fixed; see "Milestone 2 acceptance" below.*
+      `tools/pika_session.py` reads the unit's own 4034 list, writes the
       selected entry to 1043 on the narrowest control wide enough for 66 bytes,
       settles, reads it back, optionally streams and lights the projector, and
       restores on every way out — refused write, a read-back that disagrees,
-      Ctrl-C, SIGTERM, ENODEV, a stream that dies with the gates set. 20 tests
+      Ctrl-C, SIGTERM, ENODEV, a stream that dies with the gates set. 23 tests
       against a fake unit cover those exits. `tools/pika_state.py` asks the unit
-      itself whether any gate is still lit and whether the mode came back. What
-      is missing is the repeated cold/warm start evidence: see "Milestone 2
-      acceptance" below.
+      itself whether any gate is still lit and whether the mode came back, and on
+      the bench it is the one that caught the mode that had not come back. Five
+      warm starts, both cancellation signals, `kill -9` and the mode round trip
+      are done; pulling the cable mid-stream is not.
 - [ ] **3. Data and timing model** — *the offline half is done, the bench half
       is not.* A frame period, cut on the device clock, is the unit; two whole
       buffers of one period are one observation; the low bit of the state word
@@ -142,70 +145,208 @@ python3 tools/re_probe/pcapng_usb_extract.py captures/pika-laser-startup.pcapng 
 - [ ] **9. Fusion, meshing, saving, export.**
 - [ ] **10. Qualification, then `2bc5:0c0b` into `DRIVABLE`.**
 
-## Milestone 2 acceptance: the runs still owed
+## Milestone 2 acceptance: run on the bench, 2026-11-22
 
-The tooling exists and 35 tests (20 session, 15 state audit) run against a fake
-unit. What has not been done is the bench evidence the milestone asks for. When
-a Pika is back on the bus, this is the whole checklist. Every `pika_state.py`
-call has to exit 0; if one exits 1 it names the gate that was left lit, or the
-mode that did not come back.
+The unit was on the bus in standby (`2bc5:0c0b`, bus 002 device 011, physical
+port `2-1`). Every `pika_state.py` call below is the read-only audit. The
+recordings are in `captures/m2-acceptance/`, alongside the pcap files and
+equally out of git.
+
+**Two things the checklist got wrong before it was run**, and both matter the
+next time anyone runs it:
+
+- It expected `--expect-mode 'Speckle Scan'`. This unit sits in **`Laser Lines
+  Scan`** in standby, and `pika_session.py` restores the mode it found at
+  connect — so the audit has to expect `Laser Lines`, read off the unit, not
+  assumed from the old captures.
+- It audits immediately after each session. **Right after a run closes the XU
+  channel briefly refuses GETs**, and an audit then reports some or all gates
+  `UNKNOWN` and exits 1. Seen three times (after `kill -9`, after a
+  `probe_pika_protocol.py --force-clean`, after an ordinary lit capture), and it
+  cleared within tens of seconds every time — measured window: `UNKNOWN` at +3 s,
+  clean at +20 s. The audit is right not to certify on an unreadable property; the
+  checklist is wrong to read that as a leak. Leave a few seconds.
+
+What lights the sensor in `Laser Lines Scan`, measured rather than assumed:
+
+| preset | what the sensor saw |
+| --- | --- |
+| `laser1` (gate 3) | dark, mean 16.9 |
+| `laser2` (gate 152) | dark, mean 17.8, max 23 |
+| `line-mode-1` (192=1, gate 3) | dark, mean 17.8 |
+| `line-mode-3` (192=3, gate 3) | dark, mean 17.8 |
+| `line-mode-0` (192=0, gate 3) | dim, mean 18.1, max 255 |
+| `line-mode-6` (192=6, gate 3) | **lit/ambient x12/x12**, mean 25.4 |
+| `speckle-lit` (192=6, 3, 152) | **lit/ambient x12/x12**, mean 25.3 |
+
+So the checklist's `--lit laser1` could never have passed its own "reports lit
+rather than dark" criterion: **gate 3 alone does not light this unit in `Laser
+Lines Scan`.** What lights it is modifier **192 = 6 together with gate 3** — the
+same combination `speckle-lit` uses, which says 192=6 is the projector drive and
+not a Speckle-only pin. Gate 152 on its own does nothing. The runs below use
+`line-mode-6`.
+
+The commands, as they should be run next time — mode read off the unit, a lit
+preset that actually lights it, and a pause before each audit:
 
 ```sh
 # 0. what the unit is sitting in before anything is touched
-python3 tools/pika_state.py --expect-mode 'Speckle Scan'; echo "exit=$?"
+python3 tools/pika_state.py; echo "exit=$?"      # note the work mode it reports
+python3 tools/pika_session.py --list             # its own names for the modes
 
 # 1. warm starts, repeated: switch, light, stream, come back, audit
 for i in 1 2 3 4 5; do
-  python3 tools/pika_session.py --mode laser --capture 24 --lit laser1 \
-      --pgm /tmp/laser-$i.pgm --out /tmp/laser-$i || break
-  python3 tools/pika_state.py --expect-mode 'Speckle Scan' || break
+  python3 tools/pika_session.py --mode laser --capture 24 --lit line-mode-6 \
+      --out captures/m2-acceptance/warm-$i || break
+  sleep 3
+  python3 tools/pika_state.py --expect-mode 'Laser Lines' || break
 done
 
-# 2. a cold start: unplug, replug, audit before any write, then the same run
-python3 tools/pika_state.py --expect-mode 'Speckle Scan'
-python3 tools/pika_session.py --mode laser --capture 24 --lit laser1 \
-    --out /tmp/laser-cold
-python3 tools/pika_state.py --expect-mode 'Speckle Scan'
+# 2. the mode write itself, and the restore of it
+python3 tools/pika_session.py --mode speckle --capture 24 --lit speckle-lit \
+    --out captures/m2-acceptance/speckle-1
+sleep 3
+python3 tools/pika_state.py --expect-mode 'Laser Lines'
 
 # 3. cancellation mid-stream, then the audit
-python3 tools/pika_session.py --mode laser --capture 300 --lit laser1 &
+python3 tools/pika_session.py --mode laser --capture 300 --lit line-mode-6 &
 sleep 8; kill -INT $!; wait
-python3 tools/pika_state.py --expect-mode 'Speckle Scan'
+sleep 3; python3 tools/pika_state.py --expect-mode 'Laser Lines'
 
 # 4. the same with SIGTERM, and with SIGKILL. `kill -9` runs no finally at all,
 #    which is exactly why the audit is a separate command and not a line the
 #    session tool prints on its way out.
-python3 tools/pika_session.py --mode laser --capture 300 --lit laser1 &
+python3 tools/pika_session.py --mode laser --capture 300 --lit line-mode-6 &
 sleep 8; kill -TERM $!; wait
-python3 tools/pika_state.py --expect-mode 'Speckle Scan'
-python3 tools/pika_session.py --mode laser --capture 300 --lit laser1 &
+sleep 3; python3 tools/pika_state.py --expect-mode 'Laser Lines'
+python3 tools/pika_session.py --mode laser --capture 300 --lit line-mode-6 &
 sleep 8; kill -9 $!; wait
-python3 tools/pika_state.py --expect-mode 'Speckle Scan'   # may legitimately
-                                                           # report a lit gate
+sleep 3; python3 tools/pika_state.py --expect-mode 'Laser Lines'   # may
+                                                                   # legitimately
+                                                                   # report
+                                                                   # UNKNOWN
 # 5. pulled mid-stream, replugged, audited
-python3 tools/pika_session.py --mode laser --capture 300 --lit laser1 &
+python3 tools/pika_session.py --mode laser --capture 300 --lit line-mode-6 &
 sleep 6; <unplug>; wait
 python3 tools/pika_state.py; echo "exit=$?"                # 2: nothing to ask
-python3 tools/pika_state.py --expect-mode 'Speckle Scan'   # after replug
+python3 tools/pika_state.py --expect-mode 'Laser Lines'    # after replug
 
 # 6. what the recordings that survived say
-python3 tools/pika_replay.py /tmp/laser-1
+python3 tools/pika_replay.py captures/m2-acceptance/warm-1
+
+# 7. and put the bench back: gates dark, exposure at the device's own default
+python3 tools/probe_pika_protocol.py --preset off --no-capture --force-clean
 ```
 
-Passing means: every audit exits 0 except the deliberate `kill -9` and unplug
-cases, which are recorded rather than excused; every `--capture` reports
-`line-like` or `lit` rather than `dark`; and a 24-buffer recording replays to
-about 11 observations with the two half-periods named as rejects, the way the
-speckle recording did. Anything that fails gets written here as a failure. A
-milestone qualified by deleting its failing check is not qualified.
+### Passed
+
+- **Baseline audit before anything was touched**: clean, exit 0. Nine gates 0,
+  four modifiers 0, exposure 1000, mode `Laser Lines Scan`.
+- **Five warm starts back to back** (`--mode laser --capture 24 --lit
+  line-mode-6 --out ...`): every session exit 0, every one reporting
+  `dark/ambient x12, lit/unclassified x12`, every audit after it clean.
+- **No redundant write**: the unit was already in `Laser Lines Scan`, so nothing
+  went to 1043 and it streamed anyway — the control for a run that does write.
+- **The mode write path**: `--mode speckle` wrote 66 bytes to 1043, the unit
+  reported `Speckle Scan`, and lit frames streamed in it.
+- **Ctrl-C and SIGTERM mid-stream**: exit 130 and 143, `status: interrupted`,
+  gates put back, audit clean both times.
+- **SIGKILL mid-stream**: exit 137, no cleanup ran, and the audit exited 1 —
+  reporting every gate `UNKNOWN` rather than 0. That is the case the audit exists
+  for: the state could not be read, so it refused to call it clean. It read clean
+  again within about 40 s, unaided.
+- **The M2→M3 bridge**: `warm-1` replays as 24 buffers → **12 observations, 0
+  rejected**, period ~11.7 ms, two exposures a period. `speckle-1`: 24 buffers →
+  11 observations, 2 rejected, period ~10.5 ms.
+- **Not hardcodeable**: the exposure-tag slot order is **`0/1` in `Laser Lines
+  Scan` and `1/0` in `Speckle Scan`**. A decoder that decides which half of the
+  period is lit by its position is wrong for one of the two modes; the replay
+  reads the unit's own tag, which is why both come out right.
+- **Bench left as found**: `--preset off --no-capture --force-clean`, then a
+  clean audit — `Laser Lines Scan`, every gate and modifier 0, exposure back to
+  the device default 1000.
+
+### Found, and fixed
+
+1. **A mode the unit leaves again after the restore was reported as restored.**
+   The `--mode speckle` run wrote the restore, its own read-back said `Laser
+   Lines Scan`, the run printed `restored: True` and exited 0 — and the audit,
+   seconds later, found the unit back in **`Speckle Scan`**, the mode the run had
+   selected. The first agreement is the switch still landing. `restore_mode()` now
+   re-reads 1043 after `RESTORE_CONFIRM_SECONDS` (3 s) and reports the second
+   answer, and a run whose mode did not stick exits 1 as `mode-not-restored`
+   rather than 0. Re-run on the unit after the fix: `restore: still 'Laser Lines
+   Scan' 3.0 s later`. The unit had settled back on its own by then, so the defect
+   is in the report and not in the write — but a tool that exits 0 with the unit
+   in a mode nobody asked for is exactly what this milestone forbids.
+2. **A stream that never starts ended in a traceback.** One run in about twelve
+   answered `no frame from /dev/video2 after 3 waits` and died in a `RuntimeError`
+   traceback. The `finally` still put the gates back, but the output read as a
+   broken tool and said nothing about the unit, and the audit run right after it
+   exited 1. `run_session()` now reports `status: stream-failed` and exits 1.
+   **Not reproduced**: holding `/dev/video2` open from another process does not
+   trigger it — the second opener streams fine — so it is recorded as
+   intermittent, roughly one run in twelve, cause unknown.
+3. **A clean unit was reported as left lit.** A `--mode speckle --lit
+   speckle-lit` run exited 1 with `illumination gates NOT all restored: [(192, 6,
+   0)]`, and the audit minutes later found the unit dark, in `Laser Lines Scan`,
+   with 192 at 0. The gates go dark *before* the mode goes back — the order
+   `pika_capture` uses, emitters before state — and prop 192 refuses every write
+   while Speckle still pins it. So the teardown's refusal described the mode, not
+   the bench. After the mode restore the run now re-reads each property it could
+   not set and reports the unit as it actually is: `prop 192 reads 0 again now the
+   mode is back: it was held by the work mode, not left set by this run`, exit 0.
+   A property that *still* reads elsewhere after the mode returns stays on the
+   list and still fails the run — the re-check is not a way to lose the warning.
+
+Five tests cover the three fixes and the boundary between the last two
+(`test_a_mode_the_unit_leaves_again_is_not_reported_restored`,
+`test_a_stream_that_never_starts_is_a_status_not_a_traceback`,
+`test_a_protocol_error_on_the_stream_path_is_not_a_stream_failure` — needed
+because `SessionError` is a `RuntimeError` subclass and the new handler would
+otherwise report a refused control as a stream that did not deliver — and
+`test_a_property_the_work_mode_holds_is_not_reported_left_set` with its
+counterparts `test_a_property_still_elsewhere_when_the_mode_is_back_stays_reported`
+and `test_a_property_that_cannot_be_read_is_not_treated_as_restored`, which keep
+the re-check from becoming a way to lose the warning. The Python suite is 203
+tests, OK, 2 skipped; 26 of them are the session tool's.
+
+### Not run
+
+**Pulled mid-stream.** It needs a hand on the cable, and there is no root on this
+machine, so unbinding the USB driver as a stand-in is not available either. The
+`ENODEV` path is unit-tested, and the SIGKILL case above is the closest bench
+evidence: a session that dies without cleanup leaves a unit whose state cannot be
+read, and the audit says so instead of saying clean.
+
+### Measured, not defects
+
+- The unit answers the **heartbeat (opcode 5) `UNSUPPORTED`**. Every property GET
+  works anyway, so the audit's heartbeat is dead weight on this firmware — it is
+  reported as a warning and does not change the verdict.
+- Prop **192 is pinned by the work mode**: 0 in `Laser Lines Scan`, 6 in `Speckle
+  Scan`, and every write to it in `Speckle Scan` answers `DEVICE_BUSY` (three
+  retries, then reported). Gate **152 also refuses its write in `Speckle Scan`**
+  and takes it in `Laser Lines Scan`. A run that selects Speckle therefore reports
+  the refused write while the mode still holds it, re-reads it once the mode is
+  back, finds 192 at 0 on its own, and exits clean — which is what the audit
+  agrees with. The refusal is the mode defending its own property, not the run
+  leaving the bench lit; only a property that still reads elsewhere after the mode
+  returns is a leftover.
+- Exposure is restored to **the value found at connect**, not to the device
+  default, so a raised exposure survives every later run. That is the intended
+  rule — a run must not invent a baseline — but it means the bench drifts, and
+  `--force-clean` is how it comes back to 1000.
 
 ## Next action
 
-Milestone 2's bench acceptance, above, then milestone 3's controlled scenes —
-which need the same unit. The offline half of milestone 3 is done, and
-milestone 5 cannot be honestly attempted until a laser-mode recording exists:
-`pika_session.py --out` now writes one, so the first real laser capture goes
-straight into `pika_replay.py`.
+Milestone 2 is qualified except for the unplug case, which needs a hand on the
+cable. Milestone 3's bench half is next: controlled scenes at known distances,
+which the unit is now wired for — `pika_session.py --out` writes a recording
+`pika_replay.py` reads, and the first ones are already in
+`captures/m2-acceptance/`. Milestone 5 still cannot be honestly attempted until
+one of those recordings is of a scene at a known distance rather than of the
+bench.
 
 ## Things that have already bitten, so they get checked
 
@@ -229,6 +370,21 @@ straight into `pika_replay.py`.
   the 64-byte XU control gets the same first 54 at every offset. Do not conclude
   the rest is zeros, and do not conclude it is unreachable either: the answer is
   which control the reply is read from. See the correction below.
+- **A mode write that the read-back agrees with has not necessarily landed.**
+  Measured 2026-11-22: the restore's own GET of 1043 said `Laser Lines Scan`, and
+  the unit was in `Speckle Scan` seconds later. Confirm a restore with a second
+  read after a settle, and treat the second answer as the state.
+- **Gate 3 is not the line laser.** In `Laser Lines Scan` the sensor stays dark
+  on gate 3 alone, and lights on **modifier 192 = 6 with gate 3**. Gate 152 alone
+  does nothing. A `--lit laser1` acceptance run reports `dark` and reads as a
+  failure of the run rather than of the preset.
+- **192 and 152 are pinned or refused by the work mode.** 192 reads 0 in `Laser
+  Lines Scan` and 6 in `Speckle Scan` and refuses every write in Speckle; 152
+  refuses its write in Speckle and takes it in Laser. Check the mode before
+  treating a refused gate as a fault.
+- **An audit run immediately after a session can read every property as
+  `UNKNOWN`.** The XU channel briefly refuses GETs right after a run closes; it
+  clears in tens of seconds. Leave a few seconds before concluding a leak.
 
 ## Corrections the fixtures forced (milestone 1)
 
