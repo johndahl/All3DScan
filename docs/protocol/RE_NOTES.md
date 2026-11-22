@@ -194,10 +194,9 @@ is not constant either (212/s, 530/s and 231/s over three runs). So a record
 count is neither a frame counter nor a pattern counter, and correlating records
 to buffers by count is unsound — the record clock is the only trustworthy link,
 which is why the tool stores the records verbatim with their clocks. The seven
-u16s after the clock are unnamed on purpose: the first and last track each
-other (the first leading, stepping roughly once per record — 775, 776, 776,
-777…) and the sixth reads 4111/4112 here and 0 in other states, but none of
-that is a measurement.
+u16s after the clock were left unnamed, which was the right call at the time: a
+later entry names them, and they are not seven independent fields — six of the
+seven are the bulk payload header the bulk-IN stream carries.
 
 **Observed — restarting a capture within about a second of the last one fails
 with EBUSY** on `VIDIOC_REQBUFS`, and succeeds a moment later; the kernel is
@@ -298,17 +297,21 @@ makes the recording usable as a stand-in for the device: the decoder can be
 developed against `frames.raw` and get the same grouping it would get live.
 
 What the mapping does **not** yet say, and milestone 3 still has to: what the
-other six u16s after each record clock mean. From a 24-buffer run, read as the
-first record of each buffer: fields 0 and 6 are a frame counter that advances
-~30 per frame period and ~3 between the two buffers of one period (6 trailing 0
-by 0–5); field 1 takes exactly two values 256 apart (3084, 3340) alternating
-*per buffer*, independently of the exposure bit; field 3 ticks once per frame
-period; field 2 moves by tens of thousands between periods and by 10–20 within
-one, wrapping at 65536, so it is some clock's low half; field 5 takes only 0,
-4112 and 64248 (−1288 signed). None of those is decoded. Still open: how the lit
-and ambient exposures relate to the exposure property, whether the device already
-produces disparity or depth before any host reconstruction, and what a controlled
-scene does to the pair. Those need the unit held still and targets on the bench.
+header's two trailing u16s count. The rest of the record is named now — it is the
+bulk payload header with a host clock and a counter in front of it (see the
+bus-side entries below), so field 0 is that counter and field 6 the header's last
+u16; field 1 is the header's length and kind byte read as one u16 (3084 and 3340
+are 0x0c0c and 0x0c0d, so the two values 256 apart *are* the kind byte's low bit,
+and the rarer 3596/3852 are its last-of-group pair 0x0e/0x0f); fields 2 and 3 are
+the two halves of the device's microsecond clock (the low half jumps by tens of
+thousands between groups and by 10–30 within a period, while the high half ticks
+every 65.536 ms — about once every four groups, not once per frame period as this
+entry used to guess); field 4 is the state word the exposure tag comes from; and
+field 5 is the header's other u16, which took 0, 4112 and 64248 (−1288 signed)
+here and 0, 4113 and 4626 on the bus. Still open: how the lit and ambient
+exposures relate to the exposure property, whether the device already produces
+disparity or depth before any host reconstruction, and what a controlled scene
+does to the pair. Those need the unit held still and targets on the bench.
 
 ### The same period read off the wire: the bulk-IN stream frames itself (2026-11-21)
 
@@ -347,10 +350,13 @@ bytes declared, 975,961,728 captured.
    clock. The lit exposure lands first in 1,155 of 3,204 periods. The kind byte
    has a low bit too, and it is tempting to read it as the tag: it is not. The
    first group of every one of the 3,204 periods has kind bit 0 (0x0c/0x0e) and
-   the second has 1 (0x0d/0x0f), so it marks the order the pair lands in, while
-   the state word marks which of them is lit — and the two disagree in 2,312 of
-   the 6,410 groups. Reading the kind bit as the tag would be right 64% of the
-   time and wrong the rest of it.
+   its partner has 1 (0x0d/0x0f) — but on the metadata path the same control
+   comes out the other way round, the first-arriving group of all 11 periods
+   carrying bit 1. So the bit splits the two groups of a period from each other
+   without saying which is which, and it is not a stable order marker across
+   paths; the state word marks which of them is lit — and the two disagree in
+   2,312 of the 6,410 groups. Reading the kind bit as the tag would be right 64%
+   of the time and wrong the rest of it.
 5. **The host's URB size changes inside one capture; the device's chunking does
    not.** 235,680 completions come from 32,768-byte URBs, each completing as two
    4096-byte completions plus one that carries nothing (114,709 such zero-length
@@ -374,12 +380,61 @@ asserted. Regenerate it with
 `python3 tools/re_probe/carve_bulk_fixture.py captures/pika-laser-startup.pcapng
 tests/fixtures/pika/laser-bus-framing.json 4000 150000`.
 
-Not decoded: the header's two trailing u16s. Within a group the first cycles
-4626, 4626, 0, 4113 and the second advances by one every few headers. The
-metadata record's field 5 took 0, 4112 and 64248 in the earlier run, which is
-close enough to the first of these to suggest the two structures share fields —
-not established, and the next thing to pin, because it is what would attach a
-metadata record to a group by clock instead of by arrival window.
+Not decoded: what the header's two trailing u16s count. Within a group the first
+cycles 4626, 4626, 0, 4113 and the second advances by one every few headers; on
+the metadata path the same two fields cycle 4112, 64248, 0 and advance about one
+per record. That they are the *same two fields* is settled below; that they count
+something, and what, is not.
+
+### The metadata node carries these same headers: one framing, two paths (2026-11-22)
+
+The open question at the end of the entry above — whether the De metadata records
+are these headers read at another length — is answered yes, with a clock and a
+counter bolted in front. `tools/pika_capture.py` keeps every metadata record of a
+recording verbatim; `tools/re_probe/carve_bulk_fixture.py --records` carves them
+into `tests/fixtures/pika/laser-meta-records.json` (399 records over 24 buffers,
+53 KB, no pixels), and `pika_bulk_stream.py --records` runs the **same segmenters**
+over them. All 399 decode with no adaptation:
+
+1. **Bytes 10-21 are the payload header.** Byte 10 is 12 — the header's own
+   length — in all 399, and the kind byte is 0x0c/0x0d with 0x02 marking the last
+   header of a group exactly as on the wire: 21 of the 24 buffers end with exactly
+   one last-flagged record, 3 with none. So a buffer's record run is a run of that
+   group's headers, not all of them — the metadata node does not deliver every
+   header the stream carries.
+2. **Bytes 0-7 are a u64 nanosecond clock on the host's time base**, reading 0 to
+   3,518 µs after the kernel timestamp of the buffer it arrived with (median
+   1,499 µs). The records come as a burst spanning ~3 ms inside each buffer's
+   window, so the clock shares the host's epoch without being the buffer's instant.
+3. **Bytes 8-9 are a u16 counter** that leads the header's last u16 by 0 or 1 in
+   392 of the 399 records, and by 2 or 3 in the rest.
+4. **Bytes 12-15 are the device's µs clock, and it is not the host clock plus an
+   offset.** Across the 24 groups the device clock advanced 400,840 µs while the
+   host clock advanced 395,649 µs — 1.3% apart. Attaching a metadata record to a
+   bus group by clock therefore needs a rate as well as an epoch; a fixed offset
+   drifts by 5 ms in under a second.
+
+What that buys is the cross-check the bus framing needed. Reduced to its header
+half, each record is a transfer, and the segmenters cut the 399 records into **24
+exposure groups — one per buffer**, each group's records sharing one device clock
+and one state word (50338/50339 here against 50082/50083 on the bus, which is why
+the tag is read from the low bit and never from the word), and pair them into
+**11 periods with 2 rejects**, both at the edges of the window. That is the same
+11-and-2 the live replay counts from arrival gaps alone, reached from the device's
+clock instead — the two halves of the mapping now agree on one recording rather
+than on two.
+
+It also settles the kind-bit control the other way round. On this path the
+first-arriving group of all 11 periods carries kind bit 1, and both bits turn up
+on both tags (9/9/3/3 across the 24 groups). The bit splits the two groups of a
+period from each other and says nothing about which is which.
+
+`PikaMetaRecordFramingTests` asserts the byte-10 identity, the clock
+relationship, the counter lead, one group per buffer, 11 periods and 2 rejects,
+the kind-bit control, the two clocks' rate difference, and that a fragment which is
+not a whole record is reported rather than invented. Regenerate with
+`python3 tools/re_probe/carve_bulk_fixture.py --records /tmp/pika_rec/manifest.json
+tests/fixtures/pika/laser-meta-records.json`.
 
 ### Reading the calibration back (2026-11-21): the paging that works is a big enough control IN, not the offset field
 

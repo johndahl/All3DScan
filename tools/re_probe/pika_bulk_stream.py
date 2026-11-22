@@ -25,9 +25,16 @@ so the bytes here are the first N of each URB and the tail is missing. Frame
 sizes are therefore counted in URBs and in declared bytes, and a frame whose
 payload does not divide into whole URBs is called out rather than padded.
 
+The De metadata node carries the same 12-byte header, as a fixed 22-byte record
+with a host clock and a counter in front of it (see decode_meta_record), so
+--records reads a tools/pika_capture.py recording manifest and runs the same
+segmenters over its records. That is how the two paths are checked against each
+other's bytes rather than against each other's summaries.
+
     python3 pika_bulk_stream.py captures/pika-laser-startup.pcapng --ep 0x81
     python3 pika_bulk_stream.py captures/pika-laser-startup.pcapng --ep 0x81 --json
     python3 pika_bulk_stream.py tests/fixtures/pika/laser-bus-framing.json --fixture
+    python3 pika_bulk_stream.py --records tests/fixtures/pika/laser-meta-records.json
 """
 
 import argparse
@@ -47,6 +54,8 @@ from pcapng_usb_extract import (  # noqa: E402
 HEADER_LENGTH = 12          # the Pika's bulk payload header, in bytes
 HEADER_TAG = 0x0c           # its first byte, which is that length
 HEADER_KIND_LAST = 0x02     # bit in the kind byte marking a group's last header
+META_RECORD_BYTES = 22      # one record on the De metadata node, measured live
+META_HEADER_OFFSET = 10     # where the payload header starts inside that record
 
 
 def decode_payload_header(payload: bytes) -> dict | None:
@@ -58,11 +67,13 @@ def decode_payload_header(payload: bytes) -> dict | None:
     state word the De metadata carries in the fifth u16 of every record - on this
     capture 50082 and 50083, one apart, so the low bit is the exposure tag that
     labels which of the two exposures a group is. Bytes 8-11 are two more u16s
-    that move within a group. The kind byte is not a second copy of that tag: its
-    low bit marks which half of a period lands first (0 for the first-arriving
-    group in all 3204 periods of the laser capture), and it disagrees with the
-    state word's low bit in 2312 of its 6410 groups. Nothing here names a field
-    the capture has not shown.
+    that move within a group. The kind byte is not a second copy of that tag: it
+    splits the two groups of a period from each other - one carries 0x0c/0x0e and
+    its partner 0x0d/0x0f - but it does not say which of them is which. On the bus
+    capture its low bit tracked stream order in all 3204 periods and disagreed
+    with the state word's low bit in 2312 of the 6410 groups; on the metadata path
+    it tracked neither arrival nor clock order. Nothing here names a field the
+    capture has not shown.
     """
     if len(payload) < HEADER_LENGTH or payload[0] != HEADER_TAG:
         return None
@@ -77,6 +88,33 @@ def decode_payload_header(payload: bytes) -> dict | None:
         'u16_a': struct.unpack('<H', payload[8:10])[0],
         'u16_b': struct.unpack('<H', payload[10:12])[0],
     }
+
+
+def decode_meta_record(record: bytes) -> dict | None:
+    """One 22-byte record off the De metadata node, or None if it is not one.
+
+    The record is this same payload header with a clock and a counter bolted in
+    front of it, measured on a live recording (399 records over 24 buffers,
+    2026-11-21): byte 10 is 12, the header's own length, in every one of the 399,
+    and the state word at bytes 16-17 is the field the live path reads its
+    exposure tag from. Bytes 0-7 are a u64 nanosecond clock on the host's own time
+    base - it reads 0 to 3518 us after the kernel timestamp of the buffer the
+    record arrived with (median 1499), because the records come as a burst
+    spanning ~3 ms inside each buffer's window rather than at its start. Bytes
+    8-9 are a u16 counter that leads the header's last u16 by 0 or 1.
+
+    The u32 clock at bytes 12-15 is the device's own microsecond clock, not the
+    host's: across those 24 groups the device clock advanced 400840 us while the
+    host clock advanced 395649 us, so one is not the other plus a fixed offset.
+    """
+    if len(record) < META_HEADER_OFFSET + HEADER_LENGTH:
+        return None
+    header = decode_payload_header(record[META_HEADER_OFFSET:])
+    if header is None:
+        return None
+    return dict(header,
+                clock_ns=struct.unpack('<Q', record[0:8])[0],
+                counter=struct.unpack('<H', record[8:10])[0])
 
 
 def bulk_completions(path: str, endpoint: int, device: int | None = None):
@@ -297,6 +335,147 @@ def pair_groups(groups: list[dict], max_clock_gap_us: int = 1000) -> dict:
     if pending is not None:
         rejects.append({'group': pending['group'], 'reason': 'incomplete-period'})
     return {'periods': periods, 'rejects': rejects}
+
+
+def meta_records_from_manifest(path: str) -> tuple[list[dict], int]:
+    """The metadata records of a tools/pika_capture.py recording, in buffer order.
+
+    The manifest keeps each buffer's metadata packet as hex next to the records
+    the capture tool split out of it. The hex is re-split here, so the record
+    layout is re-derived from the bytes rather than trusted from the recording.
+    Returns the records and the number of 22-byte fragments that did not decode.
+    """
+    with open(path) as handle:
+        manifest = json.load(handle)
+    records: list[dict] = []
+    malformed = 0
+    for entry in manifest.get('frames', []):
+        packet = bytes.fromhex((entry.get('metadata') or {}).get('hex') or '')
+        for off in range(0, len(packet) - META_RECORD_BYTES + 1,
+                         META_RECORD_BYTES):
+            raw = packet[off:off + META_RECORD_BYTES]
+            record = decode_meta_record(raw)
+            if record is None:
+                malformed += 1
+                continue
+            record.update(raw=raw, buffer=entry['index'], offset=off,
+                          kernel_ts_us=entry['kernel_ts_us'])
+            records.append(record)
+    return records, malformed
+
+
+def meta_records_from_fixture(path: str) -> tuple[list[dict], int]:
+    """The records of a fixture carved by carve_bulk_fixture.py --records.
+
+    Same records, re-derived from the verbatim 22-byte hex the fixture keeps, so
+    the tests read the bytes and not a pre-chewed summary of them.
+    """
+    with open(path) as handle:
+        fixture = json.load(handle)
+    records: list[dict] = []
+    malformed = 0
+    for entry in fixture.get('records_verbatim', []):
+        raw = bytes.fromhex(entry['hex'])
+        record = decode_meta_record(raw)
+        if record is None:
+            malformed += 1
+            continue
+        record.update(raw=raw, buffer=entry['buffer'], offset=entry['offset'],
+                      kernel_ts_us=entry['kernel_ts_us'])
+        records.append(record)
+    return records, malformed
+
+
+def records_as_transfers(records: list[dict]) -> list[dict]:
+    """Metadata records as stream transfers, so one segmenter reads both paths.
+
+    A record's header half is the same 12 bytes the bulk stream carries, so
+    segment_groups and pair_groups apply to records unchanged once each record is
+    reduced to that half. ts_us is the record's own clock in microseconds - the
+    host's time base - so the order these arrive in is the order the records were
+    queued, which is not the order of the device clock inside them.
+    """
+    return [{'ts_us': record['clock_ns'] // 1000,
+             'urb_len': META_RECORD_BYTES,
+             'data_len': HEADER_LENGTH,
+             'payload': record['raw'][META_HEADER_OFFSET:]}
+            for record in records]
+
+
+def analyse_records(records: list[dict], malformed: int = 0) -> dict:
+    """The framing of a metadata recording, by the segmenters the bus uses."""
+    if not records:
+        return {'source': 'metadata records', 'records': 0, 'groups': []}
+    transfers = records_as_transfers(records)
+    groups = segment_groups(transfers)
+    paired = pair_groups(groups)
+    owned = [group for group in groups if group['clock_us'] is not None]
+    buffers = sorted({record['buffer'] for record in records})
+    offsets = sorted(record['clock_ns'] // 1000 - record['kernel_ts_us']
+                     for record in records)
+    clocks = [group['clock_us'] for group in owned]
+    host = [min(record['clock_ns'] for record in records
+                if record['buffer'] == buffer) // 1000 for buffer in buffers]
+    return {
+        'source': 'metadata records',
+        'records': len(records),
+        'malformed_records': malformed,
+        'buffers': len(buffers),
+        'records_per_buffer': dict(sorted(collections.Counter(
+            collections.Counter(
+                record['buffer'] for record in records).values()).items())),
+        'record_clock_minus_buffer_clock_us': {
+            'min': offsets[0], 'median': offsets[len(offsets) // 2],
+            'max': offsets[-1]},
+        'counter_minus_header_u16_b': dict(sorted(collections.Counter(
+            record['counter'] - record['u16_b'] for record in records).items())),
+        'last_flagged_headers_per_buffer': dict(sorted(collections.Counter(
+            sum(1 for record in records
+                if record['buffer'] == buffer and record['is_last'])
+            for buffer in buffers).items())),
+        'device_clock_span_us': max(clocks) - min(clocks),
+        'host_clock_span_across_buffers_us': max(host) - min(host),
+        'state_words': dict(collections.Counter(
+            record['state'] for record in records).most_common(6)),
+        'kinds': dict(collections.Counter(
+            record['kind'] for record in records).most_common(8)),
+        'groups': groups,
+        'periods': paired['periods'],
+        'rejects': paired['rejects'],
+        'group_summary': {
+            'count': len(groups),
+            'owned': len(owned),
+            'headers_per_group': dict(collections.Counter(
+                len(group['kinds_in_order']) for group in owned).most_common(8)),
+            'states': dict(collections.Counter(
+                state for group in owned for state in group['states']).most_common(6)),
+            'slots': dict(collections.Counter(
+                group['exposure_slot'] for group in owned).most_common(6)),
+            'kind_low_bit_against_slot': dict(collections.Counter(
+                (group['kind_slot'], group['exposure_slot'])
+                for group in owned).most_common(6)),
+            'clock_step_us_top': dict(collections.Counter(
+                following['clock_us'] - group['clock_us']
+                for group, following in zip(owned, owned[1:])
+                if following['clock_us'] >= group['clock_us']).most_common(12)),
+        },
+        'period_summary': {
+            'count': len(paired['periods']),
+            'rejected_groups': len(paired['rejects']),
+            'reject_reasons': dict(collections.Counter(
+                reject['reason'] for reject in paired['rejects']).most_common(8)),
+            'lit_first': sum(1 for period in paired['periods']
+                             if period['lit']['group'] < period['ambient']['group']),
+            'kind_bit_of_lit': dict(collections.Counter(
+                period['lit']['kind_slot']
+                for period in paired['periods']).most_common(4)),
+            'kind_bit_of_first': dict(collections.Counter(
+                period['first']['kind_slot']
+                for period in paired['periods']).most_common(4)),
+            'clock_gap_us_top': dict(collections.Counter(
+                period['clock_gap_us'] for period in paired['periods']).most_common(8)),
+        },
+    }
 
 
 def analyse_transfers(transfers: list[dict], endpoint: int,
@@ -539,6 +718,40 @@ def format_analysis(result: dict) -> str:
     return '\n'.join(lines)
 
 
+def format_records(result: dict) -> str:
+    """The metadata-record framing, in the same shape as the bus framing."""
+    group = result['group_summary']
+    period = result['period_summary']
+    lines = ['metadata records: %d over %d buffers, %d fragments did not decode'
+             % (result['records'], result['buffers'],
+                result['malformed_records'])]
+    lines.append('  records per buffer          %s' % result['records_per_buffer'])
+    lines.append('  record clock - buffer clock us %s'
+                 % result['record_clock_minus_buffer_clock_us'])
+    lines.append('  counter - header u16_b      %s'
+                 % result['counter_minus_header_u16_b'])
+    lines.append('  last-flagged headers/buffer %s'
+                 % result['last_flagged_headers_per_buffer'])
+    lines.append('  device clock span %d us across groups, host clock span %d us '
+                 'across buffers'
+                 % (result['device_clock_span_us'],
+                    result['host_clock_span_across_buffers_us']))
+    lines.append('  state words                 %s' % result['state_words'])
+    lines.append('  kinds                       %s'
+                 % {hex(kind): n for kind, n in result['kinds'].items()})
+    lines.append('  exposure groups: %d (%d with a clock), headers/group %s'
+                 % (group['count'], group['owned'], group['headers_per_group']))
+    lines.append('  kind bit vs slot            %s'
+                 % group['kind_low_bit_against_slot'])
+    lines.append('  clock step us               %s' % group['clock_step_us_top'])
+    lines.append('  periods paired from the tags: %d, %d groups rejected %s'
+                 % (period['count'], period['rejected_groups'],
+                    period['reject_reasons']))
+    lines.append('  kind bit of the lit buffer  %s' % period['kind_bit_of_lit'])
+    lines.append('  kind bit of the first one   %s' % period['kind_bit_of_first'])
+    return '\n'.join(lines)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description='Segment one bulk data endpoint of a usbmon capture into '
@@ -548,6 +761,12 @@ def main() -> int:
                          'carve_bulk_fixture.py when --fixture is given')
     ap.add_argument('--fixture', action='store_true',
                     help='read the rows of a carved fixture instead of a capture')
+    ap.add_argument('--records', metavar='RECORDS', default=None,
+                    help='segment the metadata records of a tools/pika_capture.py '
+                         'recording manifest (or of a fixture carved by '
+                         'carve_bulk_fixture.py --records, with --fixture); the '
+                         'records carry the same payload header, so the same '
+                         'segmenters read them')
     ap.add_argument('--ep', type=lambda text: int(text, 0), default=0x81,
                     help='bulk IN endpoint to segment, 0x81')
     ap.add_argument('--device', type=lambda text: int(text, 0), default=None)
@@ -561,6 +780,13 @@ def main() -> int:
     ap.add_argument('--json', action='store_true')
     args = ap.parse_args()
 
+    if args.records:
+        records, malformed = (
+            meta_records_from_fixture(args.records) if args.fixture
+            else meta_records_from_manifest(args.records))
+        result = analyse_records(records, malformed)
+        print(json.dumps(result, indent=1) if args.json else format_records(result))
+        return 0
     if not args.capture:
         ap.error('a capture (or fixture) path is required')
     if args.fixture:

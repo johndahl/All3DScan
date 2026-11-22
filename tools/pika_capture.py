@@ -381,11 +381,15 @@ def pick_function(nodes, wanted):
 # window. The record clock is the only sound link, which is why the records go
 # out verbatim with their clocks rather than summarised.
 #
-# The seven u16s after the clock are not established, so they are kept verbatim
-# rather than named: a wrong name for a field is worse than an unnamed one. The
-# first and last track each other (the first leading, stepping roughly once per
-# record - 775, 776, 776, 777...) and the sixth reads 4111/4112 here and 0 in
-# other states - but "looks like" is not measured.
+# The seven u16s after the clock are established now, and they are not seven
+# independent fields: six of them are the 12-byte payload header the bulk-IN
+# stream carries - see decode_meta_record in tools/re_probe/pika_bulk_stream.py.
+# Bytes 10-21 are that header, byte 10 being 12 (its own length) in all 399
+# records of one run, so the fifth u16 - bytes 16-17 - is the header's state word,
+# which is where the exposure tag comes from, and bytes 8-9 are a counter that
+# leads the header's last u16 by 0 or 1. The records are still kept verbatim: the
+# header's two trailing u16s are not decoded, and a wrong name for a field is
+# worse than an unnamed one.
 # ---------------------------------------------------------------------------
 
 META_RECORD_BYTES = 22

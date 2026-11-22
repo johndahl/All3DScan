@@ -3294,5 +3294,135 @@ class PikaBulkStreamFramingTests(unittest.TestCase):
         self.assertIn("state words            {50082: 36, 50083: 36}", result.stdout)
 
 
+class PikaMetaRecordFramingTests(unittest.TestCase):
+    """The De metadata node's records are the bulk payload header, and so the
+    bus-side framing is the same framing the live path already rides on.
+
+    The fixture is every metadata record of one real De run (24 buffers at 30
+    fps, laser1 lit), kept verbatim: 22 bytes each, with the buffer it arrived
+    with and that buffer's kernel timestamp. The claim these tests hold the tool
+    to is not that the records look a bit like the headers - it is that the
+    record's bytes 10-21 decode as a payload header with no adaptation, that the
+    same segmenters then cut the records into one exposure group per buffer and
+    pair them into the periods the live replay counts, and that the fields the
+    live path names (the fifth u16 as exposure tag) are the bus fields (the
+    header's state word) rather than a translation of them.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.stream = load_module(
+            "pika_bulk_stream", ROOT / "tools" / "re_probe" / "pika_bulk_stream.py")
+        cls.records, cls.malformed = cls.stream.meta_records_from_fixture(
+            str(ROOT / "tests" / "fixtures" / "pika" / "laser-meta-records.json"))
+        cls.result = cls.stream.analyse_records(cls.records, cls.malformed)
+
+    def test_every_record_carries_the_payload_header_at_byte_ten(self):
+        self.assertEqual(len(self.records), 399)
+        self.assertEqual(self.malformed, 0)
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "pika" /
+                              "laser-meta-records.json").read_text())
+        self.assertEqual({row["hex"][20:22] for row in fixture["records_verbatim"]},
+                         {"0c"})
+        self.assertEqual(set(self.result["kinds"]), {0x0c, 0x0d, 0x0e, 0x0f})
+
+    def test_a_record_that_is_not_one_is_reported_and_not_invented(self):
+        header = (bytes([12, 0x0c]) + (1000).to_bytes(4, "little")
+                  + (50082).to_bytes(2, "little") + (4113).to_bytes(2, "little")
+                  + (77).to_bytes(2, "little"))
+        record = self.stream.decode_meta_record(
+            (12345678901234).to_bytes(8, "little") + (77).to_bytes(2, "little")
+            + header)
+        self.assertEqual(record["clock_ns"], 12345678901234)
+        self.assertEqual(record["counter"], 77)
+        self.assertEqual((record["clock_us"], record["state"], record["u16_a"],
+                          record["u16_b"]), (1000, 50082, 4113, 77))
+        self.assertIsNone(self.stream.decode_meta_record(bytes(22)))
+        self.assertIsNone(self.stream.decode_meta_record(bytes(21)))
+
+    def test_the_record_clock_is_the_host_clock_of_its_own_buffer(self):
+        offsets = [record["clock_ns"] // 1000 - record["kernel_ts_us"]
+                   for record in self.records]
+        self.assertTrue(all(0 <= offset <= 4000 for offset in offsets), offsets)
+        # The records come as a burst inside each buffer's window, not at its
+        # start, so the clock is the host's time base but not the buffer's instant.
+        self.assertGreater(max(offsets), 2000)
+
+    def test_the_record_counter_leads_the_header_counter(self):
+        leads = {record["counter"] - record["u16_b"] for record in self.records}
+        self.assertTrue(leads <= {0, 1, 2, 3}, leads)
+        self.assertGreater(sum(1 for record in self.records
+                               if record["counter"] - record["u16_b"] <= 1),
+                           0.95 * len(self.records))
+
+    def test_the_exposure_tag_field_of_the_record_is_the_header_state_word(self):
+        states = self.result["state_words"]
+        self.assertEqual(sorted(states), [50338, 50339])
+        self.assertEqual(self.result["group_summary"]["slots"], {0: 12, 1: 12})
+        per_buffer = {}
+        for record in self.records:
+            per_buffer.setdefault(record["buffer"], set()).add(record["state"])
+        self.assertTrue(all(len(words) == 1 for words in per_buffer.values()))
+
+    def test_the_records_segment_into_one_exposure_group_per_buffer(self):
+        groups = self.result["groups"]
+        self.assertEqual(len(groups), 24)
+        expected = []
+        for buffer in sorted({record["buffer"] for record in self.records}):
+            mine = [r for r in self.records if r["buffer"] == buffer]
+            expected.append((mine[0]["clock_us"], len(mine)))
+        self.assertEqual([(group["clock_us"], len(group["kinds_in_order"]))
+                          for group in groups], expected)
+
+    def test_the_records_pair_into_the_periods_the_live_replay_counts(self):
+        # The same 24 buffers, grouped by arrival gap on the live path, gave 11
+        # two-buffer periods and 2 one-buffer periods. Pairing the records by
+        # their device clock reproduces that count instead of contradicting it.
+        period = self.result["period_summary"]
+        self.assertEqual(period["count"], 11)
+        self.assertEqual(period["rejected_groups"], 2)
+        self.assertEqual(sorted(period["reject_reasons"]),
+                         ["incomplete-period", "partner-clock"])
+        self.assertTrue(all(entry["clock_gap_us"] <= 30
+                            for entry in self.result["periods"]))
+
+    def test_the_kind_bit_splits_a_period_without_labeling_it(self):
+        for period in self.result["periods"]:
+            self.assertNotEqual(period["lit"]["exposure_slot"],
+                                period["ambient"]["exposure_slot"])
+            self.assertNotEqual(period["lit"]["kind_slot"],
+                                period["ambient"]["kind_slot"])
+        # Both kind bits turn up on both tags, so the kind byte is not the tag,
+        # and which bit the lit buffer carries is not one value either.
+        self.assertEqual(len(self.result["group_summary"]
+                             ["kind_low_bit_against_slot"]), 4)
+        self.assertEqual(len(self.result["period_summary"]["kind_bit_of_lit"]), 2)
+
+    def test_the_device_clock_is_not_the_host_clock_plus_an_offset(self):
+        device = self.result["device_clock_span_us"]
+        host = self.result["host_clock_span_across_buffers_us"]
+        self.assertGreater(device, 300_000)
+        self.assertGreater(abs(device - host), 4000)
+
+    def test_the_metadata_node_does_not_deliver_every_header_of_a_group(self):
+        # The bus marks the last header of a group with bit 0x02 of the kind
+        # byte. 21 of the 24 buffers end with exactly one such record and 3 with
+        # none, so a record run is a run of the group's headers, not all of them.
+        self.assertEqual(self.result["last_flagged_headers_per_buffer"],
+                         {0: 3, 1: 21})
+
+    def test_the_fixture_can_be_read_back_by_the_tool_that_carved_it(self):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "re_probe" / "pika_bulk_stream.py"),
+             "--records",
+             str(ROOT / "tests" / "fixtures" / "pika" / "laser-meta-records.json"),
+             "--fixture"],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("metadata records: 399 over 24 buffers, 0 fragments",
+                      result.stdout)
+        self.assertIn("periods paired from the tags: 11", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
