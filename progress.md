@@ -117,6 +117,17 @@ python3 tools/re_probe/pcapng_usb_extract.py captures/pika-laser-startup.pcapng 
       neither is a proxy for the other. What is missing is controlled scenes at
       known distances, the relation between the two exposures and the exposure
       property, and whether the device produces disparity at all.
+
+      Worth stating precisely, because it changes what can start next: the
+      milestone's own **Done when** — "the mapping from incoming buffers to one
+      reconstructable observation is written down, and replay reproduces the
+      grouping and rejects incomplete observations" — **is met**. The mapping is
+      in `docs/protocol/RE_NOTES.md` (the buffer-to-observation section and the
+      two framing sections), and replay reproduces the live grouping buffer for
+      buffer on a real recording while naming every reject. What is *not* met is
+      the milestone body's controlled scenes, and those are what decide the
+      difference between "a decoder can be developed offline" and "we know what
+      the decoder is supposed to output". Milestones 4 and 5 need the second.
 - [ ] **4. Calibration for reconstruction** — the 4027 access question is closed:
       our own transport reads all 152 bytes in one READ by taking the reply off a
       wide-enough XU control (see below). What remains here is `z0 = 0` and
