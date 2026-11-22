@@ -491,19 +491,113 @@ that desk is not a property of the desk: `analyze` prints the peak count at 0.25
 0.5, 1.0 and 2.0 times the scene level, and at exposure 200 it runs 11, 11, 20,
 23 across that range. Settling it needs ground truth for how many lines the work
 mode projects, which is a question for the device, not for the recording.
-`MAX_PLAUSIBLE_LINES` (20) makes an implausible count print a warning rather than
-a table that reads like measurements.
+`MAX_PLAUSIBLE_LINES` (20) made an implausible count print a warning rather than a
+table that reads like measurements. That constant is gone; why it is gone is the
+next section.
 
-The Python tools suite is now **224 run, 0 failed, 2 skipped** (21 of them on
+The Python tools suite was then **224 run, 0 failed, 2 skipped** (21 of them on
 `pika_scene.py`, including the two defects above as regression tests).
+
+## A controlled target at 200 mm, and the pattern is not lines
+
+Cardboard sheet held vertical 200 mm from the unit, driven with `line-mode-6`
+(`192=6, 3=1`), exposures 400 / 1000 / 2000, 32 buffers each, 0 dropped reads,
+correct exposure read-back on all three. Recordings are
+`captures/m3-target/cardboard-200-exp{400,1000,2000}`, each now carrying a
+`scene.json` measured at the distance it was taken at.
+
+**The first reading of this scene was wrong, and the tool let it look right.** It
+reported about 121 lines per observation, the same number in every one of 16
+observations and holding across a 5x exposure sweep. Stability read as precision.
+It was the same texture measured the same way 16 times.
+
+The checks that settled it, in the order that settled it:
+
+- **High-pass filtered autocorrelation of the row profile.** The raw profile
+  correlates with itself at lag 8 at r ~ 0.85, which is exactly what a comb of
+  lines 8 rows apart looks like. Take the smooth part of the profile out first and
+  the same ratio falls to 0.08-0.12; correlating column strips against each other
+  gives 0.08-0.16. There is no periodic comb. The lag-8 signal was the profile's
+  own smoothness.
+- **Connected components of the mean difference image.** 1341 pieces above the
+  threshold, median 12 px spanning 4 x 5, median elongation 1.8, nearest
+  neighbours a median 9.5 px apart, widest piece 13 columns of 1280. Lines
+  crossing a 1280-column frame do not look like that.
+- **Direction to the nearest neighbour.** Spread evenly over all twelve angle
+  bins (largest bin 148 of 1285 pieces, uniform would be 107). Dashes of a broken
+  line point along the line; these point everywhere.
+- **Reproducibility.** The difference image of one period against the next
+  correlates at r = 0.996, and 0.995 eight periods apart. The blob field is real,
+  static structure - not noise, not motion between the two buffers.
+
+That is a speckle field: coherent laser light scattered off a rough surface. It is
+not a set of separated lines, and no line-to-distance correspondence can be built
+out of it. The older desk recordings under `captures/m3-exposure/` are the same
+story at a different scale - 57 pieces, median 347 px, bounding box 30 x 18 -
+flooded patches rather than lines.
+
+**What the pattern selector turns out to be.** Sweeping `192` across every value
+the preset offers, same target, same exposure 400:
+
+| 192 | what the run did |
+| --- | --- |
+| 0 | dark: buffer levels 16.09..16.41, no lit/ambient split |
+| 1 | the unit stopped streaming: no frame from `/dev/video2` after 3 waits, twice |
+| 2, 3, 4, 5 | dark: 16.01..16.42, no split |
+| 6 | lit: ambient 16.0, lit 24.2, pattern mean 8.1 levels |
+
+`line-mode-N` is not a menu of N patterns. In Laser Lines Scan only 6 puts light
+on the scene at this exposure, and the light it puts there is the blob field
+above.
+
+**What the tool says now, instead of a plausible count.**
+
+- `pattern_shape` measures the pattern's shape and the report prints it: pieces,
+  median span, elongation, neighbour spacing, widest piece. `line_like` is a
+  rejection test and not a claim about the projector - a piece of pattern has to
+  span a quarter of the frame and be three times longer than it is wide before a
+  peak in the row profile is allowed to be called a line. On the cardboard the
+  widest piece spans 13 of 1280 columns, so the report now prints: *"this pattern
+  is not a set of lines, so those peaks are not lines either ... 119 peaks per
+  observation is the texture of a blob field. That count holding steady across the
+  threshold sweep (125, 117, 55, 0) does not make it a measurement."*
+- `lit_clipped_pixels` counts the clip where the clip actually happens - the lit
+  buffer. The cardboard had 0.002% / 0.167% / 1.489% of its lit pixels at the clip
+  at exposures 400 / 1000 / 2000, and **zero** difference pixels at 255 in all
+  three, because a lit pixel pinned at 255 over an ambient of 16 subtracts to
+  239. The old single `clipped_pixels` reported the difference and said 0.
+- `fit_distance` now carries `not_line_like`, and `format_fit` prints which runs
+  it refuses to let join a straight line silently: a row matched across a speckle
+  field is a match between grains, not between projected lines.
+
+**Device state after every run** was checked with `pika_state.py`: `state: clean`
+- every illumination gate 0, every modifier 0, exposure back to the default 1000,
+still in Laser Lines Scan. The emitters are not left running, including after the
+run where the unit stopped streaming.
+
+**What this does to the plan.** "Move the target to more measured distances" was
+written down as the next step before this was measured. It is not: with nothing in
+the scene identifiable as a projected line, more distances would only add more
+numbers with the same defect. What has to come first is a scene where the pattern
+is resolvable at all - a target coarse enough that the pattern's own structure
+survives on it, or `tools/pika_mode_probe.py --timeline-seconds 10-15` to see what
+the vendor pipeline actually drives the unit with, or accepting that this mode is
+a speckle/phase mode and measuring it as one rather than as stripes.
+
+The suite is now **228 run, 0 failed, 2 skipped** (25 on `pika_scene.py`: the
+shape test passing on a real line, failing on a blob field, the fit naming the
+runs it will not join, and the lit-buffer clip counted).
 
 ## Blockers
 
 **None on the bench.** The unit was off the bus earlier on 2026-11-22; it is
 wired now (`lsusb` shows `2bc5:0c0b`), and `captures/m2-acceptance/` and
 `captures/m3-exposure/` are recordings taken from it. What is left on the bench is
-measurement work rather than waiting: a controlled target at known distances, and
-a scene whose projected line count is known independently of the recording.
+measurement work rather than waiting - and after the controlled-target section
+above, the first piece of that work is no longer "more distances" but "a scene
+whose projected pattern is resolvable at all". Nothing measured so far, on the
+desk or on cardboard at 200 mm, has shown a piece of pattern that could be a
+line; the detector has been counting texture at both ends, and now says so.
 
 The open questions in `plan.md` ("What is not established") are work, not
 blockers — they are answered by captures and experiments, not by waiting.

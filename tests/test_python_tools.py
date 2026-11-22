@@ -3485,20 +3485,93 @@ class PikaSceneTests(unittest.TestCase):
         self.assertEqual(without["min_signal"], with_clip["min_signal"])
         self.assertEqual(len(with_clip["lines"]), 1)
 
-    def test_a_flooded_scene_says_so(self):
-        # A hundred peaks in a row profile are not a hundred lines of projected
-        # pattern. The tool has to say that out loud instead of printing them as
-        # measurements.
+    def test_a_lit_pixel_at_the_clip_is_counted_even_when_the_difference_is_not(self):
+        # The clip lives in the lit buffer, not in the difference. A lit pixel
+        # pinned at the clip over an ambient of 20 subtracts to 230, which reads
+        # as unclipped while standing for "230 or more, unknown". The bench
+        # cardboard at exposure 1000 had 0.167% of its lit pixels at the clip and
+        # none of its difference pixels, and the report said "clipped pixels 0".
+        plain = self.image([(6, 4, 30, 4)])
+        lit = bytearray(plain)
+        for column in range(4):
+            lit[6 * self.WIDTH + column] = self.scene.SATURATED_AT
+        result = self.measure([(self.image([]), bytes(lit))])
+        self.assertEqual(result["clipped_pixels"], 0)
+        self.assertEqual(result["lit_clipped_pixels"], 4)
+        self.assertIn("lit pixels at the clip 4", self.report(result))
+
+    def blob_field(self, spots, background=BACKGROUND):
+        """A scene of small pattern pieces rather than lines.
+
+        Each spot is (row, column, level) and paints a piece 4 rows by 3
+        columns: enough pixels to be a real connected piece, far too squat to
+        be a line crossing the frame.
+        """
+        pixels = [[background] * self.WIDTH for _ in range(self.HEIGHT)]
+        for row, column, level in spots:
+            for offset in range(4):
+                for side in range(3):
+                    pixels[row + offset][column + side] += level
+        return bytes(min(255, v) for row in pixels for v in row)
+
+    def test_a_line_across_the_frame_reads_as_a_line(self):
+        # The shape test has to pass on a real line or it is just a way of
+        # silencing the tool. A line spanning the frame is 16 columns by 3 rows.
         result = self.measure([(self.image([]), self.image([(6, 4, 30, 4)]))])
+        self.assertTrue(result["shape"]["line_like"])
+        self.assertEqual(result["shape"]["widest_span"], self.WIDTH)
         self.assertNotIn("WARNING", self.report(result))
-        flooded = dict(result)
-        flooded["lines_per_observation"] = [self.scene.MAX_PLAUSIBLE_LINES + 20]
-        self.assertIn("WARNING", self.report(flooded))
+
+    def test_a_blob_field_says_it_is_not_lines(self):
+        # Bench cardboard 200 mm from the unit, 2026-11-22: 1341 connected
+        # pieces, median 4x5 px, elongation 1.8, neighbours 9.5 px apart, and
+        # the row-profile peak finder still returned a confident 121 "lines" in
+        # every one of 16 observations. A count cannot catch that; the shape of
+        # the pattern can, so the tool reports the shape and says out loud when
+        # the peaks are the texture of a blob field rather than projected lines.
+        spots = [(2, 1, 30), (2, 6, 30), (2, 11, 30),
+                 (8, 1, 30), (8, 6, 30), (8, 11, 30)]
+        result = self.measure([(self.image([]), self.blob_field(spots))])
+        self.assertGreaterEqual(len(result["lines"]), 1)
+        shape = result["shape"]
+        self.assertEqual(shape["blobs"], 6)
+        self.assertEqual(shape["widest_span"], 3)
+        self.assertLess(shape["widest_span"],
+                        self.scene.MIN_LINE_SPAN_FRACTION * self.WIDTH)
+        self.assertLess(shape["median_elongation"],
+                        self.scene.MIN_LINE_ELONGATION)
+        self.assertFalse(shape["line_like"])
+        self.assertIn("WARNING", self.report(result))
 
     def report(self, result):
         buffer = io.StringIO()
         self.scene.format_report(result, log=buffer.write)
         return buffer.getvalue()
+
+    def test_a_fit_over_a_blob_field_says_which_runs_are_not_lines(self):
+        # Matching a row between two scenes is only triangulation if the row
+        # belongs to the same physical feature in both. Where a scene's pattern
+        # is a blob field, its "lines" are grains of speckle, and the fit has to
+        # name the run rather than let its numbers join a straight line.
+        runs = self.runs({200.0: 6.1, 300.0: 6.4})
+        for run in runs:
+            run["shape"] = {"blobs": 6, "line_like": False}
+        fit = self.scene.fit_distance(runs)
+        self.assertEqual(sorted(fit["not_line_like"]),
+                         sorted(run["recording"] for run in runs))
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertIn("WARNING", buffer.getvalue())
+
+    def test_a_fit_of_line_like_runs_says_nothing_about_blobs(self):
+        runs = self.runs({200.0: 6.1, 300.0: 6.4})
+        for run in runs:
+            run["shape"] = {"blobs": 1, "line_like": True}
+        fit = self.scene.fit_distance(runs)
+        self.assertEqual(fit["not_line_like"], [])
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertNotIn("WARNING", buffer.getvalue())
 
     def test_the_sweep_reports_the_count_at_each_threshold(self):
         # The threshold is the part of the measurement the scene does not settle,

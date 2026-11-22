@@ -122,10 +122,25 @@ DEFAULT_MIN_SIGNAL = 2.0
 # projects, which is a question for the device, not for the recording.
 SIGNAL_OVER_P99 = 0.5
 
-# More peaks than this in one observation is not a projected pattern: the modes
-# this tool measures project a handful of lines, and a count this large means the
-# peaks are the scene's own texture. Reported, not silently tabulated.
-MAX_PLAUSIBLE_LINES = 20
+# What the pattern has to look like before its peak count can be read as lines.
+# This is a rejection test, not a description of the projector: nothing here
+# claims to know how many lines a work mode throws, only that a piece of pattern
+# which spans a quarter of the frame and is three times longer than it is wide
+# could be a line, and one that is not cannot be.
+#
+# Measured on the bench 2026-11-22, which is why the old version of this constant
+# is gone. A cardboard target 200 mm from the unit under `line-mode-6` gave 1341
+# connected components above the threshold, median 4x5 pixels, median elongation
+# 1.8, nearest neighbours a median 9.5 pixels apart, and the directions to those
+# neighbours spread evenly over all angles. That is a speckle field, not a set of
+# lines, and it is reproducible (r = 0.995 between periods), so it is real
+# structure rather than noise. The row-profile peak finder called it 121 "lines"
+# in every one of 16 observations, and held that across a 5x exposure sweep - a
+# stable, confident number that measured nothing. A count alone, plausible or not,
+# cannot tell those two scenes apart; the shape can.
+MIN_BLOB_AREA = 10
+MIN_LINE_SPAN_FRACTION = 0.25
+MIN_LINE_ELONGATION = 3.0
 
 # The multiples of the scene level the row profile is measured at, reported
 # alongside the chosen threshold. A line count that holds across this range is a
@@ -154,6 +169,88 @@ def row_profile(pattern, min_signal=DEFAULT_MIN_SIGNAL):
     in one column look like part of it.
     """
     return (pattern > min_signal).sum(axis=1)
+
+
+def _components(mask):
+    """The 8-connected pieces of a boolean mask, each as a (row, column) array.
+
+    Written out instead of pulled from a library: numpy is the only image
+    dependency this tool has, and the mask is tens of thousands of pixels, not
+    millions.
+    """
+    parent = {}
+    seen = set()
+
+    def find(node):
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    for row, column in zip(*np.nonzero(mask)):
+        here = (int(row), int(column))
+        seen.add(here)
+        parent.setdefault(here, here)
+        for step in ((0, -1), (-1, -1), (-1, 0), (-1, 1)):
+            near = (here[0] + step[0], here[1] + step[1])
+            if near in seen:
+                left, right = find(here), find(near)
+                if left != right:
+                    parent[max(left, right)] = min(left, right)
+    groups = {}
+    for here in seen:
+        groups.setdefault(find(here), []).append(here)
+    return [np.asarray(group) for group in groups.values()]
+
+
+def pattern_shape(pattern, threshold, width):
+    """What the pattern looks like: separated lines, or a field of blobs.
+
+    The peak count cannot tell those apart on its own, and on the bench that was
+    the whole finding - a reproducible speckle field came back as 121 confident
+    "lines" per observation. So the shape is measured and reported beside the
+    count, and the count is only read as lines when the shape allows it.
+    """
+    pieces = [piece for piece in _components(pattern > threshold)
+              if len(piece) >= MIN_BLOB_AREA]
+    if not pieces:
+        return {'blobs': 0, 'line_like': False,
+                'note': 'no connected pattern above the threshold'}
+    spans, heights, elongations, centres = [], [], [], []
+    for piece in pieces:
+        rows, columns = piece[:, 0], piece[:, 1]
+        spans.append(int(columns.max() - columns.min()) + 1)
+        heights.append(int(rows.max() - rows.min()) + 1)
+        centre_row, centre_column = float(rows.mean()), float(columns.mean())
+        centres.append((centre_row, centre_column))
+        drow, dcolumn = rows - centre_row, columns - centre_column
+        covariance = np.array(
+            [[float((drow * drow).sum()), float((drow * dcolumn).sum())],
+             [float((drow * dcolumn).sum()), float((dcolumn * dcolumn).sum())]])
+        covariance /= float(len(piece))
+        values, _vectors = np.linalg.eigh(covariance)
+        elongations.append(float(np.sqrt(max(values[1], 1e-6)
+                                         / max(values[0], 1e-6))))
+    separation = None
+    if len(centres) > 1:
+        points = np.asarray(centres)
+        gaps = np.hypot(points[:, None, 0] - points[None, :, 0],
+                        points[:, None, 1] - points[None, :, 1])
+        np.fill_diagonal(gaps, np.inf)
+        separation = float(np.median(gaps.min(axis=1)))
+    widest = float(max(spans))
+    median_elongation = float(np.median(elongations))
+    return {
+        'blobs': len(pieces),
+        'median_area': float(np.median([len(piece) for piece in pieces])),
+        'median_span': float(np.median(spans)),
+        'median_height': float(np.median(heights)),
+        'widest_span': widest,
+        'median_elongation': median_elongation,
+        'median_neighbour_distance': separation,
+        'line_like': (widest >= MIN_LINE_SPAN_FRACTION * width
+                      and median_elongation >= MIN_LINE_ELONGATION),
+    }
 
 
 def _valley(profile, peak, direction, min_separation):
@@ -533,6 +630,9 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
     profiles = [row_profile(pattern, min_signal=threshold) for pattern in patterns]
     profile = (np.mean(profiles, axis=0) if profiles
                else np.zeros(height, dtype=float))
+    mean_pattern = (np.mean(patterns, axis=0) if patterns
+                    else np.zeros((height, width), dtype=float))
+    shape = pattern_shape(mean_pattern, threshold, width)
     sweep = profile_sweep(patterns, level, min_prominence=min_prominence,
                           min_separation=min_separation)
     return {
@@ -559,6 +659,14 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
         'pattern_max': int(max(int(p.max()) for p in patterns)) if patterns else 0,
         'clipped_pixels': (int(sum(int((p >= 255).sum()) for p in patterns))
                            if patterns else 0),
+        # The clip that matters is in the lit buffer, not in the difference. A lit
+        # pixel pinned at 255 over an ambient of 16 gives a difference of 239,
+        # which the difference alone reports as unclipped - while the level it
+        # stands for is really "239 or more, unknown". Bench cardboard at exposure
+        # 1000 had 0.167% of its lit pixels at the clip and 0 difference pixels.
+        'lit_clipped_pixels': int(sum(int((lit >= saturated_at).sum())
+                                      for lit in lit_frames)),
+        'shape': shape,
         'rows_with_signal': int((profile >= 1).sum()),
         'profile_median': float(np.median(profile)),
         'profile_widest': float(profile.max()),
@@ -604,6 +712,11 @@ def fit_distance(results):
     because a scanner is only linear in 1/d over the range its geometry allows,
     and which of the two holds at the distances actually measured is the finding.
     """
+    suspect = sorted(set(
+        result['recording'] for result in results
+        if result.get('distance_mm') is not None
+        and (result.get('shape') or {}).get('blobs')
+        and not (result.get('shape') or {}).get('line_like', True)))
     points = []
     for result in results:
         distance = result.get('distance_mm')
@@ -613,7 +726,8 @@ def fit_distance(results):
             points.append((distance, line['median_row'], line['center'],
                            result['recording']))
     if len(points) < 2:
-        return {'lines': [], 'note': 'fewer than two measured points to fit'}
+        return {'lines': [], 'note': 'fewer than two measured points to fit',
+                'not_line_like': suspect}
     groups = []
     for distance, row, center, source in points:
         for group in groups:
@@ -636,7 +750,7 @@ def fit_distance(results):
             entry['shift_per_mm'] = _sensitivity(pairs)
         fitted.append(entry)
     fitted.sort(key=lambda group: group['center'])
-    return {'lines': fitted}
+    return {'lines': fitted, 'not_line_like': suspect}
 
 
 def format_report(result, log=print):
@@ -651,9 +765,12 @@ def format_report(result, log=print):
     illumination = result.get('illumination') or {}
     if illumination:
         log('  driven with: %s' % json.dumps(illumination, sort_keys=True))
-    log('  pattern over the frame: mean %.3f levels, peak %d, clipped pixels %d'
+    lit_clip = result.get('lit_clipped_pixels', 0)
+    buffers = max(result['observations'], 1) * result['width'] * result['height']
+    log('  pattern over the frame: mean %.3f levels, peak %d, difference pixels '
+        'at the clip %d, lit pixels at the clip %d (%.3f%% of the buffers)'
         % (result['pattern_mean'], result['pattern_max'],
-           result['clipped_pixels']))
+           result['clipped_pixels'], lit_clip, 100.0 * lit_clip / buffers))
     log('  signal threshold %.1f levels (%s)'
         % (result['min_signal'],
            'given' if result.get('min_signal_given')
@@ -663,6 +780,15 @@ def format_report(result, log=print):
         'wide, widest %.0f'
         % (result['rows_with_signal'], result['height'],
            result['profile_median'], result['profile_widest']))
+    shape = result.get('shape') or {}
+    if shape.get('blobs'):
+        log('  pattern shape: %d connected pieces above the threshold, median '
+            '%.0f px spanning %.0f x %.0f, elongation %.1f, nearest neighbours '
+            '%.1f px apart, widest piece %.0f of %d columns'
+            % (shape['blobs'], shape['median_area'], shape['median_span'],
+               shape['median_height'], shape['median_elongation'],
+               shape['median_neighbour_distance'] or 0.0,
+               shape['widest_span'], result['width']))
     sweep = result.get('threshold_sweep') or []
     if sweep:
         log('  the line count at each threshold, so the reading shows how much '
@@ -679,14 +805,21 @@ def format_report(result, log=print):
             'the threshold, so this recording measures nothing')
         return
     counts = result['lines_per_observation']
-    log('  lines per observation: %s' % counts)
-    if counts and float(np.median(counts)) > MAX_PLAUSIBLE_LINES:
+    log('  peaks per observation: %s' % counts)
+    if shape.get('blobs') and not shape.get('line_like'):
         swept = ', '.join('%d' % point['peaks'] for point in sweep)
-        log('  WARNING: %d peaks in the row profile is more lines than this mode '
-            'projects. Across the threshold sweep the count is %s - it moves with '
-            'the knob, so it is the scene\'s own texture rather than a '
-            'measurement. Raise --min-signal, or take the scene at a lower '
-            'exposure.' % (int(np.median(counts)), swept or 'not measured'))
+        log('  WARNING: this pattern is not a set of lines, so those peaks are '
+            'not lines either. The widest piece of pattern spans %.0f of %d '
+            'columns and the median piece is only %.1f times as long as it is '
+            'wide; a line crossing this frame would span at least %.0f columns '
+            'and be at least %.0f times as long as it is wide. %d peaks per '
+            'observation is the texture of a blob field. That count holding '
+            'steady across the threshold sweep (%s) does not make it a '
+            'measurement: nothing here ties one peak to one projected line.'
+            % (shape['widest_span'], result['width'],
+               shape['median_elongation'],
+               MIN_LINE_SPAN_FRACTION * result['width'], MIN_LINE_ELONGATION,
+               int(np.median(counts)) if counts else 0, swept or 'not measured'))
     log('  %-6s %-8s %-12s %-14s %-9s %-13s %-8s %s'
         % ('line', 'center', 'window', 'columns', 'median', 'min..max', 'sat',
            'peak'))
@@ -704,6 +837,15 @@ def format_report(result, log=print):
 
 
 def format_fit(fit, log=print):
+    suspect = fit.get('not_line_like') or []
+    if suspect:
+        log('WARNING: %d of these scenes are not a set of lines: their pattern '
+            'is a field of blobs (their scene.json "shape" says so). A row '
+            'matched across such a scene is a match between grains of one blob '
+            'field, not between projected lines, and a straight line through '
+            'those is arithmetic, not triangulation:' % len(suspect))
+        for source in suspect:
+            log('  %s' % source)
     if not fit.get('lines'):
         log('nothing to fit: %s' % fit.get('note', 'no lines matched'))
         return
