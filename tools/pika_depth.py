@@ -1,0 +1,1228 @@
+#!/usr/bin/env python3
+"""
+Reconstruct metric depth at the pixels where the laser lines were seen.
+
+Milestone 5, and the claim is deliberately narrow: this turns the row-by-row
+line positions `pika_scene.py` already writes into a distance *at each of those
+rows*, and nothing else. Seven traced lines give a couple of thousand points,
+not a surface. There is no interpolation, no meshing and no smoothing here,
+because a point that was never measured cannot be recovered by arithmetic -
+what this tool is judged on is whether the points it does emit are right and
+whether the ones it is not sure about come out as gaps.
+
+The model, per line:
+
+    across = A + B / distance_mm + sum_k c_k * t ** k,  t = (along - c0) / s
+
+`along` is the coordinate a line runs along (a row, for lines running top to
+bottom) and `across` is the position that carries the parallax (a column). A
+laser plane is a plane, so its intersection with a fronto-parallel target moves
+as 1/distance; that is the A + B/d term, and it is the same form the milestone 4
+fit used on one midpoint per line. The difference is that a line is not one
+point: the traced line wanders a dozen columns over the height of the frame -
+the projector's optics, not the scene - and a position read at row 120 inverts
+to a different distance from one read at row 700. The `t ** k` terms carry that
+shape, and they are what make a per-row depth number mean anything.
+
+The order of that shape term is chosen by leave-one-capture-out cross-validation
+over the captures that go *into* the fit, never over the held-out distance: two
+distances cannot separate the constant from the 1/d term, so the usual
+leave-one-distance-out test is not available here, and the only question the
+training data can answer is whether the shape term generalises to a capture of
+the same placements that the fit was not shown.
+
+What gets refused, and why it is refused rather than warned over:
+
+  * Runs at different device settings, or runs that do not trace the same set of
+    lines. A traced identity is a rank across the frame, so when one line drops
+    out, line-1 in one run is line-2 in the next, and joining them is arithmetic
+    dressed up as triangulation. Same rule `pika_scene.py --fit` applies.
+  * A design matrix whose condition number says two columns describe one thing.
+    With two distances and a high-order shape term that is not hypothetical: at
+    order 5 the shape term absorbs the 1/d term, B collapses towards zero, and
+    every depth inverts to a fraction of a millimetre.
+  * Per sample: a position on the wrong side of the fit's asymptote (no target
+    can stand there), a depth outside the range the calibration was fitted
+    across, and a row outside the run of rows that line was actually traced
+    over - the shape term is an interpolation there and an extrapolation
+    outside it, and an extrapolated polynomial is a curve with no measurement
+    under it.
+
+On the factory intrinsics: `--intrinsics` reads property 4027's depth_intrinsic
+out of a `pika_calibration.py` manifest, checks it against the frame the
+recording was taken at, and only then emits XYZ. What it does *not* do is
+pretend that checks the lateral scale. The tape constrains the distance along
+the viewing direction, and a wrong focal length is absorbed by the fitted pair
+B = f * x0 - the depth comes out right for the wrong focal length and the
+lateral coordinates come out wrong with it. The plane-fit consistency check this
+tool reports (a flat target's points lying on one plane to about a millimetre)
+is evidence the two image axes share one pinhole model; it is not a lateral
+gauge. XYZ is labelled provisional until a known lateral step is measured.
+
+Usage:
+
+  python3 tools/pika_depth.py --calibrate captures/m4/flat-200mm*/scene.json \\
+      captures/m4/flat-300mm*/scene.json captures/m4/flat-250mm*/scene.json \\
+      --holdout-mm 250 --max-error-mm 10 \\
+      --intrinsics calibration/20261121-222346/manifest.json \\
+      --write captures/m4/depth_calibration.json
+
+The held-out distance has to be among the captures given: `--holdout-mm` picks
+one of them out of the fit, it does not go and look for one.
+
+  python3 tools/pika_depth.py captures/m4/flat-250mm/scene.json \\
+      --calibration captures/m4/depth_calibration.json --distance-mm 250 \\
+      --out captures/m4/flat-250mm-depth
+
+It reads captures; it never touches the device.
+"""
+
+import argparse
+import json
+import math
+import os
+import statistics
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pika_replay import load_recording  # noqa: E402
+# The private names are deliberate: "are these runs one experiment" is a
+# question with one answer, and a second implementation of it in a second tool
+# is how the two start disagreeing about which captures are comparable.
+from pika_scene import (_settings_signature, _usable_distance,  # noqa: E402
+                        _usable_tolerance, analyze, load_summary)
+
+CALIBRATION_NAME = 'depth_calibration.json'
+POINTS_CSV = 'sparse_depth.csv'
+POINTS_PLY = 'sparse_depth.ply'
+REPORT_NAME = 'depth_report.json'
+
+MODEL = ('across = A + B / distance_mm + sum_k c_k * ((along - along_centre) '
+         '/ along_scale) ** k')
+
+# Shape-term orders worth trying. Order 1 is "the line is straight in the
+# image", which the bench data says it is not; past 5 the shape term starts
+# eating the 1/d term (see MAX_CONDITION).
+ROW_ORDERS = (1, 2, 3, 4, 5)
+
+# Measured on the bench captures at the orders that fit: about 1.5e3, at every
+# order from 1 to 5, once `along` is centred and scaled. A design matrix an
+# order of magnitude worse than that is not a fit with a large error bar, it is
+# two columns describing one thing, and the 1/d term is the one that loses.
+MAX_CONDITION = 2.0e4
+
+# A line with fewer samples than this is a fit through noise, and with fewer
+# than order+2 samples it is an exact interpolation of them.
+MIN_SAMPLES_PER_LINE = 12
+
+# How far apart two cross-validated residuals have to be before they are
+# different fits. At the orders where the shape term is already right, the next
+# order's held-out residual differs from the one below it by float noise: 1e-16
+# columns on an exact scene, against the 0.1 to 1 column a real trace leaves.
+# Without a threshold the most complicated model wins on that noise, and the
+# calibration reports an order it did not need.
+ORDER_TIE_TOLERANCE_COLUMNS = 1e-6
+
+# How much of a held-out target has to come back inside the tolerance for the
+# target to count as reconstructed. The target is one stationary plane, so its
+# distance is one number and each line's median over its samples is that
+# number's estimate - but a target whose distance is right with a third of its
+# samples outside tolerance is a target no downstream surface could use, so the
+# per-sample spread is judged too. Fixed here, before the numbers were seen.
+ACCEPT_FRACTION = 0.9
+
+# The depth a calibration is allowed to be asked for, as a multiple of the
+# range it was fitted across. Extrapolating a 1/d fit past the distances it was
+# measured at is how a calibration quietly returns its own asymptote.
+RANGE_SLACK = 1.2
+
+INTRINSIC_CAVEAT = ('the tape constrains the distance along the viewing '
+                    'direction, and a wrong focal length is absorbed by the '
+                    'fitted pair B = f * x0, so the lateral scale of this '
+                    'stream is unverified: XYZ is provisional until a known '
+                    'lateral step is measured on the bench')
+
+
+def _finite(*values):
+    return all(value is not None and math.isfinite(value) for value in values)
+
+
+def line_samples(summary):
+    """Every traced position of one scene summary, with its line and distance.
+
+    Returns [(identity, distance_mm, along, across, source)]. `along`/`across`
+    are the tracer's own axes, so they mean row/column for lines running top to
+    bottom and column/row for lines running left to right; the reconstruction
+    does not care which, the reader of the output does, and the axis is carried
+    through to it.
+
+    A summary with no `distance_mm` contributes nothing: the distance is what
+    the fit is a line through, and a position with no distance attached to it
+    cannot be put on that line.
+    """
+    distance = _usable_distance(summary.get('distance_mm'))
+    if distance is None:
+        return []
+    source = str(summary.get('recording') or summary.get('source') or '?')
+    out = []
+    for track in summary.get('tracks') or []:
+        identity = 'line-%s' % track.get('id')
+        for along, across in track.get('rows') or []:
+            if not _finite(float(along), float(across)):
+                continue
+            out.append((identity, distance, float(along), float(across),
+                        source))
+    return out
+
+
+def identity_sets(summaries):
+    """Which lines each summary traced, as {source: [identity, ...]}.
+
+    The same check `pika_scene.py --fit` makes: a traced identity is a rank
+    across the frame, so it names one physical line only while the same set of
+    lines is visible.
+    """
+    sets = {}
+    for summary in summaries:
+        source = str(summary.get('recording') or summary.get('source') or '?')
+        sets.setdefault(source, set()).update(
+            'line-%s' % track.get('id')
+            for track in summary.get('tracks') or [])
+    return {source: sorted(names) for source, names in sets.items()}
+
+
+def _basis(distances, alongs, order, centre, scale):
+    return np.array([[1.0, 1.0 / distance]
+                     + [((along - centre) / scale) ** power
+                        for power in range(1, order + 1)]
+                     for distance, along in zip(distances, alongs)])
+
+
+def fit_line(samples, order):
+    """One line's geometry, or why it could not be fitted.
+
+    Returns (fit, problem). `fit` carries the coefficients in the order
+    [A, B, c1..c_order] plus the along-centre and along-scale the shape term is
+    stated against - both are needed to evaluate it again, and a calibration
+    file that leaves them out is a list of numbers that mean nothing.
+
+    The centre and scale are not cosmetics. Rows run to 959, so an unscaled
+    cubic is 8.8e8 against a 1/d term of 5e-3, and the small column is the one
+    that carries the distance: on the bench captures an unscaled design matrix
+    sits at 3e5 to 4e10 and the order-4 fit inverts to depths under a
+    millimetre. Scaled, the same fits sit at 1.5e3 and agree with each other.
+    """
+    if order < 1:
+        return None, 'a shape term of order %d is not a shape term' % order
+    distances = [sample[1] for sample in samples]
+    alongs = [sample[2] for sample in samples]
+    acrosses = [sample[3] for sample in samples]
+    if len(samples) < MIN_SAMPLES_PER_LINE:
+        return None, ('%d traced samples, under the %d a line needs to be '
+                      'fitted' % (len(samples), MIN_SAMPLES_PER_LINE))
+    distinct = len(set(distances))
+    if distinct < 2:
+        return None, ('its samples sit at %d distinct distance%s, and a line '
+                      'through one distance says nothing about where the line '
+                      'moves as the target moves'
+                      % (distinct, '' if distinct == 1 else 's'))
+    if not all(_finite(distance, along, across) for distance, along, across
+               in zip(distances, alongs, acrosses)):
+        return None, 'a sample is not a finite number'
+    centre = float(statistics.mean(alongs))
+    scale = max(1.0, max(abs(along - centre) for along in alongs))
+    design = _basis(distances, alongs, order, centre, scale)
+    observed = np.array(acrosses, dtype=float)
+    coefficients, _residual, rank, values = np.linalg.lstsq(design, observed,
+                                                            rcond=None)
+    if rank < design.shape[1]:
+        return None, ('the design matrix is rank %d where %d coefficients are '
+                      'being asked for' % (rank, design.shape[1]))
+    condition = (float(values[0] / values[-1])
+                 if len(values) and values[-1] > 0.0 else float('inf'))
+    if condition > MAX_CONDITION:
+        return None, ('the design matrix is conditioned at %.3g, which says two '
+                      'of its columns describe one thing: at this order the '
+                      'shape term absorbs the 1/d term, and the distance is the '
+                      'thing that goes missing' % condition)
+    supports = {}
+    for sample in samples:
+        span = supports.setdefault(sample[4], [sample[2], sample[2]])
+        span[0] = min(span[0], sample[2])
+        span[1] = max(span[1], sample[2])
+    # The rows every fitted capture traced. A line is traced over a different
+    # row range in every capture - the top of the frame drops out at some
+    # distances and not others - so outside this intersection the shape term is
+    # being asked about rows it has no data for, and the shape and the 1/d term
+    # trade against each other there. On the bench captures that shows up as the
+    # plane through the 250 mm holdout: 0.50 mm over the rows every fitted
+    # capture traced, 0.97 mm over all of them.
+    support = [max(span[0] for span in supports.values()),
+               min(span[1] for span in supports.values())]
+    residuals = observed - design.dot(coefficients)
+    return {
+        'order': int(order),
+        'samples': len(samples),
+        'captures': len(supports),
+        'distances': sorted(set(distances)),
+        'along_centre': centre,
+        'along_scale': scale,
+        'along_min': float(min(alongs)),
+        'along_max': float(max(alongs)),
+        'along_support': [float(value) for value in support],
+        'coefficients': [float(value) for value in coefficients],
+        'residual_rms_columns': float(np.sqrt(np.mean(residuals ** 2))),
+        'residual_max_columns': float(np.max(np.abs(residuals))),
+        'condition': condition,
+    }, None
+
+
+
+def shape_at(fit, along):
+    """Where this line sits at `along` for a target at infinite distance."""
+    t = (float(along) - fit['along_centre']) / fit['along_scale']
+    total = fit['coefficients'][0]
+    for power, coefficient in enumerate(fit['coefficients'][2:], start=1):
+        total += coefficient * t ** power
+    return total
+
+
+def predict_across(fit, distance, along):
+    """Where the line is expected at `distance`, at `along`."""
+    return fit['coefficients'][1] / float(distance) + shape_at(fit, along)
+
+
+def depth_at(fit, along, across, range_mm):
+    """The distance one traced position inverts to, or (None, reason).
+
+    The reasons are the gaps in the output, and each is a statement about the
+    data rather than a fudge: `row-untraced` is the shape term being asked
+    outside the rows it was measured over, `at-asymptote` and
+    `behind-asymptote` are a position no laser plane could produce, and
+    `out-of-range` is a depth the calibration was never fitted near.
+    """
+    if along < fit['along_min'] or along > fit['along_max']:
+        return None, 'row-untraced'
+    denominator = float(across) - shape_at(fit, along)
+    if abs(denominator) < 1e-9:
+        return None, 'at-asymptote'
+    depth = fit['coefficients'][1] / denominator
+    if not math.isfinite(depth) or depth <= 0.0:
+        return None, 'behind-asymptote'
+    low, high = range_mm
+    if depth < low or depth > high:
+        return None, 'out-of-range'
+    return float(depth), None
+
+
+def cross_validate(samples, orders=ROW_ORDERS):
+    """Leave-one-capture-out over the captures that would go into the fit.
+
+    Returns {order: rms_columns or None}. The held-out thing is a *capture* the
+    fit was not shown, at a distance the fit was fitted at: two distances cannot
+    separate the constant from the 1/d term, so the leave-one-distance-out test
+    milestone 4 used is not available to this model, and the only question the
+    training data can answer is whether the shape term generalises to another
+    placement of the same target.
+
+    None for an order means the test could not run - with one capture per
+    distance, leaving one out leaves one distance, and nothing can be fitted
+    through one distance. That is reported rather than papered over: an order
+    chosen without it is an order chosen on the training residual alone.
+    """
+    by_capture = {}
+    for sample in samples:
+        by_capture.setdefault(sample[4], []).append(sample)
+    if len(by_capture) < 2:
+        return dict((order, None) for order in orders)
+    scores = {}
+    for order in orders:
+        errors = []
+        for source in sorted(by_capture):
+            held = by_capture[source]
+            rest = [sample for name in sorted(by_capture) if name != source
+                    for sample in by_capture[name]]
+            fit, _problem = fit_line(rest, order)
+            if fit is None:
+                errors = None
+                break
+            errors.extend(predict_across(fit, sample[1], sample[2]) - sample[3]
+                          for sample in held)
+        scores[order] = (float(np.sqrt(np.mean(np.square(errors))))
+                         if errors else None)
+    return scores
+
+
+def choose_order(scores):
+    """The order with the best cross-validated residual, lowest on a tie.
+
+    A tie is not two numbers printed to the same decimals: once the shape term
+    is right, every order above it leaves the same residual down to float noise,
+    and picking the last of those is picking a model for the noise it did not
+    need. See ORDER_TIE_TOLERANCE_COLUMNS.
+    """
+    scored = [(value, order) for order, value in scores.items()
+              if value is not None]
+    if not scored:
+        return min(ROW_ORDERS), False
+    best = min(value for value, _order in scored)
+    return (min(order for value, order in scored
+                if value <= best + ORDER_TIE_TOLERANCE_COLUMNS), True)
+
+
+def load_intrinsics(path):
+    """The factory depth intrinsics out of a `pika_calibration.py` manifest.
+
+    Property 4027 is the depth intrinsics blob; its `decoded` block already
+    carries the pinhole parameters the reader parsed out of it, so this reads
+    those rather than re-parsing the blob. The manifest's own provenance (when
+    it was taken, the blob's hash) is kept, because a calibration file that
+    says "fx = 657" without saying which device and which read said it cannot
+    be checked later.
+
+    Raises rather than returning None: an explicit `--intrinsics` that does not
+    contain the intrinsics is a wrong path or a wrong manifest, and a
+    reconstruction that quietly drops the intrinsics the user asked for would
+    emit a depth map whose XYZ is silently missing.
+    """
+    with open(path) as handle:
+        manifest = json.load(handle)
+    for prop in manifest.get('properties') or []:
+        if prop.get('property') != 4027:
+            continue
+        decoded = prop.get('decoded') or {}
+        intrinsic = decoded.get('depth_intrinsic') or {}
+        needed = ('fx', 'fy', 'cx', 'cy', 'width', 'height')
+        if not all(_finite(intrinsic.get(key)) for key in needed):
+            raise ValueError('%s: property 4027 decoded without a complete '
+                             'depth_intrinsic' % path)
+        return {
+            key: float(intrinsic[key]) for key in needed
+        } | {
+            'source': path,
+            'taken_utc': manifest.get('taken_utc'),
+            'blob_sha256': prop.get('sha256'),
+            'warnings': list(decoded.get('warnings') or []),
+            'caveat': INTRINSIC_CAVEAT,
+        }
+    raise ValueError('%s: no property 4027 in this manifest, so there are no '
+                     'depth intrinsics to read from it' % path)
+
+
+def frame_size(summary):
+    """The frame a scene summary was traced in, or None if it does not say.
+
+    The frame size is what the intrinsics are stated against, so it travels with
+    the summary rather than being looked up again at the point of use.
+    """
+    width, height = summary.get('width'), summary.get('height')
+    if not width or not height:
+        return None
+    return int(width), int(height)
+
+
+def check_intrinsics(intrinsics, width, height):
+    """Why these intrinsics do not describe this frame, as a list of strings.
+
+    The factory blob carries the frame size it was read at. Intrinsics for a
+    different frame size are not the same camera: cx and cy are measured from a
+    corner, so applying them to a frame of another size shifts the principal
+    point by half the difference.
+    """
+    problems = []
+    if not intrinsics:
+        return ['no intrinsics: XYZ cannot be computed']
+    if (int(intrinsics['width']), int(intrinsics['height'])) != (int(width),
+                                                                 int(height)):
+        problems.append('the intrinsics were read at %dx%d and this recording '
+                        'is %dx%d' % (int(intrinsics['width']),
+                                      int(intrinsics['height']),
+                                      int(width), int(height)))
+    for key in ('fx', 'fy'):
+        if intrinsics[key] <= 0.0:
+            problems.append('%s is %.6g, which is not a focal length'
+                            % (key, intrinsics[key]))
+    return problems
+
+
+def to_xyz(intrinsics, axis, along, across, depth):
+    """A reconstructed position, in millimetres in the depth camera's frame.
+
+    The axis matters and is not cosmetic: `along` is a row for lines running
+    top to bottom and a column for lines running left to right, and swapping
+    fx/fy and cx/cy against it puts a 1.08 pixel-per-millimetre horizontal scale
+    on the vertical axis.
+    """
+    row, column = (along, across) if axis == 'vertical' else (across, along)
+    x = (float(column) - intrinsics['cx']) * depth / intrinsics['fx']
+    y = (float(row) - intrinsics['cy']) * depth / intrinsics['fy']
+    return x, y, depth
+
+
+def plane_fit(points):
+    """How flat a set of reconstructed points is, in millimetres.
+
+    A flat target at a known distance is the one thing in this dataset that can
+    be checked without a second instrument and without the tape: whatever the
+    distance, the points of one plane have to lie on one plane. The residual of
+    the best-fit plane is the internal consistency of the reconstruction - it
+    says nothing about whether the plane is at 250 mm, and that is exactly why
+    it is worth reporting next to the distance error: the two can fail in
+    opposite directions.
+    """
+    if len(points) < 3:
+        return None
+    if any('x_mm' not in point for point in points):
+        # Without the intrinsics there is no lateral coordinate, and a plane
+        # through pixel positions says nothing about the scene.
+        return None
+    xyz = np.array([[point['x_mm'], point['y_mm'], point['z_mm']]
+                    for point in points], dtype=float)
+    centre = xyz.mean(axis=0)
+    _singular, values, rotation = np.linalg.svd(xyz - centre, full_matrices=0)
+    normal = rotation.T[:, -1]
+    offsets = (xyz - centre).dot(normal)
+    tilt = math.degrees(math.acos(min(1.0, abs(float(normal[2])))))
+    return {
+        'normal': [float(value) for value in normal],
+        'tilt_from_viewing_deg': tilt,
+        'z_range_mm': float(xyz[:, 2].max() - xyz[:, 2].min()),
+        'offset_mm': float(centre.dot(normal)),
+        'rms_mm': float(np.sqrt(np.mean(offsets ** 2))),
+        'max_mm': float(np.max(np.abs(offsets))),
+        'points': len(points),
+    }
+
+
+
+def supported_range(calibration):
+    """The distances this calibration will answer for, in millimetres.
+
+    The fitted distances, widened by RANGE_SLACK. Widening rather than using
+    the exact endpoints is because the endpoints are where the samples are, not
+    where the fit stops being the same curve, and a target a little outside the
+    calibrated range gets a number that is then trusted.
+    """
+    distances = sorted({sample['distance_mm']
+                        for sample in calibration.get('sources') or []})
+    if not distances:
+        return None
+    low, high = distances[0], distances[-1]
+    if high <= low:
+        return None
+    pad = (high - low) * (RANGE_SLACK - 1.0)
+    return (max(1.0, low - pad), high + pad)
+
+
+def reconstruct(summary, calibration, distance_mm=None):
+    """One scene summary's traced positions, put through a calibration.
+
+    Returns {'status', 'points', 'rejected', 'counts', 'problems'}. A whole
+    scene is refused, rather than reconstructed point by point, when the scene
+    is not the kind of scene the calibration was fitted on: a different line
+    axis means `along` and `across` are each other, different device settings
+    mean the two runs are not one experiment, and a different set of traced
+    identities means the ranks have moved - a line that drops out of the trace
+    shifts every identity after it, so line-1 of this scene is not line-1 of
+    the calibration, and there is no per-sample test that finds that.
+
+    `distance_mm` is the tape reading for this scene, when there is one. It is
+    not used to reconstruct anything; it is what the per-point error is measured
+    against.
+    """
+    lines = _lines_by_identity(calibration)
+    problems = []
+    if not lines:
+        return {'status': 'not-fitted', 'points': [], 'rejected': [],
+                'counts': {},
+                'problems': ['the calibration has no fitted line to put a '
+                             'position through']}
+    axis = summary.get('line_axis') or 'horizontal'
+    if axis != calibration.get('axis'):
+        problems.append('this scene traces its lines along %s and the '
+                        'calibration was fitted on %s, so along and across are '
+                        'each other' % (axis, calibration.get('axis')))
+    signature = _settings_signature(summary)
+    if signature != calibration.get('settings_signature'):
+        problems.append('this scene was taken at different device settings '
+                        'than the calibration (%s against %s)'
+                        % (signature or 'unreadable',
+                           calibration.get('settings_signature') or 'unreadable'))
+    traced = sorted('line-%s' % track.get('id')
+                    for track in summary.get('tracks') or [])
+    if traced != sorted(lines):
+        problems.append('this scene traced %s and the calibration was fitted '
+                        'on %s, which is not the same set of ranks'
+                        % (', '.join(traced) or 'nothing',
+                           ', '.join(sorted(lines))))
+    intrinsics = calibration.get('intrinsics')
+    size = frame_size(summary)
+    if intrinsics and size:
+        problems.extend(check_intrinsics(intrinsics, *size))
+    if problems:
+        return {'status': 'refused', 'points': [], 'rejected': [],
+                'counts': {}, 'problems': problems}
+    limits = supported_range(calibration)
+    points, rejected = [], []
+    for identity, distance, along, across, source in line_samples(summary):
+        fit = lines.get(identity)
+        if fit is None:
+            rejected.append({'identity': identity, 'along': along,
+                             'across': across, 'reason': 'unknown-line'})
+            continue
+        depth, reason = depth_at(fit, along, across, limits)
+        if depth is None:
+            rejected.append({'identity': identity, 'along': along,
+                             'across': across, 'reason': reason})
+            continue
+        support = fit.get('along_support')
+        point = {
+            'identity': identity,
+            'along': along,
+            'across': across,
+            'row': along if axis == 'vertical' else across,
+            'column': across if axis == 'vertical' else along,
+            'depth_mm': depth,
+            'within_row_support': (not support) or bool(
+                support[0] <= along <= support[1]),
+            'source': source,
+        }
+        if intrinsics:
+            x, y, z = to_xyz(intrinsics, axis, along, across, depth)
+            point.update({'x_mm': x, 'y_mm': y, 'z_mm': z})
+        if distance_mm is not None:
+            point['distance_error_mm'] = depth - float(distance_mm)
+        points.append(point)
+    return {'status': 'reconstructed' if points else 'no-points',
+            'points': points, 'rejected': rejected,
+            'counts': count_rejections(rejected), 'problems': []}
+
+
+
+def _lines_by_identity(calibration):
+    return dict((line['identity'], line)
+                for line in calibration.get('lines') or [])
+
+
+def count_rejections(rejected):
+    """Why each position was left out of the map, counted by reason.
+
+    The reasons are reported rather than the count alone because they mean
+    different things: `row-untraced` says the tracer stopped short of the row,
+    `out-of-range` says the target is not where the calibration was fitted, and
+    `behind-asymptote` says the position is not one the device can produce.
+    """
+    counts = {}
+    for entry in rejected:
+        counts[entry['reason']] = counts.get(entry['reason'], 0) + 1
+    return counts
+
+
+def point_stats(points):
+    """The depth numbers of one line's points, as far as they go."""
+    depths = [point['depth_mm'] for point in points]
+    if not depths:
+        return None
+    out = {
+        'points': len(depths),
+        'median_depth_mm': float(statistics.median(depths)),
+        'mean_depth_mm': float(statistics.mean(depths)),
+        'min_depth_mm': float(min(depths)),
+        'max_depth_mm': float(max(depths)),
+    }
+    if len(depths) > 1:
+        out['stdev_depth_mm'] = float(statistics.stdev(depths))
+    errors = [point['distance_error_mm'] for point in points
+              if point.get('distance_error_mm') is not None]
+    if errors:
+        out['median_error_mm'] = float(statistics.median(errors))
+        out['mean_error_mm'] = float(statistics.mean(errors))
+        out['max_abs_error_mm'] = float(max(abs(error) for error in errors))
+    return out
+
+
+def score_holdout(calibration, summaries, tolerance):
+    """How a calibration does on captures it was never fitted on.
+
+    One entry per held-out capture: the depth numbers per line, the plane-fit
+    consistency of the whole capture, and the distance error against the tape.
+    The two are reported side by side on purpose. A reconstruction can be flat
+    and wrong, which is a shape that is right at a distance nobody asked for;
+    it can also be centred on the tape and bumpy, which is a distance that is
+    right and a surface that is not. Only the pair of them says which of the
+    two the bench produced.
+    """
+    captures = []
+    for summary in summaries:
+        distance = _usable_distance(summary.get('distance_mm'))
+        result = reconstruct(summary, calibration, distance_mm=distance)
+        entry = {
+            'capture': str(summary.get('recording') or '?'),
+            'distance_mm': distance,
+            'status': result['status'],
+            'problems': result['problems'],
+            'points': len(result['points']),
+            'rejected': result['counts'],
+        }
+        if result['status'] == 'reconstructed':
+            by_line = {}
+            for point in result['points']:
+                by_line.setdefault(point['identity'], []).append(point)
+            entry['lines'] = [dict([('identity', identity)]
+                                   + sorted(point_stats(group).items()))
+                              for identity, group in sorted(by_line.items())]
+            entry['plane_fit'] = plane_fit(result['points'])
+            entry['plane_fit_within_row_support'] = plane_fit(
+                [point for point in result['points']
+                 if point.get('within_row_support')])
+            errors = [abs(point['distance_error_mm'])
+                      for point in result['points']
+                      if point.get('distance_error_mm') is not None]
+            entry['error_rms_mm'] = (float(np.sqrt(np.mean(np.square(errors))))
+                                     if errors else None)
+            entry['within_tolerance'] = (
+                sum(1 for error in errors if error <= tolerance) / len(errors)
+                if errors and tolerance is not None else None)
+        captures.append(entry)
+    return {'captures': captures,
+            'tolerance_mm': tolerance,
+            'accept_fraction': ACCEPT_FRACTION,
+            'status': holdout_status(captures, tolerance)}
+
+
+def holdout_status(captures, tolerance):
+    """The verdict on a holdout, or why there is no verdict to give.
+
+    'no-holdout' when nothing was held out. 'refused' when the held-out capture
+    was not the kind of capture this calibration can be asked about. 'scored'
+    when it was reconstructed and no tolerance was fixed to judge it against -
+    a number without a threshold is not a validation, and this is the status
+    milestone 4 learned not to leave the shell as a success. 'validated' only
+    when every line of every held-out capture came back with its median inside
+    the tolerance and at least ACCEPT_FRACTION of the accepted points did too.
+    'holdout-failed' for everything else, including a holdout that produced no
+    point at all: a calibration that cannot place the target has not
+    reconstructed it.
+    """
+    if not captures:
+        return 'no-holdout'
+    if any(entry['status'] == 'refused' for entry in captures):
+        return 'refused'
+    scored = [entry for entry in captures if entry['status'] == 'reconstructed']
+    if not scored:
+        return 'holdout-failed'
+    if tolerance is None:
+        return 'scored'
+    for entry in scored:
+        if not entry.get('lines'):
+            return 'holdout-failed'
+        for line in entry['lines']:
+            error = line.get('median_error_mm')
+            if error is None or abs(error) > tolerance:
+                return 'holdout-failed'
+        fraction = entry.get('within_tolerance')
+        if fraction is None or fraction < ACCEPT_FRACTION:
+            return 'holdout-failed'
+    return 'validated'
+
+
+
+def split_by_distance(summaries, holdout_mm):
+    """(training, holdout) captures, split on the tape distance.
+
+    The split is on the distance and not on the capture, because the thing being
+    tested is whether a calibration knows a distance it was not fitted at. Two
+    repeats of one distance are not a holdout of that distance: they are a
+    repeatability test, and they are what the model order is chosen on instead.
+    """
+    wanted = set()
+    for value in holdout_mm or []:
+        distance = _usable_distance(value)
+        if distance is not None:
+            wanted.add(distance)
+    training, holdout = [], []
+    for summary in summaries:
+        distance = _usable_distance(summary.get('distance_mm'))
+        (holdout if distance in wanted else training).append(summary)
+    return training, holdout
+
+
+def build_calibration(summaries, holdout_mm=None, max_error_mm=None,
+                      order=None, intrinsics=None):
+    """Fit the geometry of every traced line, and say what it is worth.
+
+    Returns a calibration dict. It carries the coefficients, the along-centre
+    and along-scale they are stated against, the settings signature and axis
+    they are valid for, the distances they were fitted across, the provenance of
+    the intrinsics if any were given, and the holdout score. A calibration file
+    that leaves any of those out can still be evaluated by a reader who was in
+    the room when it was written, and cannot be evaluated by anyone else.
+    """
+    tolerance = _usable_tolerance(max_error_mm)
+    measured = [summary for summary in summaries
+                if _usable_distance(summary.get('distance_mm')) is not None]
+    problems = []
+    if not measured:
+        problems.append('none of these captures carries a tape distance, and '
+                        'a depth calibration is a line through distances')
+    axes = sorted({summary.get('line_axis') or 'horizontal'
+                   for summary in measured})
+    if len(axes) > 1:
+        problems.append('these captures trace their lines along %s, and one '
+                        'calibration cannot be stated in two axes at once'
+                        % ', '.join(axes))
+    signatures = sorted({_settings_signature(summary) or '?'
+                         for summary in measured})
+    if len(signatures) > 1:
+        problems.append('these captures were taken at different device settings '
+                        '(%s), so their lines are not the same lines'
+                        % ', '.join(signatures))
+    if intrinsics:
+        # The intrinsics are stated against a frame size, and cx/cy are measured
+        # from a corner: put them on a frame of another size and the principal
+        # point lands half the difference away from where it is, which is a
+        # lateral scale error no later reading of the file can undo.
+        for size in sorted({size for size in
+                            (frame_size(summary) for summary in measured)
+                            if size}):
+            problems.extend(check_intrinsics(intrinsics, *size))
+    training, holdout = split_by_distance(measured, holdout_mm)
+    if not training:
+        problems.append('every capture asked for is held out, so there is '
+                        'nothing left to fit')
+    calibration = {
+        'tool': 'pika_depth.py',
+        'model': MODEL,
+        'axis': axes[0] if len(axes) == 1 else None,
+        'settings_signature': signatures[0] if len(signatures) == 1 else None,
+        'max_error_mm': tolerance,
+        'accept_fraction': ACCEPT_FRACTION,
+        'intrinsics': intrinsics,
+        'sources': [{'capture': str(summary.get('recording') or '?'),
+                     'distance_mm': _usable_distance(summary.get('distance_mm')),
+                     'samples': len(line_samples(summary))}
+                    for summary in training],
+        'lines': [],
+        'refused_lines': [],
+        'problems': problems,
+    }
+    if problems:
+        calibration['status'] = 'refused'
+        return calibration
+    by_identity = {}
+    for summary in training:
+        for sample in line_samples(summary):
+            by_identity.setdefault(sample[0], []).append(sample)
+    orders = {}
+    for identity in sorted(by_identity):
+        samples = by_identity[identity]
+        scores = cross_validate(samples)
+        if order:
+            # An order the caller fixed is not an order the data chose. The
+            # leave-one-capture-out numbers are still reported underneath it, so
+            # a reader can see what the fixed order cost rather than being told
+            # the choice was validated.
+            chosen, cross_validated = order, False
+        else:
+            chosen, cross_validated = choose_order(scores)
+        orders[identity] = {'chosen': chosen,
+                            'cross_validated': cross_validated,
+                            'fixed_by_option': bool(order),
+                            'leave_one_capture_out_rms_columns':
+                                dict((str(key), value)
+                                    for key, value in sorted(scores.items()))}
+        fit, problem = fit_line(samples, chosen)
+        if fit is None:
+            calibration['refused_lines'].append({'identity': identity,
+                                                 'reason': problem})
+            continue
+        fit['identity'] = identity
+        calibration['lines'].append(fit)
+    calibration['orders'] = orders
+    if not calibration['lines']:
+        calibration['status'] = 'not-fitted'
+        calibration['holdout'] = score_holdout(calibration, holdout, tolerance)
+        return calibration
+    distances = sorted({sample['distance_mm'] for sample in
+                        calibration['sources']})
+    calibration['fitted_range_mm'] = [distances[0], distances[-1]]
+    calibration['supported_range_mm'] = list(supported_range(calibration))
+    if intrinsics:
+        for line in calibration['lines']:
+            # What the fit says about the laser plane, if the intrinsics are
+            # believed: B is f * x0, so B / fx is the plane's offset from the
+            # depth frame's z axis. The angle the plane makes with that axis is
+            # the other half of the triangulation and is not computed here: the
+            # calibration manifest carries the RGB-to-depth transform, not the
+            # camera-to-projector baseline this geometry would need.
+            line['plane_offset_mm'] = line['coefficients'][1] / intrinsics['fx']
+    calibration['holdout'] = score_holdout(calibration, holdout, tolerance)
+    calibration['status'] = calibration['holdout']['status']
+    return calibration
+
+
+def load_calibration(path):
+    """A calibration written by a previous run, or an honest failure.
+
+    A calibration file with no lines in it is not a calibration; it is the
+    record of a run that refused, and reconstructing from it would produce an
+    empty map that looks like a result.
+    """
+    with open(path) as handle:
+        calibration = json.load(handle)
+    if 'lines' not in calibration:
+        raise ValueError('%s: not a depth calibration written by pika_depth.py '
+                         '(no "lines" in it)' % path)
+    return calibration
+
+
+def write_points_csv(path, points):
+    """One row per reconstructed point.
+
+    The rejected positions are not written: a CSV of a depth map is a list of
+    depths, and a row that says "no depth here" is a hole every reader of it
+    has to know how to skip. The reasons are in the report instead.
+    """
+    columns = ('identity', 'row', 'column', 'along', 'across', 'depth_mm',
+               'x_mm', 'y_mm', 'z_mm', 'distance_error_mm',
+               'within_row_support', 'source')
+    with open(path, 'w') as handle:
+        handle.write(','.join(columns) + '\n')
+        for point in points:
+            fields = []
+            for column in columns:
+                value = point.get(column)
+                if value is None:
+                    # No XYZ, or no tape reading to measure an error against:
+                    # an empty field, not a zero that reads as a measurement.
+                    fields.append('')
+                elif isinstance(value, bool):
+                    fields.append('1' if value else '0')
+                elif isinstance(value, str):
+                    fields.append(value)
+                else:
+                    fields.append('%.4f' % value)
+            handle.write(','.join(fields) + '\n')
+
+
+def write_points_ply(path, points, comments=()):
+    """An ASCII PLY of the reconstructed points, in millimetres.
+
+    ASCII rather than binary so the file can be read by eye and diffed, and
+    because a few thousand points is not a file that needs to be small. The
+    units go in the header: a PLY whose coordinates carry no unit is a point
+    cloud that is 1000x whatever the next reader assumes.
+    """
+    if not points:
+        raise ValueError('a PLY of no points is a file that says nothing')
+    if any('x_mm' not in point for point in points):
+        raise ValueError('these points have no XYZ: no intrinsics were given, '
+                         'and inventing a focal length to place them laterally '
+                         'is how a depth map gets a scale nobody measured')
+    with open(path, 'w') as handle:
+        handle.write('ply\nformat ascii 1.0\n')
+        handle.write('comment units millimetres, depth camera frame\n')
+        for comment in comments:
+            handle.write('comment %s\n' % comment)
+        handle.write('element vertex %d\n' % len(points))
+        handle.write('property float x\nproperty float y\nproperty float z\n')
+        handle.write('end_header\n')
+        for point in points:
+            handle.write('%.4f %.4f %.4f\n' % (point['x_mm'], point['y_mm'],
+                                               point['z_mm']))
+
+
+def calibration_exit_code(calibration):
+    """The exit status a `--calibrate` run should leave behind.
+
+    0 only for a calibration whose held-out distance came back as a distance,
+    inside the tolerance fixed before the run. 1 for a run that refused its
+    input, 2 for a run that fitted nothing, and 3 for everything in between:
+    fitted but never judged, judged with no tolerance, or judged and failed.
+    """
+    status = calibration.get('status')
+    if status == 'validated':
+        return 0
+    if status == 'refused':
+        return 1
+    if status in ('not-fitted', 'no-points'):
+        return 2
+    return 3
+
+
+def format_calibration(calibration, log=print):
+    """The calibration report: what was fitted, on what, and what it did."""
+    log('depth calibration: %s' % calibration.get('status'))
+    log('  model: %s' % calibration.get('model'))
+    for problem in calibration.get('problems') or []:
+        log('  REFUSED: %s' % problem)
+    if calibration.get('axis'):
+        log('  lines run along: %s (%s carries the parallax)'
+            % (calibration['axis'],
+               'column' if calibration['axis'] == 'vertical' else 'row'))
+    if calibration.get('fitted_range_mm'):
+        log('  fitted across: %.1f to %.1f mm, answering %.1f to %.1f mm'
+            % tuple(calibration['fitted_range_mm']
+                    + calibration['supported_range_mm']))
+    log('  captures fitted on: %d' % len(calibration.get('sources') or []))
+    for source in calibration.get('sources') or []:
+        log('    %-52s %6.1f mm %6d samples'
+            % (source['capture'], source['distance_mm'], source['samples']))
+    for identity, order in sorted((calibration.get('orders') or {}).items()):
+        log('  %s: shape order %d%s'
+            % (identity, order['chosen'],
+               '' if order['cross_validated'] else
+               (' (fixed by --order)' if order.get('fixed_by_option') else
+                ' (not cross-validated: no repeat to hold out)')))
+        log('      leave-one-capture-out rms, columns: %s'
+            % ', '.join('%s=%s' % (key, 'n/a' if value is None
+                                   else '%.3f' % value)
+                        for key, value in sorted(
+                            order['leave_one_capture_out_rms_columns'].items())))
+    for line in calibration.get('refused_lines') or []:
+        log('  %s: NOT FITTED - %s' % (line['identity'], line['reason']))
+    for line in calibration.get('lines') or []:
+        log('  %s: order %d, %d samples at %s, residual rms %.3f columns '
+            '(max %.3f), conditioned %.3g, B = %.1f%s'
+            % (line['identity'], line['order'], line['samples'],
+               ' '.join('%.0f' % distance for distance in line['distances']),
+               line['residual_rms_columns'], line['residual_max_columns'],
+               line['condition'], line['coefficients'][1],
+               '' if line.get('plane_offset_mm') is None else
+               ', laser plane %+.2f mm off the viewing axis'
+               % line['plane_offset_mm']))
+        support = line.get('along_support')
+        if support:
+            log('      %s %d..%d, of which %d..%d every fitted capture traced'
+                % ('rows' if calibration.get('axis') == 'vertical' else 'cols',
+                   line['along_min'], line['along_max'],
+                   support[0], support[1]))
+    intrinsics = calibration.get('intrinsics')
+    if intrinsics:
+        log('  intrinsics: fx %.4f fy %.4f cx %.4f cy %.4f at %dx%d, from %s '
+            '(%s)' % (intrinsics['fx'], intrinsics['fy'], intrinsics['cx'],
+                      intrinsics['cy'], int(intrinsics['width']),
+                      int(intrinsics['height']), intrinsics['source'],
+                      intrinsics.get('taken_utc') or 'date unknown'))
+        log('  caveat: %s' % intrinsics['caveat'])
+    else:
+        log('  intrinsics: none - depth only, no XYZ')
+    holdout = calibration.get('holdout') or {}
+    for entry in holdout.get('captures') or []:
+        log('  holdout %s: %6.1f mm - %s'
+            % (entry['capture'], entry['distance_mm'] or 0.0, entry['status']))
+        for problem in entry.get('problems') or []:
+            log('    refused: %s' % problem)
+        if entry.get('rejected'):
+            log('    rejected: %s'
+                % ', '.join('%s=%d' % item
+                            for item in sorted(entry['rejected'].items())))
+        for line in entry.get('lines') or []:
+            log('    %s: %4d points, median %.2f mm, error %+.2f mm, spread '
+                '%.2f mm' % (line['identity'], line['points'],
+                             line['median_depth_mm'],
+                             line.get('median_error_mm') or 0.0,
+                             line.get('stdev_depth_mm') or 0.0))
+        fit = entry.get('plane_fit')
+        if fit:
+            log('    one plane through them: rms %.3f mm, max %.3f mm; that '
+                'plane is tilted %.2f deg from perpendicular to the viewing '
+                'direction, so its depth varies by %.2f mm across these points '
+                'and the tape measures one point of it'
+                % (fit['rms_mm'], fit['max_mm'], fit['tilt_from_viewing_deg'],
+                   fit['z_range_mm']))
+            inside = entry.get('plane_fit_within_row_support')
+            if inside and inside['points'] != fit['points']:
+                log('      over the %d points on rows every fitted capture '
+                    'traced: rms %.3f mm, max %.3f mm'
+                    % (inside['points'], inside['rms_mm'], inside['max_mm']))
+        else:
+            log('    one plane through them: needs --intrinsics to give the '
+                'points a lateral coordinate')
+        if entry.get('within_tolerance') is not None:
+            log('    within %.1f mm: %.1f%% of %d points (needs %.0f%%)'
+                % (holdout.get('tolerance_mm') or 0.0,
+                   100.0 * entry['within_tolerance'], entry['points'],
+                   100.0 * holdout.get('accept_fraction', ACCEPT_FRACTION)))
+    return calibration_exit_code(calibration)
+
+
+def format_reconstruction(result, calibration, log=print):
+    """What one capture came back as, and why the rest did not."""
+    log('reconstruction: %s' % result['status'])
+    for problem in result['problems']:
+        log('  REFUSED: %s' % problem)
+    points = result['points']
+    if not points:
+        return 2
+    by_line = {}
+    for point in points:
+        by_line.setdefault(point['identity'], []).append(point)
+    log('  %d points on %d lines' % (len(points), len(by_line)))
+    for identity, group in sorted(by_line.items()):
+        stats = point_stats(group)
+        log('    %s: %4d points, median %.2f mm, spread %.2f mm, range %.2f '
+            'to %.2f mm' % (identity, stats['points'], stats['median_depth_mm'],
+                            stats.get('stdev_depth_mm') or 0.0,
+                            stats['min_depth_mm'], stats['max_depth_mm']))
+    for reason, count in sorted(result['counts'].items()):
+        log('  left out: %d %s' % (count, reason))
+    fit = plane_fit(points)
+    if fit:
+        log('  one plane through them: rms %.3f mm, max %.3f mm, tilted %.2f '
+            'deg from perpendicular to the viewing direction'
+            % (fit['rms_mm'], fit['max_mm'], fit['tilt_from_viewing_deg']))
+    if not calibration.get('intrinsics'):
+        log('  no XYZ: no intrinsics in the calibration')
+    return 0
+
+
+def summaries_for(paths, control=None, min_signal=None, min_prominence=None):
+    """Scene summaries out of scene.json files, recording directories, or both.
+
+    A recording directory with a `scene.json` in it is read, not re-measured:
+    the tracer has already decided where its lines are, and re-measuring the
+    same frames here is a second chance to disagree with that decision for no
+    measurement gained. A directory without one is measured here, so a capture
+    taken by `pika_collect_distance.py` can be reconstructed without a separate
+    `pika_scene.py` pass first.
+
+    The thresholds are only passed on when given. `analyze` has its own defaults
+    and passing None over one of them replaces the default with nothing: the
+    prominence threshold in particular is a number the tracer compares against,
+    and `None` there is a TypeError, not an auto.
+    """
+    options = {}
+    if min_signal is not None:
+        options['min_signal'] = min_signal
+    if min_prominence is not None:
+        options['min_prominence'] = min_prominence
+    summaries = []
+    for path in paths:
+        if not os.path.isdir(path):
+            summaries.append(load_summary(path))
+            continue
+        measured = os.path.join(path, 'scene.json')
+        if options or control or not os.path.exists(measured):
+            summaries.append(analyze(load_recording(path), control=control,
+                                     **options))
+        else:
+            summaries.append(load_summary(measured))
+    return summaries
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description='Reconstruct sparse metric depth from the traced laser '
+                    'lines of a controlled Pika scene.')
+    ap.add_argument('target', nargs='?',
+                    help='a scene.json or recording directory to reconstruct')
+    ap.add_argument('--calibrate', nargs='*', metavar='CAPTURE', default=None,
+                    help='captures (scene.json or recording directory) to fit '
+                         'the depth model on; their distances come from their '
+                         '"distance_mm"')
+    ap.add_argument('--calibration',
+                    help='a depth_calibration.json to reconstruct with')
+    ap.add_argument('--write', help='where to write the calibration')
+    ap.add_argument('--out', help='where to write the reconstructed points')
+    ap.add_argument('--holdout-mm', nargs='*', type=float, default=[],
+                    help='distances to hold out of the fit and score against')
+    ap.add_argument('--max-error-mm', type=float,
+                    help='the tolerance the holdout is judged against; without '
+                         'it the holdout is scored and not validated')
+    ap.add_argument('--order', type=int,
+                    help='force the shape-term order instead of choosing it by '
+                         'cross-validation; a debugging escape, not a setting')
+    ap.add_argument('--distance-mm', type=float,
+                    help='the tape distance of the target, to score a '
+                         'reconstruction against')
+    ap.add_argument('--intrinsics',
+                    help='a pika_calibration.py manifest to read the depth '
+                         'intrinsics (property 4027) from')
+    ap.add_argument('--control', help='a gates-closed recording of the same '
+                                      'scene, for reconstructing from a '
+                                      'recording directory')
+    ap.add_argument('--min-signal', type=float)
+    ap.add_argument('--min-prominence', type=float)
+    ap.add_argument('--json', action='store_true',
+                    help='print the whole result as JSON instead of a report')
+    args = ap.parse_args(argv)
+    if args.calibrate is not None:
+        return calibrate_main(args)
+    if not args.target or not args.calibration:
+        ap.error('reconstructing needs a target and a --calibration; '
+                 'calibrating needs --calibrate')
+    return reconstruct_main(args)
+
+
+def calibrate_main(args):
+    try:
+        intrinsics = (load_intrinsics(args.intrinsics)
+                      if args.intrinsics else None)
+        summaries = summaries_for(args.calibrate, control=args.control,
+                                  min_signal=args.min_signal,
+                                  min_prominence=args.min_prominence)
+    except (OSError, ValueError) as error:
+        sys.stderr.write('pika_depth.py: %s\n' % error)
+        return 1
+    calibration = build_calibration(summaries, holdout_mm=args.holdout_mm,
+                                    max_error_mm=args.max_error_mm,
+                                    order=args.order, intrinsics=intrinsics)
+    if args.write:
+        with open(args.write, 'w') as handle:
+            json.dump(calibration, handle, indent=2, sort_keys=True)
+            handle.write('\n')
+    if args.json:
+        print(json.dumps(calibration, indent=2, sort_keys=True))
+        return calibration_exit_code(calibration)
+    return format_calibration(calibration)
+
+
+def reconstruct_main(args):
+    try:
+        calibration = load_calibration(args.calibration)
+        summaries = summaries_for([args.target], control=args.control,
+                                  min_signal=args.min_signal,
+                                  min_prominence=args.min_prominence)
+    except (OSError, ValueError) as error:
+        sys.stderr.write('pika_depth.py: %s\n' % error)
+        return 1
+    summary = summaries[0]
+    distance = (args.distance_mm if args.distance_mm is not None
+                else summary.get('distance_mm'))
+    result = reconstruct(summary, calibration, distance_mm=distance)
+    if args.out:
+        if not os.path.isdir(args.out):
+            os.makedirs(args.out)
+        report = dict(result)
+        report['calibration'] = {
+            'path': args.calibration,
+            'status': calibration.get('status'),
+            'model': calibration.get('model'),
+            'fitted_range_mm': calibration.get('fitted_range_mm'),
+            'intrinsics': calibration.get('intrinsics'),
+        }
+        with open(os.path.join(args.out, REPORT_NAME), 'w') as handle:
+            json.dump(report, handle, indent=2, sort_keys=True)
+            handle.write('\n')
+        if result['points']:
+            write_points_csv(os.path.join(args.out, POINTS_CSV),
+                             result['points'])
+            if calibration.get('intrinsics'):
+                write_points_ply(
+                    os.path.join(args.out, POINTS_PLY), result['points'],
+                    comments=['calibration %s' % args.calibration,
+                              'XYZ provisional: %s' % INTRINSIC_CAVEAT])
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result['points'] else 2
+    return format_reconstruction(result, calibration)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+
+
+
