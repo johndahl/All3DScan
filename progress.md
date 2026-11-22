@@ -7,15 +7,22 @@ Status as of 2026-11-22: **milestone 1 is done. Milestone 2 has been run on the
 bench and is qualified except for one case (pulling the cable mid-stream), which
 needs a hand on the cable. Milestone 3's offline half is done — framing, replay,
 the axis, the tracer, control subtraction, and a distance fit that now reports
-its own validity. What is left of milestone 3, and all of milestone 4's metric
-half, is one bench session: captures at several measured distances.** The unit is
-on the bus at port `2-1` (`2bc5:0c0b`, bus 002 device 011) and was left in
+its own validity, and that fit has been run on a real sweep: `captures/m4`, four
+measured distances, the held-out 250 mm recovered to 3.17 mm against a 10 mm
+tolerance. What is left of milestone 4's metric half is the error bar under that
+number — two repeats never captured, and a sweep taken by the tool itself rather
+than measured again from frames already on disk.** The unit is on the bus at port
+`2-1` (`2bc5:0c0b`, bus 002 device 011) and was left in
 `Laser Lines Scan` with every emitter gate at 0 and exposure at the device
 default.
 
-Nothing in this file is a validated distance. Every capture on this bench is at
-one distance — 200 mm — so no fit has ever been scored against a distance it had
-not seen, and the tool now says so instead of printing slopes and exiting 0.
+The one distance claim in this file is `captures/m4`: a flat target at 150, 200,
+250 and 298 mm, the 250 mm held out of the fit and recovered to 3.17 mm worst,
+against a tolerance of 10 mm fixed before the sweep started. It carries an error
+bar of 1.0 mm at 150 and 200 mm — the widest gap between a placement and its
+back-to-back repeat — and no bar at all at 250 and 300 mm, whose repeats were
+never captured. Every other capture on this bench is at one distance, 200 mm, and
+the fit says so instead of printing slopes and exiting 0.
 
 The distinction that matters when reading the rest of this file: a tool that
 exists and a milestone that is *qualified* are not the same thing. Running
@@ -28,8 +35,8 @@ written up under "Milestone 2 acceptance" below.
 | --- | --- |
 | 1 Evidence and baselines | done |
 | 2 Reliable laser-mode session | **run on the bench 2026-11-22**; unplug case not run |
-| 3 Data and timing model | offline half done — framing, replay, axis, tracer, control subtraction, distance-fit code; **bench half run 2026-11-22 at 150/200/250/300 mm (`captures/m4`); the repeats that would put an error bar on it were skipped** |
-| 4 Calibration for reconstruction | 4027 access closed; the fit tool exists, runs on the captures and reports its own validity; **m4 came back validated — the held-out 250 mm recovered to 2.52 mm against a 10 mm tolerance — with no repeatability bar yet** |
+| 3 Data and timing model | offline half done — framing, replay, axis, tracer, control subtraction, distance-fit code; **bench half run 2026-11-22 at 150/200/250/300 mm (`captures/m4`); repeats captured at 150 and 200 mm, missing at 250 and 300** |
+| 4 Calibration for reconstruction | 4027 access closed; the fit tool exists, runs on the captures and reports its own validity; **m4 came back validated — the held-out 250 mm recovered to 3.17 mm against a 10 mm tolerance, with a 1.0 mm repeatability bar at 150 and 200 mm** |
 | 5 Laser depth offline | not started — waiting on milestone 3's bench half |
 | 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
@@ -1000,6 +1007,81 @@ difference worth knowing before reading a session directory: the tool names the
 control `flat-<d>mm-control`, not `flat-<d>mm-off`, and defaults to `--lit
 line-mode-0` (the mode every capture in `captures/` was taken at) rather than
 `line-mode-6`.
+
+## The line that was being counted twice, and the sweep that stopped asking for captures it already had (2026-11-22)
+
+**The six lines at 150 mm were the tracer's fault, not the bench's.** The note
+above said the 150 mm repeat was the one to watch, and it was. `trace_lines`
+joins each band's peaks to the open track nearest that track's last position,
+then opens a new track for every peak no track was handed. A line wide enough to
+report two peaks in one band — a dip across the middle of it — therefore got a
+second track beside the one already following it, and the next band that reported
+a single peak handed it to whichever track was nearer, which was the fresh stub
+rather than the line that had been running for twenty bands. The old half
+starved, both halves fell under the span floor, and the line disappeared.
+`captures/m4/flat-150mm` traced six lines and its repeat `flat-150mm-r2` traced
+seven, from the same seven, every one of them visible in all sixteen frames of
+both. The fit's identity check — the same line at every distance, or the fit is
+refused — was right to refuse a scene whose lines change between distances; the
+scene had not changed, the tracer had. A band position within one `max_jump` of a
+line already being followed is now that line's second shoulder, not a new line.
+
+**The sweep had been treating a measurement as a capture.** A capture costs the
+rig — the target, the clamp, the tape, the emitters — and the measurement of
+frames already on disk costs a second. `capture_one` was both, so a placement the
+measurement refused was a placement that had to be captured again, and the only
+way to look at the fix above was to stand in front of the unit. `frames_on_disk`
+now says which placements have already been paid for, `measure_one` is the half
+that runs without touching the unit, and `needs_bench` keeps the state check and
+the setup checklist off a run that will not run the emitters at all. A resumed
+sweep re-measures what is on disk instead of trusting the counts an earlier
+version of the tracer wrote down — which is what makes the paragraph above
+checkable at all: six lines and seven were the same frames, measured twice.
+
+Three things follow from measuring without capturing, and each was wrong before:
+
+- A placement on disk with no tape reading in the record gets a tape prompt, not
+  a placement prompt. The old words asked someone to put the target down and
+  clamp it, for frames already in the can and a target that has not moved.
+  `flat-200mm-r2` was in exactly that state — frames on disk, no reading — which
+  is why it was `skipped` and out of the fit.
+- A re-measured entry keeps the `captured_at` of the frames it measured. The fit
+  groups captures into repeats by that timestamp, so stamping a re-measure with
+  the current time splits one capture into two readings of itself, and reports
+  the toolchain's error bar for a number that also carries how well the target
+  went back on.
+- Only a placement whose emitters ran in this run counts as taken now. A repeat
+  of a placement captured in an earlier run is not a back-to-back repeat of it,
+  and both the wording and the fit's repeatability label said it was.
+
+**Measured, not simulated.** `pika_collect_distance.py --distances 150 200 250
+300 --holdout-mm 250 --skip-state-check --yes` over `captures/m4`: not one
+`pika_session.py` command was issued, all six placements that have frames came
+back `done` with seven lines each, `flat-150mm-r2` went `rejected → done` and
+`flat-200mm-r2` `skipped → done`, and the fit validated — 7 of 7 held-out points
+at 250 mm came back as a distance, worst **3.17 mm** off the tape against the
+10 mm fixed before the run, with the widest back-to-back repeat gap 1.0 mm. The
+holdout number moved from 2.52 mm to 3.17 mm because the fit is being handed more
+than it was: the 150 mm line that used to be missing, and the 200 mm repeat. Same
+tape, and the wider number is the one that describes the data.
+
+**The run found one small thing.** A sweep driven through a pipe died with an
+`EOFError` traceback once its answers ran out — after writing the record of
+everything it had captured, so the traceback buried the record. The end of the
+input is read as `q` now: the same stop the operator would have typed.
+
+**Still missing.** `flat-250mm-r2` and `flat-300mm-r2` have no frames on disk, so
+those two distances still have no error bar. And the capture half of the sweep —
+the state check, the control run, the lit run — has still never run outside a
+test: every placement in this run already had its frames.
+
+**Tests.** Four more: a line that reports two peaks in one band is still one
+line; a placement the measurement refused is measured again from the frames on
+disk and not taken again; a placement on disk with no reading in the record is
+asked for the number and not for the placement; answers that run out stop the
+sweep where they stopped. The skip test now also checks that a re-measure leaves
+the frames' own timestamp alone. `python3 -m unittest tests.test_python_tools`:
+289 tests, OK (2 skipped, device-dependent).
 
 ## Blockers
 

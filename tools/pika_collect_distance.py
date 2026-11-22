@@ -335,6 +335,21 @@ def first_reading(captured, placement):
     return None
 
 
+def ask_line(ask, prompt):
+    """One answer, with the end of the input read as a request to stop.
+
+    The sweep is usually driven by a person at a keyboard, but it is also driven
+    through a pipe, and a session whose answers run out is a session that is not
+    going to be finished. Reading the end of the input as "q" stops it in the
+    same words the operator would have typed; a traceback over the same event
+    buries the record of what was already captured.
+    """
+    try:
+        return str(ask(prompt)).strip()
+    except EOFError:
+        return 'q'
+
+
 def ask_measured(placement, captured, args, ask, log, taken_now=None):
     """The distance the tape says for one placement, or STOP or SKIP.
 
@@ -393,7 +408,7 @@ def ask_measured(placement, captured, args, ask, log, taken_now=None):
         log('  Type the measured millimetres. An empty line skips this placement; '
             "q stops the sweep.")
     while True:
-        answer = str(ask('  measured mm > ')).strip()
+        answer = ask_line(ask, '  measured mm > ')
         if answer.lower() in ('q', 'quit', 'stop'):
             return STOP
         if answer == '':
@@ -410,10 +425,42 @@ def ask_measured(placement, captured, args, ask, log, taken_now=None):
             return distance
         for problem in problems:
             log('  %s' % problem)
-        again = str(ask('  type it again, or y to take it anyway > ')).strip()
+        again = ask_line(ask, '  type it again, or y to take it anyway > ')
         if again.lower() in ('y', 'yes'):
             log('  taken, with the problem above recorded beside it')
             return distance
+
+
+def ask_tape(placement, args, ask, log):
+    """The tape reading that belongs to a capture already on disk.
+
+    The bench prompt asks for a target to be put down and clamped. This one is
+    already down, already clamped when it was captured, and already in the can;
+    the only thing missing is the number that went with it, so asking for the
+    placement again would send someone back to the rig for a number that is
+    either written down somewhere or gone.
+    """
+    log('  the frames of this placement are already on disk, and the sweep '
+        'record does not say what the tape said for them. Type that reading - '
+        'the target does not move and the emitters do not run. An empty line '
+        'leaves this placement out of the sweep; q stops the sweep.')
+    while True:
+        answer = ask_line(ask, '  tape mm > ')
+        if answer.lower() in ('q', 'quit', 'stop'):
+            return STOP
+        if answer == '':
+            return SKIP
+        distance = parse_distance(answer)
+        if distance is None:
+            log('  %r is not a distance: type a positive, finite number of '
+                'millimetres, like 175 or 174.5' % answer)
+            continue
+        if abs(distance - placement['requested_mm']) > args.tape_tolerance_mm:
+            log('  %g mm is %g mm away from the %g mm this capture was taken '
+                'for; that is recorded as a deviation, not argued about'
+                % (distance, distance - placement['requested_mm'],
+                   placement['requested_mm']))
+        return distance
 
 
 def session_command(args, out_dir, lit):
@@ -701,9 +748,25 @@ def entry_for(manifest, label):
     return None
 
 
+def frames_on_disk(args, label):
+    """Whether one placement's frames are already sitting in the session.
+
+    The frames and the measurement of them are two different purchases: the
+    frames cost the bench - the target, the clamp, the tape, the emitters - and
+    the measurement costs a second. Anything with both a lit run and its control
+    on disk can be measured again without the bench, which is what makes a
+    refusal that came from the tool fixable without going back to the rig.
+    """
+    for directory in (os.path.join(args.session, label),
+                      os.path.join(args.session, label) + '-control'):
+        if not os.path.exists(os.path.join(directory, 'frames.raw')):
+            return False
+    return True
+
+
 def capture_one(args, placement, measured, previous, first_illumination,
                 log, run_fn):
-    """One placement: control, lit run, measurement, and whether it holds up.
+    """One placement: control, lit run, then the measurement of both.
 
     Returns (status, problems, summary, recording, control, illumination). The
     order is not incidental: the control is taken first and the lit run second,
@@ -711,7 +774,7 @@ def capture_one(args, placement, measured, previous, first_illumination,
     scene and then the scene as the emitters left it.
     """
     recording = os.path.join(args.session, placement['label'])
-    control = os.path.join(args.session, placement['label'] + '-control')
+    control = recording + '-control'
     for out_dir, lit in ((control, 'off'), (recording, args.preset)):
         code, out = run_fn(session_command(args, out_dir, lit))
         if code != 0:
@@ -719,6 +782,22 @@ def capture_one(args, placement, measured, previous, first_illumination,
             return ('failed', ['the capture into %s did not complete (exit %d)'
                                % (out_dir, code)], None, recording, control,
                     read_illumination(recording))
+    return measure_one(args, placement, measured, previous, first_illumination,
+                       log, run_fn)
+
+
+def measure_one(args, placement, measured, previous, first_illumination,
+                log, run_fn):
+    """Measure one placement's frames, already on disk, and whether it holds up.
+
+    The measurement is the half that can be redone for free. A placement the
+    measurement refused is therefore not a placement that has to be captured
+    again, and re-measuring everything on disk is what keeps a resumed sweep
+    comparable with itself: the counts the fit checks are the ones the code
+    running now reads, not the ones some earlier version wrote down.
+    """
+    recording = os.path.join(args.session, placement['label'])
+    control = recording + '-control'
     code, out = run_fn(scene_command(recording, control, measured,
                                      placement['label']))
     if code != 0:
@@ -739,6 +818,22 @@ def capture_one(args, placement, measured, previous, first_illumination,
         problems.append(drift)
     return ('done' if not problems else 'rejected'), problems, summary, \
         recording, control, illumination
+
+
+def needs_bench(manifest, args, placement):
+    """Whether one placement still has to be captured rather than measured.
+
+    The state check and the setup checklist are both about the unit: a gate left
+    lit poisons the next control run, and the checklist is what gets the target
+    in front of it. Neither is needed for a placement whose frames are already
+    on disk, and asking for them there is how a re-measure turns into a trip
+    back to the rig.
+    """
+    if args.overwrite:
+        return True
+    if frames_on_disk(args, placement['label']):
+        return False
+    return not done_entry(manifest, placement['label'])
 
 
 def main(argv=None, ask=input, log=print, run_fn=None):
@@ -788,6 +883,10 @@ def main(argv=None, ask=input, log=print, run_fn=None):
         # directory afterwards.
         if done_entry(manifest, placement['label']):
             continue
+        if frames_on_disk(args, placement['label']) and not args.overwrite:
+            # Not an orphan after all: a placement whose frames are on disk is
+            # measured again from them, so the capture is going into the fit.
+            continue
         scene = os.path.join(args.session, placement['label'], 'scene.json')
         if not os.path.exists(scene):
             continue
@@ -828,7 +927,14 @@ def main(argv=None, ask=input, log=print, run_fn=None):
         log('')
         log('nothing was run and nothing was written: --dry-run')
         return 0
-    if not args.skip_state_check:
+    bench_needed = any(needs_bench(manifest, args, placement)
+                       for placement in plan)
+    if not bench_needed:
+        log('')
+        log('every placement of this plan is already captured, so the unit is '
+            'not touched: no state check, no checklist, no emitters. What runs '
+            'is the measurement of the frames already on disk.')
+    if not args.skip_state_check and bench_needed:
         code, out = run_fn([sys.executable, STATE_TOOL, '--quiet'])
         if code != 0:
             log(out)
@@ -841,15 +947,17 @@ def main(argv=None, ask=input, log=print, run_fn=None):
     if not args.yes:
         log('')
         log(SETUP_CHECKLIST)
-        if str(ask('start the sweep? [y/N] > ')).strip().lower() \
-                not in ('y', 'yes'):
+        if ask_line(ask, 'start the sweep? [y/N] > ').lower() not in (
+                'y', 'yes'):
             log('nothing was captured')
             return 1
     captured, previous, first_illumination, stopped = [], None, None, False
     taken_now = set()
     for placement in plan:
         existing = done_entry(manifest, placement['label'])
-        if existing and not args.overwrite:
+        on_disk = frames_on_disk(args, placement['label'])
+        re_measured = bool(on_disk and not args.overwrite)
+        if existing and not on_disk and not args.overwrite:
             log('')
             log('%s already captured at %g mm - not taken again (--overwrite '
                 'would)' % (existing['label'], existing['measured_mm']))
@@ -858,7 +966,26 @@ def main(argv=None, ask=input, log=print, run_fn=None):
             first_illumination = (first_illumination
                                   or existing.get('illumination'))
             continue
-        measured = ask_measured(placement, captured, args, ask, log, taken_now)
+        measured = None
+        if re_measured:
+            # The bench paid for these frames already. Measuring them again is
+            # not taking them again: no target, no clamp, no emitters - and the
+            # counts the fit compares are the ones the code running now reads,
+            # not the ones some earlier version of the tracer wrote down. A
+            # placement the measurement refused is therefore fixable without
+            # going back to the rig.
+            log('')
+            log('%s is already captured in %s: it is measured again from the '
+                'frames on disk, not taken again'
+                % (placement['label'],
+                   os.path.join(args.session, placement['label'])))
+            measured = (entry_for(manifest, placement['label'])
+                        or {}).get('measured_mm')
+            if measured is None:
+                measured = ask_tape(placement, args, ask, log)
+        if measured is None:
+            measured = ask_measured(placement, captured, args, ask, log,
+                                    taken_now)
         if measured is STOP:
             stopped = True
             break
@@ -877,9 +1004,10 @@ def main(argv=None, ask=input, log=print, run_fn=None):
                 record_placement(manifest, placement, 'skipped')
                 save_session(args.session, manifest)
             continue
+        run_one = measure_one if re_measured else capture_one
         status, problems, summary, recording, control, illumination = \
-            capture_one(args, placement, measured, previous, first_illumination,
-                        log, run_fn)
+            run_one(args, placement, measured, previous, first_illumination,
+                    log, run_fn)
         entry = record_placement(manifest, placement, status,
                                  measured_mm=measured, problems=problems,
                                  summary=summary, recording=recording,
@@ -897,7 +1025,13 @@ def main(argv=None, ask=input, log=print, run_fn=None):
             % (placement['label'], measured, entry['tracks'], entry['axis'],
                entry['observations'], entry['pattern_mean'] or 0.0))
         captured.append(entry)
-        taken_now.add(entry['label'])
+        if not re_measured:
+            # Only a placement whose emitters ran in this run counts as taken
+            # now. A repeat of a placement whose frames came off the rig in an
+            # earlier run is not a second reading of one placement, and calling
+            # it one would report the toolchain's error bar for a number that
+            # also carries how well the target went back on.
+            taken_now.add(entry['label'])
         previous = entry
         first_illumination = first_illumination or illumination
     if stopped:

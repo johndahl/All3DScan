@@ -747,7 +747,9 @@ def trace_lines(values, min_signal=DEFAULT_MIN_SIGNAL, band=None,
     the way the profiler finds them; between bands a position is joined to the
     open track nearest to where that track last was, if it is within max_jump.
     Two lines that cross therefore stay two lines, and one line that wanders
-    stays one.
+    stays one. A band that reports the same line twice - a wide line with a
+    dip in the middle of it - does not start a second track either, because
+    the second peak is within max_jump of the track already following it.
     """
     values = np.asarray(values, dtype=float)
     if axis is None:
@@ -809,9 +811,22 @@ def trace_lines(values, min_signal=DEFAULT_MIN_SIGNAL, band=None,
                 (record['middle'], record['positions'][s_index]))
             open_tracks[t_index]['missed'] = 0
         for s_index, position in enumerate(record['positions']):
-            if s_index not in taken_slots:
-                tracks.append({'points': [(record['middle'], position)],
-                               'missed': 0})
+            if s_index in taken_slots:
+                continue
+            # A position within one jump of a line already being followed is
+            # that line's second shoulder, not a new line. Starting a track
+            # here splits one line in two, and the next band that reports only
+            # one peak hands it to the nearer track - which is the fresh stub,
+            # not the line that has been running for twenty bands. The old half
+            # then starves, both halves fall under the span floor, and the line
+            # is gone: measured on the bench, flat-150mm reported six lines and
+            # its repeat seven, from the same seven, every one of them visible
+            # in all sixteen frames.
+            if any(abs(position - track['points'][-1][1]) <= max_jump
+                   for track in open_tracks):
+                continue
+            tracks.append({'points': [(record['middle'], position)],
+                           'missed': 0})
         for t_index, track in enumerate(open_tracks):
             if t_index not in taken_tracks:
                 track['missed'] += 1

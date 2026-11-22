@@ -4306,6 +4306,11 @@ class PikaDistanceSweepTests(unittest.TestCase):
                     "as_read_back": {"192": 0, "3": 1}}
                 with open(os.path.join(out, "manifest.json"), "w") as handle:
                     json.dump({"illumination": illumination}, handle)
+                # The real tool leaves the frames beside the manifest, and a
+                # resume has to be able to tell a capture in the can from a
+                # directory that only has a record in it.
+                with open(os.path.join(out, "frames.raw"), "wb") as handle:
+                    handle.write(b"\0" * 16)
                 return 0, ""
             if "--fit" in cmd:
                 fitted = state["fit"] if state["fit"] is not None else {
@@ -4882,6 +4887,107 @@ class PikaDistanceSweepTests(unittest.TestCase):
         self.assertLess(said.index("has a measurement on disk"),
                         said.index("ask:   measured mm > "))
         self.assertEqual(3, transcript.count("ask:   measured mm > "))
+
+    def test_a_placement_the_measurement_refused_is_measured_not_taken_again(self):
+        # The bench pays for the frames; measuring them costs a second. So a
+        # placement the measurement refused is not a placement to take again: the
+        # target stays clamped where it stood, the emitters stay off, and the
+        # frames already in the can are measured by the code running now rather
+        # than by the counts some earlier run wrote down. A sweep that failed on a
+        # line counted as missing is fixed by fixing the counting.
+        base = ["--session", self.session, "--distances", "150", "200", "250",
+                "--holdout-mm", "250", "--repeats", "0", "--yes",
+                "--skip-state-check"]
+        state, run_fn = self.bench(summaries={
+            "flat-250mm": self.summary("flat-250mm", tracks=6)})
+        ask_fn, _ = self.ask(["150", "200", "250"])
+        log = []
+        self.assertEqual(1, self.sweep.main(base, ask=ask_fn, log=log.append,
+                                            run_fn=run_fn))
+        refused = [entry for entry in self.manifest()["placements"]
+                   if entry["label"] == "flat-250mm"][0]
+        self.assertEqual("rejected", refused["status"])
+        self.assertEqual(250.0, refused["measured_mm"])
+
+        state, run_fn = self.bench()
+        ask_again, asked = self.ask([])
+        log = []
+        self.assertEqual(0, self.sweep.main(base, ask=ask_again, log=log.append,
+                                            run_fn=run_fn))
+        # Nothing was asked: the tape reading of a capture in the can is already
+        # in the record, and the target does not go back on the rig.
+        self.assertEqual([], asked)
+        self.assertFalse([cmd for cmd in state["commands"]
+                          if os.path.basename(cmd[1]) == "pika_session.py"])
+        measuring = [cmd for cmd in state["commands"]
+                     if os.path.basename(cmd[1]) == "pika_scene.py"
+                     and "--fit" not in cmd]
+        self.assertEqual(3, len(measuring))
+        self.assertIn("measured again from the frames on disk", "\n".join(log))
+        accepted = [entry for entry in self.manifest()["placements"]
+                    if entry["label"] == "flat-250mm"][0]
+        self.assertEqual("done", accepted["status"])
+        self.assertEqual(250.0, accepted["measured_mm"])
+        # And it reaches the fit this time.
+        fitted = [cmd for cmd in state["commands"] if "--fit" in cmd][0]
+        self.assertTrue(any("flat-250mm" in path for path in fitted))
+
+    def test_a_capture_on_disk_with_no_tape_reading_is_asked_for_the_number(self):
+        # A capture can reach the session without a tape reading attached - taken
+        # with the session tool by hand, or a run that died between the emitters
+        # and the record. The number is what the fit divides by, so it is asked
+        # for. The frames are not: they are already there, and taking them again
+        # would measure a second placement under a label that already has one.
+        state, run_fn = self.bench()
+        for label in ("flat-200mm", "flat-200mm-control"):
+            taken = os.path.join(self.session, label)
+            os.makedirs(taken)
+            with open(os.path.join(taken, "frames.raw"), "wb") as handle:
+                handle.write(b"\0" * 16)
+        with open(os.path.join(self.session, "flat-200mm",
+                               "manifest.json"), "w") as handle:
+            json.dump({"illumination": {"preset": "line-mode-0",
+                                        "as_read_back": {"192": 0, "3": 1}}},
+                      handle)
+        ask_fn, asked = self.ask(["150", "199.5", "250"])
+        log = []
+        self.assertEqual(0, self.sweep.main(
+            ["--session", self.session, "--distances", "150", "200", "250",
+             "--holdout-mm", "250", "--repeats", "0", "--yes",
+             "--skip-state-check"], ask=ask_fn, log=log.append, run_fn=run_fn))
+        self.assertIn("  tape mm > ", asked)
+        self.assertEqual(3, len(asked))
+        said = "\n".join(log)
+        self.assertIn("does not say what the tape said for them", said)
+        self.assertIn("not taken again", said)
+        self.assertFalse([cmd for cmd in state["commands"]
+                          if os.path.basename(cmd[1]) == "pika_session.py"
+                          and cmd[cmd.index("--out") + 1].endswith("flat-200mm")])
+        entries = {entry["label"]: entry
+                   for entry in self.manifest()["placements"]}
+        self.assertEqual(199.5, entries["flat-200mm"]["measured_mm"])
+        self.assertEqual(-0.5, entries["flat-200mm"]["deviation_mm"])
+
+    def test_answers_that_run_out_stop_the_sweep_where_they_stopped(self):
+        # A sweep driven through a pipe, or from a terminal that goes away, has no
+        # more answers to give. That is the same situation as typing q: what was
+        # already captured stays recorded, the run says it stopped, and the
+        # traceback a closed stdin would otherwise raise buries both.
+        def closed(prompt):
+            raise EOFError
+
+        state, run_fn = self.bench()
+        log = []
+        code = self.sweep.main(
+            ["--session", self.session, "--distances", "150", "200", "250",
+             "--holdout-mm", "250", "--repeats", "0", "--yes",
+             "--skip-state-check"], ask=closed, log=log.append, run_fn=run_fn)
+        self.assertEqual(1, code)
+        said = "\n".join(log)
+        self.assertIn("stopped with 0 of 3 placements captured", said)
+        self.assertFalse([cmd for cmd in state["commands"]
+                          if os.path.basename(cmd[1]) == "pika_session.py"])
+        self.assertFalse(any("--fit" in cmd for cmd in state["commands"]))
 
 
 class PikaBulkStreamFramingTests(unittest.TestCase):
@@ -5542,6 +5648,45 @@ class PikaLookTests(unittest.TestCase):
         tracks, _axis = self.look.trace_lines(frame, min_signal=10.0)
         self.assertEqual(len(tracks), 1)
         self.assertLess(tracks[0]['span'], 0.75)
+
+    def test_a_line_that_reports_two_peaks_in_one_band_is_still_one_line(self):
+        """A wide line with a dip across it is one line, not two.
+
+        The bench's dimmest line is two or three columns wide and its peak
+        wanders along it, so a band of rows can find two maxima four columns
+        apart in it and report the same line twice. If the second one starts a
+        track, the next band - where the line has drifted onto that second
+        column - hands the position to the nearer track, which is the fresh
+        stub and not the line that has been running since the top of the frame.
+        The long half then starves and the line is either lost under the span
+        floor or counted twice, and either way every line after it moves up a
+        rank. Measured on the bench: flat-150mm reported six lines and its
+        repeat seven, from the same seven, every one of them visible in all
+        sixteen frames - a rank-based identity cannot survive that.
+        """
+        frame = self.np.zeros((200, 160))
+        for row in range(20, 180):
+            centre = 60.0 + 0.125 * (row - 20)   # one column every eight rows
+            if 96 <= row < 112:
+                # One band where the line's own width dips in the middle: the
+                # profile across these rows peaks twice, four columns apart.
+                for offset in (-2.0, 2.0):
+                    column = int(round(centre + offset))
+                    frame[row, column] = 60.0 if offset < 0 else 50.0
+                    frame[row, column + 1] = 40.0 if offset < 0 else 30.0
+                continue
+            for offset in range(-1, 2):
+                frame[row, int(round(centre)) + offset] = 60.0 - 10.0 * abs(offset)
+        tracks, axis = self.look.trace_lines(frame, min_signal=10.0)
+        self.assertEqual(axis, 'vertical')
+        self.assertEqual(len(tracks), 1)
+        # One line, and it is followed the length of the frame rather than up to
+        # the band where it doubled: a half-line is not a measurement of
+        # anything, and two half-lines are two lines to the rank that numbers
+        # them.
+        self.assertGreater(tracks[0]['span'], 0.7)
+        self.assertGreaterEqual(tracks[0]['points'][-1][0], 160)
+        self.assertLess(abs(tracks[0]['mid'] - 70.0), 3.0)
 
     def test_the_traced_picture_marks_the_lines_and_leaves_the_rest_alone(self):
         frame = self.np.full((24, 24), 7.0)
