@@ -45,7 +45,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pika_replay import buffer_of, load_recording, observations  # noqa: E402
-from pika_scene import DEFAULT_MIN_SIGNAL, line_axis, line_centers  # noqa: E402
+from pika_scene import DEFAULT_MIN_SIGNAL, trace_lines  # noqa: E402
 
 # Below this many levels of real range the difference is flat, and stretching it
 # to full contrast would be drawing the sensor's noise, not the scene. One level
@@ -165,16 +165,10 @@ def reproducibility(differences):
     return float(np.mean(scores)) if scores else None
 
 
-# A line that drifts across the frame is one line, but a whole-frame profile sees
-# several: measured on the bench at 192=0, seven frame-height lines came back as
-# 16 centers, because each line moves about 15 columns over the height of the
-# frame and in the transposed frame that puts one line across several rows. The
-# tracer looks at the frame in bands along the direction the lines run instead,
-# and joins what it finds in one band to the nearest position in the next.
-TRACE_BAND = 32
-TRACE_MAX_JUMP = 12
-TRACE_MIN_SPAN = 0.5
-TRACE_MIN_SEPARATION = 4
+# The line tracer lives in pika_scene.py, which is where the numbers come from
+# too: a picture of lines and a report of lines that use different finders are
+# two different measurements, and the disagreement between them would be about
+# the finder rather than about the scene. See pika_scene.trace_lines.
 
 # A 3x5 pixel font, so the picture can say which number belongs to which line
 # without a font library: five rows of three bits, read left to right, top down.
@@ -184,131 +178,6 @@ DIGITS = {
     '6': '111100111101111', '7': '111001001001001', '8': '111101111101111',
     '9': '111101111001111', ' ': '000000000000000',
 }
-
-
-def _thickness(row, across, min_signal):
-    """How many positions around `across` the line stays above half its height.
-
-    Measured on one row of the frame, not on the band's maximum: the maximum
-    smears a drifting line over every column it passes through while crossing the
-    band, and calling that smear the width would report the drift as thickness.
-    The line's own centre at this row is searched for within three positions of
-    where the track says it is, because it has moved a little since the band's
-    middle.
-    """
-    low = max(0, across - 3)
-    window = row[low:across + 4]
-    if not len(window):
-        return 0
-    offset = low + int(np.argmax(window))
-    half = max(min_signal + 1.0, float(row[offset]) / 2.0)
-    reach = 1
-    for direction in (-1, 1):
-        index = offset + direction
-        while 0 <= index < len(row) and row[index] >= half:
-            reach += 1
-            index += direction
-    return reach
-
-
-def trace_lines(values, min_signal=DEFAULT_MIN_SIGNAL, band=TRACE_BAND,
-                max_jump=TRACE_MAX_JUMP, min_span=TRACE_MIN_SPAN, axis=None):
-    """Follow each line along the frame, band by band.
-
-    Returns (tracks, axis). A track is {'points': [(along, across), ...],
-    'span': fraction of the frame it covers, 'width': median pixel width,
-    'mid': its across-position at the middle band, 'drift': how far it moves}.
-
-    The point of banding, rather than one profile over the whole frame, is that
-    a drifting line stays one thing. Within a band the line positions are found
-    the way the profiler finds them; between bands a position is joined to the
-    open track nearest to where that track last was, if it is within max_jump.
-    Two lines that cross therefore stay two lines, and one line that wanders
-    stays one.
-    """
-    values = np.asarray(values, dtype=float)
-    if axis is None:
-        axis = line_axis(values, min_signal=min_signal)
-    # The bands run **along** the lines, so a line that fades out over part of
-    # its length simply misses those bands instead of being lost, and a line
-    # that drifts is still one peak per band. For lines running top to bottom
-    # that means bands of rows, which is the frame as it stands; for lines
-    # running left to right it means bands of columns, which is the transpose.
-    # In `work` the lines therefore always run left to right, `along` is a row
-    # of work, and `across` is a position within that row.
-    work = values if axis == 'vertical' else values.T
-    rows, _columns = work.shape
-
-    bands = []
-    start = 0
-    while start < rows:
-        stop = min(rows, start + band)
-        # The strongest level each position reaches anywhere inside the band, in
-        # light levels rather than as a count of columns: a line that drifts
-        # inside the band then still shows at its own height instead of being
-        # counted away. Counting columns is what hid the bench lines here - they
-        # are two or three columns wide, so a count threshold taken from the
-        # frame size threw the bands between them out.
-        profile = work[start:stop, :].max(axis=0)
-        found = line_centers(profile, min_score=min_signal,
-                             min_prominence=min_signal,
-                             min_separation=TRACE_MIN_SEPARATION)
-        bands.append({'start': start, 'stop': stop, 'profile': profile,
-                      'middle': (start + stop - 1) // 2,
-                      # The peak indices are positions along the profile, which
-                      # runs across the band, not along it: no band offset here.
-                      'positions': [int(position) for position in found]})
-        start = stop
-
-    tracks = []
-    for record in bands:
-        open_tracks = [track for track in tracks if track['missed'] <= 2]
-        pairs = []
-        for t_index, track in enumerate(open_tracks):
-            for s_index, position in enumerate(record['positions']):
-                distance = abs(position - track['points'][-1][1])
-                if distance <= max_jump:
-                    pairs.append((distance, t_index, s_index))
-        pairs.sort()
-        taken_tracks, taken_slots = set(), set()
-        for _distance, t_index, s_index in pairs:
-            # Nearest first, and one claim each: joining in track order lets a
-            # track take a position a closer track was about to take.
-            if t_index in taken_tracks or s_index in taken_slots:
-                continue
-            taken_tracks.add(t_index)
-            taken_slots.add(s_index)
-            open_tracks[t_index]['points'].append(
-                (record['middle'], record['positions'][s_index]))
-            open_tracks[t_index]['missed'] = 0
-        for s_index, position in enumerate(record['positions']):
-            if s_index not in taken_slots:
-                tracks.append({'points': [(record['middle'], position)],
-                               'missed': 0})
-        for t_index, track in enumerate(open_tracks):
-            if t_index not in taken_tracks:
-                track['missed'] += 1
-
-    needed = max(2, int(round(min_span * len(bands))))
-    kept = []
-    for track in tracks:
-        if len(track['points']) < needed:
-            continue
-        # The line's width at each of its points, measured on the frame row the
-        # point sits on rather than on the band's maximum.
-        widths = [_thickness(work[along], across, min_signal)
-                  for along, across in track['points']]
-        along = [point[0] for point in track['points']]
-        across = [point[1] for point in track['points']]
-        kept.append({
-            'points': track['points'],
-            'span': (max(along) - min(along) + band) / float(rows),
-            'width': float(np.median(widths)),
-            'mid': float(across[len(across) // 2]),
-            'drift': float(max(across) - min(across)),
-        })
-    kept.sort(key=lambda track: track['mid'])
-    return kept, axis
 
 
 def paint_tracks(base, tracks, axis, factor=1, colour=(255, 60, 60),
@@ -343,27 +212,26 @@ def paint_tracks(base, tracks, axis, factor=1, colour=(255, 60, 60),
                     block(row + (index // 3) * factor,
                           column + (offset * 4 + index % 3) * factor, colour)
 
-    for number, track in enumerate(tracks, 1):
-        points = track['points']
-        for first, second in zip(points, points[1:]):
-            # A track's points are (along, across) in the direction the lines
-            # run; the picture is rows and columns, so map back to draw.
-            if axis == 'vertical':
-                start = (first[0] * factor, first[1] * factor)
-                stop = (second[0] * factor, second[1] * factor)
-            else:
-                start = (first[1] * factor, first[0] * factor)
-                stop = (second[1] * factor, second[0] * factor)
+    def place(along, across):
+        """A track's (along, across) as a pixel of the picture, at `factor`."""
+        return ((along * factor, across * factor) if axis == 'vertical'
+                else (across * factor, along * factor))
+
+    for track in tracks:
+        # The refined positions where there are any: the band-level points are
+        # what the joiner worked with, but the picture is meant to show where
+        # the line actually is, and a 32-row band's middle is not that.
+        samples = track.get('rows') or track['points']
+        number = str(track.get('id', 0) + 1)
+        for first, second in zip(samples, samples[1:]):
+            start = place(first[0], first[1])
+            stop = place(second[0], second[1])
             steps = max(abs(stop[0] - start[0]), abs(stop[1] - start[1]), 1)
             for step in range(steps + 1):
                 block(start[0] + (stop[0] - start[0]) * step // steps,
                       start[1] + (stop[1] - start[1]) * step // steps, colour)
-        if axis == 'vertical':
-            glyph(points[0][0] * factor + factor,
-                  points[0][1] * factor + 2 * factor, str(number), label_colour)
-        else:
-            glyph(points[0][1] * factor + factor,
-                  points[0][0] * factor + 2 * factor, str(number), label_colour)
+        row, column = place(samples[0][0], samples[0][1])
+        glyph(row + factor, column + 2 * factor, number, label_colour)
     return rgb
 
 

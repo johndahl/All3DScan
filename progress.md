@@ -5,10 +5,17 @@ that do not go well.
 
 Status as of 2026-11-22: **milestone 1 is done. Milestone 2 has been run on the
 bench and is qualified except for one case (pulling the cable mid-stream), which
-needs a hand on the cable. Milestone 3 is half done — the offline half, plus real
-laser-mode recordings its replay now reads.** The unit is on the bus at port
-`2-1` (`2bc5:0c0b`, bus 002 device 011) and was left in `Laser Lines Scan` with
-every emitter gate at 0 and exposure at the device default.
+needs a hand on the cable. Milestone 3's offline half is done — framing, replay,
+the axis, the tracer, control subtraction, and a distance fit that now reports
+its own validity. What is left of milestone 3, and all of milestone 4's metric
+half, is one bench session: captures at several measured distances.** The unit is
+on the bus at port `2-1` (`2bc5:0c0b`, bus 002 device 011) and was left in
+`Laser Lines Scan` with every emitter gate at 0 and exposure at the device
+default.
+
+Nothing in this file is a validated distance. Every capture on this bench is at
+one distance — 200 mm — so no fit has ever been scored against a distance it had
+not seen, and the tool now says so instead of printing slopes and exiting 0.
 
 The distinction that matters when reading the rest of this file: a tool that
 exists and a milestone that is *qualified* are not the same thing. Running
@@ -21,8 +28,8 @@ written up under "Milestone 2 acceptance" below.
 | --- | --- |
 | 1 Evidence and baselines | done |
 | 2 Reliable laser-mode session | **run on the bench 2026-11-22**; unplug case not run |
-| 3 Data and timing model | framing and replay done for both paths; controlled-scene captures not run |
-| 4 Calibration for reconstruction | 4027 access closed; metric scale not validated |
+| 3 Data and timing model | offline half done — framing, replay, axis, tracer, control subtraction, distance-fit code; **the bench half (captures at several measured distances) has not been run** |
+| 4 Calibration for reconstruction | 4027 access closed; the fit tool exists, runs on the captures and now reports its own validity; **no distance sweep, so no metric scale and nothing validated** |
 | 5 Laser depth offline | not started — waiting on milestone 3's bench half |
 | 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
@@ -340,6 +347,9 @@ read, and the audit says so instead of saying clean.
 
 ## Next action
 
+*(Superseded 2026-11-22 — the protocol this entry was pointing at is written out
+under "Step 2: the capture protocol for the distance sweep" below.)*
+
 Milestone 2 is qualified except for the unplug case, which needs a hand on the
 cable. Milestone 3's bench half is next: controlled scenes at known distances,
 which the unit is now wired for — `pika_session.py --out` writes a recording
@@ -656,14 +666,294 @@ so running the file directly collected 230 of the 240 tests and every
 `pika_look` test in the file silently never ran. The guard is at the end now. The
 count the previous entry quoted was the count of tests that were not being run.
 
+## One finder for the picture and the measurement: shared tracer, control subtraction, first distance fit (2026-11-22)
+
+Four changes, all on the offline half of milestone 3.
+
+1. **The tracer moved into `pika_scene.py`.** `trace_lines` and its helpers were
+   copied out of `pika_look.py` and the picture tool now imports them. A picture
+   of lines and a report of lines that use different finders are two different
+   measurements, and any disagreement between them would have been about the
+   finder rather than about the scene. On `lines1000-line-mode-0` with the
+   closed-gate control taken out, the two tools now agree to about one column:
+   `pika_look.py --trace` says 324, 413, 500, 586, 673, 762, 853 and
+   `pika_scene.py` says 325.3, 413.8, 500.4, 587.2, 673.8, 762.0, 853.4.
+
+2. **The band is sized off the frame, not fixed at 32.** A band has to be smaller
+   than the frame for the joining to have anything to join, and the extent that
+   decides it is the one the lines run *along* - the height for lines running top
+   to bottom, the width for lines running left to right. The rule is
+   `max(4, min(TRACE_BAND, extent // 4))`, and it now lives inside `trace_lines`
+   so the picture tool gets it too: 32 rows on the bench's 960-row frame, which is
+   what the tracer was tuned at, and 10 columns on a frame whose lines run across
+   40 of them rather than the 32 a band sized off the height would give there -
+   four bands to join instead of two.
+
+3. **A control run is subtracted before anything is measured.** `--control
+   RECORDING` names a recording of the same scene with the gates closed; its mean
+   difference comes out of every observation of the lit run, before the threshold,
+   before the axis test and before the tracer - not merely off the reported mean,
+   because the standing difference between the two tagged buffers of a period is
+   inside each of them and a threshold computed on top of it is set by the sensor
+   rather than by the projector. Measured on the bench, `lines1000-off` (16
+   closed-gate observations) correlates with `lines1000-line-mode-0`'s difference
+   at **r = 0.536**. The sentence that stood here — "over half of what that run's
+   lit-minus-ambient difference was is not the projector" — was a wrong reading of
+   that number; the measurement stands, the interpretation did not, and the
+   correction is under "Two readings corrected" below. The same seven lines
+   survive the subtraction, positions moved by about one column, and the wander
+   along each track comes down — drift 16.7-31.1 px unsubtracted against
+   16.8-27.7 px subtracted, and the residual against a straight line roughly
+   halves (4.4-16.5 down to 2.4-8.7 — **columns**, a position residual, not
+   levels; see the same correction). Refusing a control of another frame size, and
+   refusing one with nothing in it, are both errors rather than silent zeros.
+
+4. **The distance fit is built on traced lines.** `fit_distance` groups a line
+   across runs by the tracer's rank identity (`line-0`, `line-1`, ...) instead of
+   by proximity, because the position is the very quantity a distance fit expects
+   to move. It reads the position on the axis the lines run *across* - a column
+   for a line running the height of the frame, where `median_row` is the middle of
+   the line's own run and fitting that fits the length of a line - and
+   `--holdout-mm` keeps one distance out of the fit and then recovers it from the
+   position alone.
+
+Found by running the fit on real summaries rather than by a test: handing it a mix
+of summaries - the 192=0 run, which has traced lines, and the 192=1/3/4 runs,
+which have one whole-frame peak each - raised `TypeError: unsupported operand
+type(s) for -: 'str' and 'str'` in the identity comparison. The grouping decision
+had been taken once for the whole set ("are all the identities strings?"), so a
+group opened with a `line-N` string was then compared against an integer center.
+It is now taken per pair: two traced identities match exactly, two untraced peaks
+match by proximity as they always did, and a traced line is never matched to an
+untraced peak at all - a rank across the frame and a position in it are not the
+same kind of identity. The fit result carries `mixed_identities` and the report
+says so out loud, because a fit that mixes the two kinds can split one line in
+two.
+
+What the bench still cannot answer is the same as before: all four `lines1000-*`
+runs are at the same 200 mm, so the fit has one x value and `_fit` returns
+nothing. The holdout path runs on the real summaries and reports honestly; it
+cannot be *scored* until there are captures at several measured distances.
+
+Twelve tests are new on `pika_scene.py`: a drifting line stays one track, a traced
+line is positioned on every row of it, a band is sized off the axis the lines run
+along, a control run comes out of the pattern and is reported, a control of
+another frame size and an empty control are both refused, the fit uses the column
+a vertical line moved in, lines keep their identity across runs by rank rather
+than by position, a held-out distance comes back from the fit, and a fit across
+summaries of both identity kinds keeps them apart instead of crashing. The test
+helpers (`image`, `recording`, `measure`, `traced`) now take a frame `size`,
+because a band sized off the frame cannot be tested on a frame whose extent is
+fixed at 16 columns.
+
+The suite is now **258 run, 0 failed, 2 skipped**.
+
+## The fit now says what it is, and what it is not (2026-11-22)
+
+Milestone 3's offline half is closed with this. What is left of milestone 3, and
+all of milestone 4's metric half, is one bench session. Before that session the
+fit had to stop being able to report a success it had not earned: the previous
+behaviour printed per-line slopes and exited 0 for a dataset of one distance, and
+a false "calibrated" read off one distance would have been carried into the depth
+decoder and noticed much later, as a reconstruction that is quietly the wrong
+size.
+
+**What the tool refuses now.**
+
+| Input | Before | Now |
+| --- | --- | --- |
+| every run at one distance | per-line fits, exit 0 | `status: not-fitted`, each line `fit_status: one distance only`, exit 2 |
+| `--holdout-mm 250` with no 250 mm run | printed the fit, exit 0 | `status: fitted-unvalidated`, `holdout_missing` per line, exit 3 |
+| a distance of 0, negative, or nan | divided by it, or fitted a slope with the wrong sign | the run is named in `unusable_distances` and left out of the fit |
+| runs whose lines run on different axes | fitted a column and a row together as "position" | `status: refused`, nothing fitted, exit 2 |
+| runs at different device settings | pooled them into one fit | every distinct read-back state named in `settings_mismatch` |
+| a traced line missing from one run | joined `line-1` to `line-1` | `identity_unstable`, and the report says a rank is not a name |
+| a holdout position that inverts to a negative distance | printed a distance error in millimetres | `estimated_mm: null` — "the position is on the wrong side of the fit" |
+| a nan position in a fitted point | poisoned the slope | that line is not fitted at all |
+| `--distance-mm 0`, negative or nan at the bench | tagged the run and wrote it into `scene.json` | refused where the number is typed, exit 1 |
+
+The verdict line is the part a person reads, and it is deliberately not a
+gradient of confidence: `validated` only when a held-out distance came back;
+`fitted` when a line went through two or more distances and nothing was scored;
+`not-fitted` when every run sits at one distance; `refused` when the runs are not
+comparable at all. Exit 0 is only the first two. `usable` and `validated` are in
+the JSON for the same reason in machine form — a fit through every distance is
+*consistent*, which is not the same claim as *correct*.
+
+**Run on the real summaries**, which is the acceptance check that mattered:
+
+```
+$ python3 tools/pika_scene.py --fit captures/m3-target/*/scene.json
+WARNING: 3 of these scenes are not a set of lines: their pattern is a field of
+  blobs ...
+WARNING: these runs were taken at 3 different device settings. ...
+1: 3 points, measured as a row
+     200.0 mm -> row     3.168  (captures/m3-target/cardboard-200-exp1000)
+     200.0 mm -> row     3.670  (captures/m3-target/cardboard-200-exp400)
+     200.0 mm -> row     4.150  (captures/m3-target/cardboard-200-exp2000)
+  not fitted: one distance only
+VERDICT: not fitted - no line has two different distances to go through. These
+are measurements, not a calibration.
+$ echo $?
+2
+```
+
+Three cardboard runs at three exposures and one distance: the tool now names the
+exposure difference it used to pool, refuses to call one distance a fit, and
+leaves the shell a failure. That is the whole of what milestone 4's code half can
+say before the tape measure is used.
+
+Eight tests are new on `pika_scene.py`: a distance the tape could not have said
+is named and left out of the fit, a distance is checked where it is typed, a fit
+across two axes is refused, points at one distance are reported as measurements
+and exit 2, a holdout that was never measured says so and exits 3, a holdout that
+inverts to a negative distance is not reported as a distance at all, a fit that
+loses a line between runs says its rank is not a name, and runs at different
+device settings are named rather than pooled.
+
+**Two readings corrected.** The measurements stand; what was written about them
+did not, and the difference matters because both errors point the same way —
+toward believing the signal is better characterised than it is.
+
+- `r = 0.536` between `lines1000-off` and `lines1000-line-mode-0` was written as
+  "over half of what that run's difference was is not the projector". It is not.
+  r is a correlation: it says the two differences vary together, nothing about
+  how much of either one the subtraction removes. The shared variance is
+  r² = 0.287; the mean-ratio form of "how much came out", which is the quantity
+  the subtraction actually performs, is 0.40. Neither is "over half".
+- The straight-line residuals quoted as "4.4-16.5 levels down to 2.4-8.7" are
+  **position** residuals in columns, not levels. Levels are what the signal
+  threshold is stated in. A residual of 2.4 columns against 88-column line
+  spacing is a few per cent of the gap to the next line; that is a claim about
+  where a line is, and it is not interchangeable with a claim about how bright
+  it is.
+
+**Step 2: the capture protocol for the distance sweep.** One session, one set of
+settings, several distances. The fit now refuses runs whose read-backs differ, so
+the settings rule is not tidiness — it is what makes the set one experiment
+instead of five.
+
+1. Set the unit up once and do not touch it: `Laser Lines Scan`, `192=0`,
+   exposure 1000, gates 152/153/156/157/158 = 0, modifier 6 = 0. Read them back
+   after the last capture and check they match the manifest of the first.
+2. Mark the datum. Tape a line on the bench at the front glass of the unit, and
+   measure every distance from that line to the target face with the tape. Write
+   the number and the datum into the directory name: `flat-150mm`, `flat-175mm`,
+   `flat-200mm`, `flat-250mm`, `flat-300mm`.
+3. For each distance, two captures back to back with no re-aiming between them:
+   the lit run (`--lit line-mode-6 --exposure 1000 --fps 30 --frames 32 --skip
+   10 --out captures/m4/flat-<d>mm`) and its closed-gate control
+   (`captures/m4/flat-<d>mm-off`). A distance with no control is a distance whose
+   standing offset has not been taken out, and the fit cannot tell.
+4. Measure each: `pika_scene.py captures/m4/flat-<d>mm --distance-mm <d>
+   --control captures/m4/flat-<d>mm-off --write`.
+5. Repeatability, without moving the unit: re-place the target at 200 mm twice
+   more and at 250 mm once. The spread across those is the error bar every
+   distance number inherits; without it a holdout error is a single draw and
+   cannot be called a precision.
+6. Score it: `pika_scene.py --fit captures/m4/*/scene.json --holdout-mm 250`.
+   The fit is believed only as far as that holdout comes back, and the exit code
+   is 0 only when it did.
+
+What milestone 4's "Done when" needs out of this is one number: the recovered
+distance at a distance the fit never saw, in millimetres, with the repeatability
+spread beside it. Until that exists, every slope in this file is a description of
+one plane at one distance.
+
+## The fit refuses what it cannot defend, and the sweep gets a driver (2026-11-22)
+
+Two changes, both in service of the same line in `plan.md`: *no distance on this
+bench has ever been recovered from a fit that did not see it.*
+
+**The fit's warnings became refusals.** Two conditions that used to print a
+warning beside a printed calibration now stop it, because in both cases there is
+no calibration to annotate:
+
+- `identity_unstable` — the traced lines are not the same set in every run. A
+  traced identity is a rank across the frame, so when one line drops out at one
+  distance every line after it moves up a number, and `line-1` in one run is
+  `line-2` in the next. The fit joins `line-1` to `line-1` and the slope is the
+  join, not the line.
+- `settings_mismatch` — more than one settings signature across the runs. A
+  distance fit assumes the only thing that changed is where the target stands;
+  exposure and the gate writes change what the pattern looks like on the sensor,
+  so a sweep that drifts is two experiments and pooling them is arithmetic on
+  both at once.
+
+Both now come back as `status: "refused"` with a `note` naming the signatures, and
+exit 2. The warnings are still printed, above the refusal, so what to change is
+legible; what is gone is the slope underneath them.
+
+**The tolerance is fixed before the run.** `--max-error-mm` decides what the
+holdout means, and choosing it after the error has been printed makes it a number
+picked to pass. A fit that recovered a held-out distance with no tolerance set is
+now `holdout-scored`, not `validated`, and exits 3; over the tolerance it is
+`holdout-failed`, also 3. Only a holdout inside a tolerance fixed in advance exits
+0. Alongside it the fit reports `repeatability`: placements measured twice, put
+through the fit, and the widest spread in millimetres — the error bar every
+distance number here inherits, and the number a holdout error has to exceed before
+it means anything.
+
+**`tools/pika_collect_distance.py` drives the bench half.** The Step 2 protocol
+above was written as prose for a person to follow at a bench with a tape in one
+hand. Prose
+does not notice a duplicate distance, a control that is not dark, a line that went
+out of trace at the fourth placement, or a gate write that took effect mid-sweep —
+all of which the fit refuses afterwards, which is the expensive way to find out.
+The tool asks for each distance rather than assuming the planned one (the plan says
+200 mm, the rig says 199.5 or it says 203, and the number the fit divides by is the
+second), records both and the gap between them, takes the closed-gate control
+before the lit run it belongs to, checks each placement against the one before it
+while the target is still clamped, and refuses to start a sweep that cannot produce
+a fit. It resumes: `collect.json` records what has been captured, and a resumed run
+does not ask twice for one placement. Its exit code is the fit's.
+
+```
+python3 tools/pika_collect_distance.py --session captures/m4 \
+    --distances 150 200 250 300 --holdout-mm 250 --repeats 1
+```
+
+`--plan-only` prints the placements and their roles without opening the unit;
+`--dry-run` prints the commands it would run. Exit codes: 0 a validated fit, 2
+refused (bad plan, unit not clean, settings drift, fit refused), 3 a fit that was
+not validated, 1 an incomplete sweep.
+
+**Tests.** Nine new or rewritten on `pika_scene.py --fit` — a holdout that misses
+the tolerance, a holdout scored with no tolerance fixed, a tolerance that is not a
+tolerance, a fit that loses a line between runs refusing, settings that differ
+refusing rather than warning, the repeatability spread reported, and the two
+tolerance arguments checked where they are typed. Eighteen new on the sweep tool, at
+the command boundary: the measured distance reaching the fit rather than the
+planned one, the control taken before its lit run, a distance that is not one asked
+again, a sweep that cannot produce a fit refused before the bench starts, a control
+that is not dark stopping at its placement, a line that drops out named at that
+placement, settings drift named at that placement, a speckle field not taken as
+lines, resume without re-asking, a tolerance changed on a resume not taken, the
+verdict as the exit code, an abandoned sweep fitting nothing, the plan readable
+without opening the unit, a measurement that exited non-zero or came back as
+something that is not a scene summary marking its placement failed and stopping
+before the fit, and `--overwrite` replacing a finished placement's record instead
+of adding a second entry for one label. `python3 -m unittest tests.test_python_tools`:
+281 tests, OK (2 skipped, device-dependent).
+
+**The Step 2 protocol above still stands; the tool now carries it.** One
+difference worth knowing before reading a session directory: the tool names the
+control `flat-<d>mm-control`, not `flat-<d>mm-off`, and defaults to `--lit
+line-mode-0` (the mode every capture in `captures/` was taken at) rather than
+`line-mode-6`.
+
 ## Blockers
 
 **None on the bench.** The unit is on the bus (`lsusb` shows `2bc5:0c0b`), left
 clean after every run. The distance model is still unwritten, and the reason is
-narrower than it was: the pattern is resolvable, the axis is read, and the lines
-are tracked one-per-line rather than one-per-peak. What stands between the
-captures and a distance number is the fit itself - several measured target
-distances, each with its closed-gate control beside it - and not the line finder.
+narrower than it was: the pattern is resolvable, the axis is read, the lines are
+tracked one-per-line rather than one-per-peak, and the fit code exists, runs on
+the captures, and now refuses to report a calibration it does not have. What
+stands between the captures and a distance number is measurements, not code:
+several target distances read with a tape, each with its closed-gate control
+beside it. Every `lines1000-*` and `cardboard-*` capture on this bench is at the
+same 200 mm, so there is nothing for the fit to be a line through — and the tool
+now says that and exits 2 instead of printing slopes.
 
 The open questions in `plan.md` ("What is not established") are work, not
 blockers — they are answered by captures and experiments, not by waiting.

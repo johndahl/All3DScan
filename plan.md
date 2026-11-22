@@ -9,6 +9,21 @@ worked end to end.
 
 This plan takes it from there, one verifiable step at a time.
 
+**Where this stands** (2026-11-22; `progress.md` carries the evidence):
+milestones 1 and 2 are done, 2 qualified on the bench except the cable-pull case.
+Milestone 3's offline half is done — framing, replay, the axis the lines run on, a
+tracer that keeps a drifting line one thing, control subtraction, and a distance
+fit that reports its own validity — and refuses it: a fit whose runs disagree on
+which lines they traced, or were taken at different device settings, is refused
+rather than warned over, and a holdout only counts as validated against a
+tolerance fixed before the run. Milestone 4's code half is that fit; its
+metric half, and the rest of milestone 3, are one bench session: captures at
+several measured distances, each with its closed-gate control beside it, which
+`tools/pika_collect_distance.py` now walks and refuses to waste. **No
+distance on this bench has ever been recovered from a fit that did not see it**,
+so nothing here is a validated metric depth yet, and the tool now refuses to be
+read as if it were.
+
 ## Scope
 
 - **In:** the current PyQt6 desktop app, laser-line mode only, uncoloured

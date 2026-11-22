@@ -28,11 +28,36 @@ What this tool does with that:
     run into one band hundreds of rows wide, and contiguity calls that one line.
   * Aggregates the same line across observations by per-column median, so one
     noisy period cannot set the number.
+  * Follows each line along its own length and puts a sub-pixel position on
+    every fourth row of it. The whole-frame row profile is what the line count
+    used to come from, and on the bench it turned seven lines into 16 centers:
+    a line that drifts 13-20 columns over the height of the frame occupies
+    several rows of that profile, and each of them is a peak. Tracing is what
+    keeps such a line one thing, and a position per row is what a triangulation
+    needs - one number for the whole line is not where a line is.
+  * Subtracts a closed-gate control run when one is given (`--control`). A run
+    with every gate shut still subtracts to a repeating image, so part of any
+    lit run's difference is that standing offset; the correlation between the
+    two differences says how much.
   * Refuses saturated columns rather than centroiding them: a clipped peak has no
     centroid, and counting how many were dropped is what makes the rest believable.
   * Tags the result with the distance the target was actually placed at, so a set
-    of runs becomes a dataset, and `--fit` reports how the line row moves with
-    that distance - which is the resolution a depth decoder would inherit.
+    of runs becomes a dataset, and `--fit` reports how the line position moves
+    with that distance - which is the resolution a depth decoder would inherit.
+    `--holdout-mm` keeps one distance out of that fit and then recovers it, which
+    is the only way the fit can be wrong rather than merely consistent.
+  * Says what a fit is allowed to be believed for. `status` is 'validated' only
+    when a held-out distance came back *inside a tolerance fixed before the run*
+    (`--max-error-mm`); 'holdout-scored' when it came back and no tolerance was
+    given; 'holdout-failed' when it did not come back or came back too far off;
+    'fitted' when a line went through two or more distances and nothing was
+    scored; 'not-fitted' when every run sits at the same distance; and 'refused'
+    when the runs are not comparable at all - different axes, different device
+    settings, or a traced line set that changes from run to run. It exits 0 only
+    for 'validated', 2 when nothing was fitted, and 3 for everything in between,
+    so a script cannot read a pile of measurements as a calibration.
+  * Reports the spread between repeats of one placement in millimetres, because
+    a holdout error with no error bar beside it is one draw and not a precision.
 
 It reads a recording; it never touches the device. Capture with:
 
@@ -41,12 +66,20 @@ It reads a recording; it never touches the device. Capture with:
 
 Then:
 
-  python3 tools/pika_scene.py captures/m3/flat-200mm --distance-mm 200 --write
-  python3 tools/pika_scene.py --fit captures/m3/*/scene.json
+  python3 tools/pika_scene.py captures/m3/flat-200mm --distance-mm 200 \
+      --control captures/m3/flat-200mm-off --write
+  python3 tools/pika_scene.py --fit captures/m4/*/scene.json \
+      --holdout-mm 250 --max-error-mm 10
+
+`tools/pika_collect_distance.py` is the guided way to make the set of runs that
+fit needs: it walks the bench through the placements, takes each closed-gate
+control beside its lit run, checks every capture before the next one, and runs
+the fit at the end.
 """
 
 import argparse
 import json
+import math
 import os
 import statistics
 import sys
@@ -153,6 +186,35 @@ AXIS_CONTRAST_MARGIN = 1.5
 # property of the scene; one that runs from 19 to 3 is a property of the knob.
 PROFILE_SWEEP = (0.25, 0.5, 1.0, 2.0)
 
+# --- Following the lines along the frame ------------------------------------
+# One profile over the whole frame answers "how many peaks does this profile
+# have", which is not the question "how many lines does this scene have": a line
+# that drifts as it runs occupies several rows of the profiled frame and comes
+# back as two or three peaks. Measured on the bench at 192=0, seven frame-height
+# lines returned 16 centers that way, in pairs 13-15 columns apart. The tracer
+# bands the frame **along** the lines instead and joins each band's peaks to the
+# open track nearest where that track last was.
+TRACE_BAND = 32
+TRACE_MAX_JUMP = 12
+TRACE_MIN_SPAN = 0.5
+TRACE_MIN_SEPARATION = 4
+
+# Columns searched, either side of where the track says the line is, for its
+# position on one row. Comfortably under half the 88-column spacing measured on
+# the bench pattern, so the window cannot reach a neighbouring line, and
+# comfortably over the 1-2 px a line moves between adjacent rows.
+TRACE_SEARCH = 6
+
+# Rows between the refined positions kept in a track. The bench lines drift
+# 13-20 columns over 960 rows, so a position every fourth row describes them to
+# well under a column; a caller that wants every row passes row_step=1.
+TRACE_ROW_STEP = 4
+
+# A second peak this close in height to the first, inside the same search
+# window, is a tie between two lines rather than a reading of either. It is
+# refused rather than resolved: guessing it is how a tracker quietly turns one
+# line into its neighbour halfway along a run.
+TRACE_AMBIGUOUS_RATIO = 0.6
 
 
 def pattern_difference(lit, ambient):
@@ -543,6 +605,310 @@ def measure_observation(lit_buffer, ambient_buffer, width, height,
 
 
 
+def _thickness(row, across, min_signal):
+    """How many positions around `across` the line stays above half its height.
+
+    Measured on one row of the frame, not on a band's maximum: that maximum
+    smears a drifting line over every column it passed through while crossing
+    the band, and calling the smear the width would report the drift as
+    thickness. The line's own centre on this row is searched for within three
+    positions of where the track says it is, because it has moved a little since
+    the middle of the band.
+    """
+    across = int(round(across))
+    low = max(0, across - 3)
+    window = row[low:across + 4]
+    if not len(window):
+        return 0
+    offset = low + int(np.argmax(window))
+    half = max(min_signal + 1.0, float(row[offset]) / 2.0)
+    reach = 1
+    for direction in (-1, 1):
+        index = offset + direction
+        while 0 <= index < len(row) and row[index] >= half:
+            reach += 1
+            index += direction
+    return reach
+
+
+def _row_position(row, predict, min_signal, search=TRACE_SEARCH,
+                  ambiguous_ratio=TRACE_AMBIGUOUS_RATIO):
+    """Where the line crossing `row` sits, near `predict`.
+
+    Returns (position, level, ambiguous). `position` is None when nothing in the
+    window reaches `min_signal`; `ambiguous` says the window held a second peak
+    nearly as tall as the first, which is a tie between two lines and not a
+    reading of either.
+
+    The position is a centroid, not the argmax: a line one column wide lands on
+    whichever side of its true position the pixel grid happens to fall, and a
+    distance fit asks about movements of a fraction of a column.
+    """
+    centre = int(round(predict))
+    low = max(0, centre - search)
+    high = min(len(row), centre + search + 1)
+    window = np.asarray(row[low:high], dtype=float)
+    if not window.size:
+        return None, 0.0, False
+    peak = int(np.argmax(window))
+    level = float(window[peak])
+    if level < min_signal:
+        return None, level, False
+    rival = window.copy()
+    rival[max(0, peak - 2):peak + 3] = -np.inf
+    if rival.size and float(rival.max()) >= ambiguous_ratio * level:
+        return None, level, True
+    first = max(0, peak - 2)
+    last = min(window.size, peak + 3)
+    weights = np.clip(window[first:last] - min_signal, 0.0, None)
+    total = float(weights.sum())
+    if total <= 0.0:
+        return float(low + peak), level, False
+    index = np.arange(first, last, dtype=float)
+    return float(low + float(np.dot(weights, index)) / total), level, False
+
+
+def _interpolate(pairs, at):
+    """The value of a piecewise-linear (along, across) series at `at`.
+
+    Clamped outside the ends rather than extrapolated: a track's own points say
+    where it was seen, and beyond them it was not.
+    """
+    if not pairs:
+        return None
+    if at <= pairs[0][0]:
+        return float(pairs[0][1])
+    if at >= pairs[-1][0]:
+        return float(pairs[-1][1])
+    for (x0, y0), (x1, y1) in zip(pairs, pairs[1:]):
+        if x0 <= at <= x1:
+            if x1 == x0:
+                return float(y1)
+            return float(y0) + (float(y1) - float(y0)) * (at - x0) / float(x1 - x0)
+    return float(pairs[-1][1])
+
+
+def _refine_track(work, points, min_signal, band, row_step):
+    """Put a sub-pixel position on each row a coarse track covers.
+
+    A band peak says where the line is somewhere inside the band, not where it
+    is on any particular row: across a 32-row band a drifting line moves a
+    column or two, and a fit that wants fractions of a column cannot be built
+    out of that. So each row is read on its own, at a position predicted from
+    the coarse track rather than from the previous row - a prediction that
+    walks forward from what it just read will walk off the line and onto its
+    neighbour, which is the failure this has to avoid.
+
+    Returns (positions, weak, ambiguous, peak_level).
+    """
+    step = max(1, int(row_step))
+    first = min(point[0] for point in points) - band // 2
+    last = max(point[0] for point in points) + band // 2
+    positions, weak, ambiguous, peak_level = [], 0, 0, 0.0
+    for along in range(max(0, first), min(work.shape[0], last + 1), step):
+        position, level, tied = _row_position(work[along],
+                                              _interpolate(points, along),
+                                              min_signal)
+        if position is not None:
+            positions.append((int(along), position))
+            peak_level = max(peak_level, level)
+        elif tied:
+            ambiguous += 1
+        else:
+            weak += 1
+    return positions, weak, ambiguous, peak_level
+
+
+def trace_lines(values, min_signal=DEFAULT_MIN_SIGNAL, band=None,
+                max_jump=TRACE_MAX_JUMP, min_span=TRACE_MIN_SPAN, axis=None,
+                row_step=TRACE_ROW_STEP):
+    """Follow each line along the frame, band by band, then row by row.
+
+    Returns (tracks, axis). A track is {'id', 'points', 'rows', 'span', 'width',
+    'mid', 'mid_along', 'drift', 'slope', 'residual', 'peak', 'weak',
+    'ambiguous'}: 'points' are the band-level positions, 'rows' the refined
+    ones, 'mid' the position at the middle of the run, 'drift' how far it moves
+    along it, 'slope' that drift per row, 'residual' how far the run departs
+    from straight, and 'weak' and 'ambiguous' how many rows were refused and
+    why.
+
+    `band` is how far along the line one band covers. Left None it is sized off
+    the frame - TRACE_BAND, or a quarter of the frame's extent along the axis the
+    lines run, whichever is smaller, and never under 4. A band has to be smaller
+    than the frame for the joining to have anything to join: at 32 rows on a
+    12-row scene there is one band, and a track needs two points to be a track.
+    The extent that matters is the one the lines run along, which is the height
+    for lines running top to bottom and the width for lines running left to
+    right. On the 960-row bench frame this stays the 32 rows the tracer was
+    tuned at.
+
+    The point of banding, rather than one profile over the whole frame, is that
+    a drifting line stays one thing. Within a band the line positions are found
+    the way the profiler finds them; between bands a position is joined to the
+    open track nearest to where that track last was, if it is within max_jump.
+    Two lines that cross therefore stay two lines, and one line that wanders
+    stays one.
+    """
+    values = np.asarray(values, dtype=float)
+    if axis is None:
+        axis = line_axis(values, min_signal=min_signal)
+    # The bands run **along** the lines, so a line that fades out over part of
+    # its length simply misses those bands instead of being lost, and a line
+    # that drifts is still one peak per band. For lines running top to bottom
+    # that means bands of rows, which is the frame as it stands; for lines
+    # running left to right it means bands of columns, which is the transpose.
+    # In `work` the lines therefore always run **along** it: `along` is a row of
+    # work, `across` is a position within that row, and a track is a sequence of
+    # (along, across) pairs whichever way the frame is turned.
+    work = values if axis == 'vertical' else values.T
+    extent = work.shape[0]
+    if band is None:
+        # Sized off the extent the lines run along, which is a row count for
+        # lines running top to bottom and a column count for the other way.
+        band = max(4, min(TRACE_BAND, extent // 4))
+
+    bands = []
+    start = 0
+    while start < extent:
+        stop = min(extent, start + band)
+        # The strongest level each position reaches anywhere inside the band, in
+        # light levels rather than as a count of columns: a line that drifts
+        # inside the band then still shows at its own height instead of being
+        # counted away. Counting columns is what hid the bench lines here - they
+        # are two or three columns wide, so a count threshold taken from the
+        # frame size threw the bands between them out.
+        profile = work[start:stop, :].max(axis=0)
+        found = line_centers(profile, min_score=min_signal,
+                             min_prominence=min_signal,
+                             min_separation=TRACE_MIN_SEPARATION)
+        # The peak indices are positions along the profile, which runs across
+        # the band, not along it: no band offset here.
+        bands.append({'middle': (start + stop - 1) // 2,
+                      'positions': [int(position) for position in found]})
+        start = stop
+
+    tracks = []
+    for record in bands:
+        open_tracks = [track for track in tracks if track['missed'] <= 2]
+        pairs = []
+        for t_index, track in enumerate(open_tracks):
+            for s_index, position in enumerate(record['positions']):
+                distance = abs(position - track['points'][-1][1])
+                if distance <= max_jump:
+                    pairs.append((distance, t_index, s_index))
+        pairs.sort()
+        taken_tracks, taken_slots = set(), set()
+        for _distance, t_index, s_index in pairs:
+            # Nearest first, and one claim each: joining in track order lets a
+            # track take a position a closer track was about to take.
+            if t_index in taken_tracks or s_index in taken_slots:
+                continue
+            taken_tracks.add(t_index)
+            taken_slots.add(s_index)
+            open_tracks[t_index]['points'].append(
+                (record['middle'], record['positions'][s_index]))
+            open_tracks[t_index]['missed'] = 0
+        for s_index, position in enumerate(record['positions']):
+            if s_index not in taken_slots:
+                tracks.append({'points': [(record['middle'], position)],
+                               'missed': 0})
+        for t_index, track in enumerate(open_tracks):
+            if t_index not in taken_tracks:
+                track['missed'] += 1
+
+    return _finish_tracks(work, tracks, min_signal, band, min_span, row_step,
+                          extent), axis
+
+
+def _finish_tracks(work, tracks, min_signal, band, min_span, row_step, extent):
+    """Throw out the stubs, refine what is left, and put a number on each.
+
+    A track has to appear in at least min_span of the bands to be a line at
+    all: one bright streak that shows in a single band is a smudge, and the
+    bench frame has two such things in it (a five-column streak and a ten-column
+    feature at the right edge) that are not on the pattern's grid.
+    """
+    needed = max(2, int(round(min_span * (extent + band - 1) // band)))
+    step = max(1, int(row_step))
+    kept = []
+    for track in tracks:
+        if len(track['points']) < needed:
+            continue
+        points = sorted((int(along), float(across))
+                        for along, across in track['points'])
+        refined, weak, ambiguous, _level = _refine_track(
+            work, points, min_signal, band, step)
+        # A track whose every row was refused is not a line that moved: it is a
+        # band peak with nothing holding it up, and the row-by-row reading is
+        # what says so. It stays in the count with its refusals named.
+        samples = refined or points
+        alongs = [sample[0] for sample in samples]
+        acrosses = [sample[1] for sample in samples]
+        mid_along = (min(alongs) + max(alongs)) / 2.0
+        levels = [float(work[along][min(len(work[along]) - 1,
+                                        max(0, int(round(across))))])
+                  for along, across in samples]
+        slope, residual = _straightness(samples)
+        kept.append({
+            'points': points,
+            'rows': refined,
+            'row_step': step,
+            'span': (max(alongs) - min(alongs) + step) / float(extent),
+            'width': float(np.median([_thickness(work[along], across,
+                                                 min_signal)
+                                      for along, across in samples])),
+            'mid': _interpolate(samples, mid_along),
+            'mid_along': mid_along,
+            'drift': float(max(acrosses) - min(acrosses)),
+            'slope': slope,
+            'residual': residual,
+            'peak': max(levels) if levels else 0.0,
+            'weak': int(weak),
+            'ambiguous': int(ambiguous),
+        })
+    kept.sort(key=lambda track: track['mid'])
+    for number, track in enumerate(kept):
+        # Rank, not position: the position is the very thing a distance fit
+        # expects to move, so identity across runs has to come from elsewhere.
+        track['id'] = number
+    return kept
+
+
+def _straightness(samples):
+    """(slope, max residual) of a track's positions against its along-run."""
+    if len(samples) < 2:
+        return 0.0, 0.0
+    fitted = _fit([float(sample[0]) for sample in samples],
+                  [float(sample[1]) for sample in samples])
+    if not fitted:
+        return 0.0, 0.0
+    return float(fitted['slope']), float(fitted['max_residual'])
+
+
+def track_repeat(patterns, track, axis, min_signal):
+    """How still one track's middle sits across the observations of a run.
+
+    The number that says whether a line position is a measurement or one lucky
+    frame: the same position, read again on each observation of the same scene.
+    """
+    positions = []
+    along = int(round(track['mid_along']))
+    for pattern in patterns:
+        # The same orientation the tracer worked in: for lines running top to
+        # bottom that is the frame as it stands, and `along` is a row of it.
+        work = pattern if axis == 'vertical' else pattern.T
+        if along >= len(work):
+            continue
+        position, _level, _tied = _row_position(work[along], track['mid'],
+                                                min_signal)
+        if position is not None:
+            positions.append(position)
+    return {'observations': len(positions),
+            'spread': (float(max(positions) - min(positions))
+                       if len(positions) > 1 else 0.0),
+            'std': (statistics.pstdev(positions) if len(positions) > 1 else 0.0)}
+
+
 def _same_line(a, b, tolerance=LINE_MATCH_ROWS):
     return abs(a - b) <= tolerance
 
@@ -629,14 +995,68 @@ def aggregate(lines_per_observation, match_rows=LINE_MATCH_ROWS):
     return merged, counts
 
 
+def _correlation(first, second):
+    """How much of one image is a scaled copy of the other."""
+    a = np.asarray(first, dtype=float)
+    b = np.asarray(second, dtype=float)
+    a = a - a.mean()
+    b = b - b.mean()
+    denominator = float(np.sqrt((a * a).sum()) * np.sqrt((b * b).sum()))
+    return float((a * b).sum()) / denominator if denominator > 0 else None
+
+
+def _control_difference(control, width, height):
+    """The mean difference of a run whose gates were closed.
+
+    A period's two tagged buffers are not the same instrument: a run with every
+    gate shut still subtracts to a repeating image (r = 0.86 measured on the
+    bench), so part of any lit run's difference is that standing offset and not
+    the projector. `control` is a recording of the same scene with the gates
+    closed, given as a path or already loaded; its mean difference is what gets
+    taken out.
+
+    Returns (mean, note).
+    """
+    loaded = control if isinstance(control, dict) else load_recording(control)
+    negotiated = loaded['negotiated']
+    if (negotiated.get('width'), negotiated.get('height')) != (width, height):
+        raise ValueError('the control is %sx%s and this run is %sx%s: the two '
+                         'have to be the same frame size to subtract'
+                         % (negotiated.get('width'), negotiated.get('height'),
+                            width, height))
+    if loaded['compressed']:
+        raise ValueError('the control is a compressed format: its difference '
+                         'has to be taken on whole uncompressed frames')
+    found, rejects, _summary = observations(loaded)
+    labelled = [o for o in found if 'lit' in o]
+    patterns = [pattern_difference(
+        np.frombuffer(buffer_of(loaded, o['lit']), dtype=np.uint8)
+        .reshape(height, width),
+        np.frombuffer(buffer_of(loaded, o['ambient']), dtype=np.uint8)
+        .reshape(height, width)) for o in labelled]
+    if not patterns:
+        raise ValueError('the control has no lit/ambient pair to take a '
+                         'difference from, so it has nothing to subtract')
+    mean = np.mean(patterns, axis=0)
+    return mean, {'recording': str(loaded['directory']),
+                  'observations': len(labelled), 'rejects': rejects,
+                  'mean': float(mean.mean()), 'max': float(mean.max())}
+
+
 def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
             min_prominence=MIN_LINE_PROMINENCE,
-            min_separation=MIN_LINE_SEPARATION):
+            min_separation=MIN_LINE_SEPARATION, control=None, trace=True):
     """The scene measurement for one recording.
 
     `min_signal` None means take it from the scene (`auto_signal`): the same
     scene at different exposures needs different thresholds, and the recording
     knows what its own levels are.
+
+    `control` is a recording of the same scene with the projector's gates
+    closed. Given, its mean difference is taken out of every observation before
+    anything is measured, and the correlation between the two differences is
+    reported - the number that says how much of this run's difference was never
+    the projector.
     """
     negotiated = recording['negotiated']
     width, height = negotiated.get('width'), negotiated.get('height')
@@ -657,6 +1077,22 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
                                 dtype=np.uint8).reshape(height, width)
         lit_frames.append(lit)
         patterns.append(pattern_difference(lit, ambient))
+    control_note = None
+    if control is not None:
+        # Taken out of every observation before anything is measured, not just
+        # off the mean: the standing difference between the two tagged buffers
+        # is in each of them, and a threshold or a track computed on top of it
+        # is set by the sensor rather than by the projector.
+        control_mean, control_note = _control_difference(control, width, height)
+        if patterns:
+            # Correlated before anything is removed: the number worth reporting
+            # is how much of this run's difference the control accounts for, and
+            # after the subtraction that is zero by construction.
+            control_note['correlation'] = _correlation(
+                np.mean(patterns, axis=0), control_mean)
+            patterns = [pattern - control_mean for pattern in patterns]
+            control_note['pattern_mean_after'] = float(
+                np.mean([float(pattern.mean()) for pattern in patterns]))
     level = signal_level(patterns, lit_frames, saturated_at=saturated_at)
     threshold = (threshold_from_level(level) if min_signal is None
                  else float(min_signal))
@@ -680,6 +1116,22 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
                                 min_separation=min_separation)
                 for pattern, lit in zip(patterns, lit_frames)]
     merged, counts = aggregate(measured)
+    # The same lines followed along their own length, which is the only way a
+    # drifting line stays one line and the only way to get a position for every
+    # row rather than one number per line. Traced on the mean over observations
+    # because what repeats is the projector: a track that exists in one frame
+    # alone is a fluctuation, and each track's `repeat` says how still its
+    # middle sits across the observations it was not traced from.
+    tracks = []
+    if trace and patterns:
+        # The band is sized inside the tracer, off the extent the lines run
+        # along. The picture and the measurement have to band the frame the same
+        # way, or a line count and a traced picture disagree for reasons that are
+        # about the finder rather than the scene.
+        tracks, _track_axis = trace_lines(mean_pattern, min_signal=threshold,
+                                          axis=axis)
+        for track in tracks:
+            track['repeat'] = track_repeat(patterns, track, axis, threshold)
     # The shape of the profile, which is what says whether this scene is a
     # set of separated lines at all. A scene whose median row spans a third of
     # the frame has no separated lines to find, and the line count below is then
@@ -739,13 +1191,74 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
         'threshold_sweep': sweep,
         'lines_per_observation': counts,
         'illumination': recording['manifest'].get('illumination') or {},
+        # What was taken out of the pattern, and how much of the pattern the
+        # control accounted for. None when no control was given: the difference
+        # is then the whole difference, standing offsets included, and the
+        # reader has to know that.
+        'control': control_note,
         'lines': merged,
+        # The lines followed along their own length and refined row by row -
+        # the form a triangulation wants, a position at each row of the frame
+        # rather than one number for the whole line.
+        'tracks': tracks,
     }
+
+
+def _usable_distance(distance):
+    """The distance a tape measure could have said, or None.
+
+    The fit divides by the distance, so a zero is a crash waiting to happen and
+    a negative or a nan is a number the fit would happily turn into a slope with
+    the wrong sign. Distances are typed by hand into `--distance-mm`, so both
+    are reachable from the command line.
+    """
+    if distance is None:
+        return None
+    try:
+        value = float(distance)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value <= 0.0:
+        return None
+    return value
+
+
+def _same_distance(a, b):
+    """Whether two run labels name one placement.
+
+    Distances are typed by hand, so 200 and 200.0 are the same placement and an
+    exact float compare must not keep them apart.
+    """
+    if a is None or b is None:
+        return False
+    return math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-6)
+
+
+def _settings_signature(result):
+    """What the device was set to for one run, as something comparable.
+
+    A distance fit assumes the only thing that changed between runs is where the
+    target stands. Exposure and the gate writes change what the pattern looks
+    like on the sensor, so runs taken at different settings are different
+    experiments and pooling them is not a fit. None when the summary does not
+    carry its settings - older summaries do not, and their silence is not a
+    mismatch.
+    """
+    illumination = result.get('illumination') or {}
+    read_back = illumination.get('as_read_back') or {}
+    if not illumination:
+        return None
+    return json.dumps({'preset': illumination.get('preset'),
+                       'as_read_back': read_back}, sort_keys=True)
 
 
 def _fit(xs, ys):
     """Least squares on two or more points, with the residuals it leaves."""
     if len(xs) < 2:
+        return None
+    if not all(math.isfinite(x) and math.isfinite(y)
+               for x, y in zip(xs, ys)):
+        # A nan position would poison the slope and every distance read off it.
         return None
     mean_x = statistics.mean(xs)
     mean_y = statistics.mean(ys)
@@ -770,53 +1283,399 @@ def _sensitivity(pairs):
     return steps
 
 
-def fit_distance(results):
-    """How each line's row moves with the distance the target was placed at.
+def _scene_points(result):
+    """The measured line positions of one scene summary, each with an identity.
 
-    Triangulation says a plane at distance d lands at a row that is linear in
-    1/d, so that is the fit tried first; the fit in d is reported alongside it
+    Returns [(distance, position, identity, source)]. The position is read on
+    the axis the lines run *across*: a column for lines running top to bottom, a
+    row for lines running left to right. A summary's `median_row` is that
+    position only for horizontal lines - for a line running the height of the
+    frame it is the middle row of the line's own run, a position along it, and
+    fitting that against distance would fit the length of a line.
+
+    Identity comes from the tracer's rank order, not from the position: the
+    position is the very quantity a distance fit expects to move, so two runs
+    that are 40 columns apart are still the same line.
+    """
+    distance = _usable_distance(result.get('distance_mm'))
+    if distance is None:
+        return []
+    axis = result.get('line_axis') or 'horizontal'
+    source = result['recording']
+    points = [(distance, float(track['mid']), 'line-%d' % track['id'], source)
+              for track in result.get('tracks') or []]
+    if points:
+        return points
+    return [(distance,
+             float(line['center']) if axis == 'vertical'
+             else float(line['median_row']),
+             line['center'], source)
+            for line in result.get('lines', [])]
+
+
+def _holdout(fitted, held):
+    """What a fit predicts at the distances it was not fitted on.
+
+    The bench question in the only form that can be checked: fit on some
+    distances, then ask what distance the held-out line position corresponds to
+    and how far that is from the tape measure.
+    """
+    out = []
+    for distance, position in held:
+        predicted = fitted['slope'] / distance + fitted['intercept']
+        denominator = position - fitted['intercept']
+        estimated = (fitted['slope'] / denominator) if denominator else None
+        if estimated is not None and (not math.isfinite(estimated)
+                                      or estimated <= 0.0):
+            # The position is on the wrong side of the fit's asymptote: the
+            # distance it inverts to is one the target cannot stand at, so it
+            # is a failed prediction, not a measurement with a large error.
+            estimated = None
+        out.append({'distance_mm': distance, 'measured': position,
+                    'predicted': predicted,
+                    'position_error': position - predicted,
+                    'estimated_mm': estimated,
+                    'distance_error_mm': ((estimated - distance)
+                                          if estimated is not None else None)})
+    return out
+
+
+def _usable_tolerance(value):
+    """A tolerance the fit is allowed to be judged against, or None.
+
+    Unlike a distance, zero is a meaningful tolerance here - it says the holdout
+    has to come back exactly - so the check is only that the number is a number.
+    A negative one is not a tolerance at all, and a nan would let every holdout
+    pass a comparison that is always false.
+    """
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number < 0.0:
+        return None
+    return number
+
+
+def _holdout_ok(points, tolerance):
+    """Whether every held-out point of one line came back as a distance.
+
+    One point that inverts to no distance at all fails the line: the position
+    sits where the target cannot stand, so that line's fit is not describing the
+    bench it was measured on. With a tolerance, a point inside it still fails if
+    another point of the same line is outside it.
+    """
+    if not points:
+        return False
+    for point in points:
+        error = point.get('distance_error_mm')
+        if error is None:
+            return False
+        if tolerance is not None and abs(error) > tolerance:
+            return False
+    return True
+
+
+def _repeatability(fitted_lines):
+    """How far apart repeats of one placement land, in millimetres.
+
+    The holdout error is a single number, and whether it is small depends on the
+    spread the bench already has between two placements at the same distance.
+    Repeats of one placement are the only error bar this dataset can produce
+    without a second instrument, so it is computed here rather than left to be
+    eyeballed off the point list. The spread is put through the line's own fit,
+    which is what turns a position spread into the distance spread a reader
+    actually compares the holdout error against.
+    """
+    placements = []
+    for group in fitted_lines:
+        fitted = group.get('inverse_fit')
+        if not fitted:
+            continue
+        buckets = []
+        for distance, position, _source in sorted(group.get('points', [])):
+            for bucket in buckets:
+                if _same_distance(bucket[0], distance):
+                    bucket[1].append(position)
+                    break
+            else:
+                buckets.append((distance, [position]))
+        for distance, positions in buckets:
+            if len(positions) < 2:
+                continue
+            inverted = []
+            for position in positions:
+                denominator = position - fitted['intercept']
+                if not denominator:
+                    continue
+                value = fitted['slope'] / denominator
+                if math.isfinite(value) and value > 0.0:
+                    inverted.append(value)
+            if len(inverted) < 2:
+                continue
+            placements.append({'id': group['id'], 'distance_mm': distance,
+                               'repeats': len(positions),
+                               'position_spread': (max(positions)
+                                                   - min(positions)),
+                               'spread_mm': max(inverted) - min(inverted)})
+    return {'placements': placements,
+            'placements_measured': len(placements),
+            'max_spread_mm': (max(entry['spread_mm'] for entry in placements)
+                              if placements else None)}
+
+
+def fit_distance(results, holdout_mm=None, max_error_mm=None):
+    """How each line's position moves with the distance the target was placed at.
+
+    Triangulation says a plane at distance d lands at a position that is linear
+    in 1/d, so that is the fit tried first; the fit in d is reported alongside it
     because a scanner is only linear in 1/d over the range its geometry allows,
     and which of the two holds at the distances actually measured is the finding.
+
+    `holdout_mm` names a distance to keep out of the fit and score against it.
+    A straight line through three points says nothing about whether it is the
+    right line; a fourth point it never saw does.
+
+    Grouping the points is not the same thing as having a calibration, so the
+    result says which of the two it is. `status` is 'validated' only when a
+    held-out distance came back as a distance and within `max_error_mm`;
+    'holdout-scored' when it came back and no tolerance was given, which reports
+    the error without accepting it; 'holdout-failed' when it inverted to no
+    distance or came back further off than the tolerance; 'fitted' when a line
+    went through two or more different distances and nothing was scored;
+    'not-fitted' when every line has one distance to its name - which is what
+    the bench has until the tape measure gets used; and 'refused' when the runs
+    are not comparable at all: different axes, different device settings, or a
+    traced line set that is not the same set in every run.
+
+    `max_error_mm` is the tolerance the holdout is judged against, and it has to
+    be fixed before the number is seen. A fit that is told "validated" because it
+    recovered 250 mm to within 40 mm has been told nothing about whether 40 mm is
+    small; the tolerance is where that judgement is made, not the error.
     """
     suspect = sorted(set(
         result['recording'] for result in results
         if result.get('distance_mm') is not None
         and (result.get('shape') or {}).get('blobs')
         and not (result.get('shape') or {}).get('line_like', True)))
-    points = []
+    # A distance the tape could not have said is not a data point: the fit
+    # divides by it. Name the run rather than let the arithmetic have it.
+    measured, unmeasured, unusable = [], [], []
     for result in results:
-        distance = result.get('distance_mm')
-        if distance is None:
+        if _usable_distance(result.get('distance_mm')) is None:
+            (unmeasured if result.get('distance_mm') is None
+             else unusable).append(result.get('recording'))
             continue
-        for line in result.get('lines', []):
-            points.append((distance, line['median_row'], line['center'],
-                           result['recording']))
+        measured.append(result)
+    tolerance = _usable_tolerance(max_error_mm)
+    base = {'not_line_like': suspect,
+            'unmeasured': sorted(set(name for name in unmeasured if name)),
+            'unusable_distances': sorted(set(name for name in unusable
+                                             if name)),
+            # Every return from here on is a fit that could not be read a
+            # distance off, so the two claims start false and only the last one
+            # may turn them true.
+            'usable': False, 'validated': False,
+            'holdout_scored': False, 'holdout_points': 0,
+            'holdout_recovered': 0, 'holdout_max_error_mm': None,
+            'max_error_mm': tolerance,
+            'repeatability': _repeatability([]),
+            'identity_unstable': False, 'identity_sets': {},
+            'settings_mismatch': [],
+            'holdout_mm': holdout_mm if holdout_mm is not None else None}
+    points = []
+    for result in measured:
+        points.extend(_scene_points(result))
     if len(points) < 2:
-        return {'lines': [], 'note': 'fewer than two measured points to fit',
-                'not_line_like': suspect}
+        return dict(base, lines=[], status='no-points',
+                    note='fewer than two measured points to fit')
+    axes = set(result.get('line_axis') or 'horizontal' for result in measured)
+    if len(axes) > 1:
+        # A column and a row are not two readings of one quantity. Pooling them
+        # would fit a line through unrelated numbers and print it as a slope.
+        return dict(base, lines=[], axis='mixed', status='refused',
+                    note='the runs disagree on which axis their lines run on '
+                         '(%s), so there is nothing to fit through'
+                         % ', '.join(sorted(axes)))
+    axis = axes.pop()
+    quantity = {'vertical': 'column', 'horizontal': 'row'}[axis]
+    # A traced identity is a rank across the frame, so it names the same
+    # physical line only while the same set of lines is visible. If one line
+    # drops out of a run, every line after it moves up a number and line-1 here
+    # is line-2 there - which a fit would join as if they were one line.
+    identities = {}
+    for _distance, _position, identity, source in points:
+        if isinstance(identity, str):
+            identities.setdefault(source, set()).add(identity)
+    identity_sets = {source: sorted(names)
+                     for source, names in sorted(identities.items())}
+    identity_unstable = len(set(frozenset(names)
+                                for names in identities.values())) > 1
+    # Runs taken at different device settings are different experiments: the
+    # fit assumes the only thing that moved between them is the target.
+    signatures = sorted(set(signature for signature in
+                            (_settings_signature(result) for result in measured)
+                            if signature is not None))
+    if len(signatures) > 1:
+        # This used to be a warning printed above a slope that was still
+        # returned. A warning is not what stops a slope being read: the number
+        # printed is an average over runs whose emitters were driven
+        # differently, and nothing downstream can tell which runs went into it.
+        # Exposure alone moves the pattern contribution from 0.79 levels at 200
+        # to 7.19 at 3000, so those runs are not one sweep of one variable.
+        return dict(base, lines=[], axis=axis, quantity=quantity,
+                    status='refused', identity_sets=identity_sets,
+                    identity_unstable=identity_unstable,
+                    settings_mismatch=signatures,
+                    note='these runs were taken at %d different device '
+                         'settings, so they are %d experiments and not one '
+                         'distance sweep' % (len(signatures), len(signatures)))
+    if identity_unstable:
+        # Same reasoning: a rank is not a name, so joining line-1 to line-1
+        # across runs with different visibility sets can join two different
+        # physical lines and print the result as one slope. The fix is a capture
+        # in which every line is visible at every distance, not a tolerance.
+        distinct = sorted(set(tuple(names)
+                              for names in identity_sets.values()))
+        return dict(base, lines=[], axis=axis, quantity=quantity,
+                    status='refused', identity_sets=identity_sets,
+                    identity_unstable=True,
+                    settings_mismatch=(signatures
+                                       if len(signatures) > 1 else []),
+                    note='the runs do not trace the same set of lines (%s), so '
+                         'a rank in one run is not the same line in another'
+                         % '; '.join('[%s]' % ', '.join(names)
+                                     for names in distinct))
+    # Traced lines carry a rank identity and are grouped by it exactly. Older
+    # summaries only carry a whole-frame peak, so they keep the proximity
+    # grouping they have always had: its centers are integers that move by one
+    # between runs, and exact matching would split one line in two. The two
+    # kinds are never matched to each other: a traced line's identity is its
+    # rank across the frame and an untraced peak's is a position, and the one
+    # quantity a distance fit expects to move is the position.
+    kinds = set(isinstance(point[2], str) for point in points)
     groups = []
-    for distance, row, center, source in points:
+    for distance, position, identity, source in points:
         for group in groups:
-            if _same_line(group['center'], center):
-                group['points'].append((distance, row, source))
+            if isinstance(group['id'], str) or isinstance(identity, str):
+                same = group['id'] == identity
+            else:
+                same = _same_line(group['center'], identity)
+            if same:
+                group['points'].append((distance, position, source))
                 break
         else:
-            groups.append({'center': center,
-                           'points': [(distance, row, source)]})
+            group = {'id': identity, 'points': [(distance, position, source)]}
+            group['id' if isinstance(identity, str) else 'center'] = identity
+            groups.append(group)
     fitted = []
     for group in groups:
-        pairs = sorted((d, r) for d, r, _s in group['points'])
-        distances = [p[0] for p in pairs]
-        rows = [p[1] for p in pairs]
-        entry = {'center': group['center'], 'points': group['points'],
-                 'distances': distances, 'rows': rows}
-        if len(set(distances)) >= 2:
-            entry['inverse_fit'] = _fit([1.0 / d for d in distances], rows)
-            entry['direct_fit'] = _fit(distances, rows)
-            entry['shift_per_mm'] = _sensitivity(pairs)
+        pairs = sorted((d, p) for d, p, _s in group['points'])
+        kept_out = (holdout_mm is not None)
+        held = [pair for pair in pairs
+                if kept_out and _same_distance(pair[0], holdout_mm)]
+        used = [pair for pair in pairs
+                if not (kept_out and _same_distance(pair[0], holdout_mm))]
+        entry = dict(group)
+        entry['axis'] = axis
+        entry['quantity'] = quantity
+        entry['distances'] = [pair[0] for pair in used]
+        entry['positions'] = [pair[1] for pair in used]
+        if len(set(entry['distances'])) >= 2:
+            entry['fit_status'] = 'fitted'
+            entry['inverse_fit'] = _fit([1.0 / d for d in entry['distances']],
+                                        entry['positions'])
+            entry['direct_fit'] = _fit(entry['distances'], entry['positions'])
+            entry['shift_per_mm'] = _sensitivity(used)
+            if held and entry['inverse_fit']:
+                entry['holdout'] = _holdout(entry['inverse_fit'], held)
+                entry['holdout_ok'] = _holdout_ok(entry['holdout'], tolerance)
+        else:
+            # Two points at the same distance say nothing about where the line
+            # goes as the target moves, and that is the only question here.
+            entry['fit_status'] = ('all points held out' if not used
+                                   else 'one distance only')
+        if holdout_mm is not None and not held:
+            entry['holdout_missing'] = True
         fitted.append(entry)
-    fitted.sort(key=lambda group: group['center'])
-    return {'lines': fitted, 'not_line_like': suspect}
+
+    def order(group):
+        identity = group['id']
+        if isinstance(identity, str):
+            # 'line-10' sorts before 'line-2' as a string, which is not the
+            # order the lines lie in across the frame.
+            return float(int(identity.rsplit('-', 1)[-1]))
+        return float(identity)
+
+    fitted.sort(key=order)
+    fitted_lines = [group for group in fitted if group.get('inverse_fit')]
+    held_points = [point for group in fitted
+                   for point in group.get('holdout', [])]
+    recovered = [point for point in held_points
+                 if point.get('estimated_mm') is not None]
+    worst = (max(abs(point['distance_error_mm']) for point in recovered)
+             if recovered else None)
+    if not fitted_lines:
+        status = 'not-fitted'
+    elif held_points:
+        # Scored is not passed. This used to call any scored holdout
+        # 'validated', including the one that inverts to no distance at all -
+        # the case where the measured position sits on the wrong side of the
+        # fit's asymptote and no target could stand there. That is a failed
+        # prediction being reported as a checked one.
+        if not recovered:
+            status = 'holdout-failed'
+        elif tolerance is None:
+            status = 'holdout-scored'
+        elif worst <= tolerance:
+            status = 'validated'
+        else:
+            status = 'holdout-failed'
+    elif holdout_mm is not None:
+        status = 'fitted-unvalidated'
+    else:
+        status = 'fitted'
+    # 'usable' is whether a distance could be read off this at all, and
+    # 'validated' whether a held-out distance was scored against it and came
+    # back inside the tolerance fixed before the run. Both matter: a fit through
+    # every distance is consistent, not correct. 'mixed_identities' says some
+    # summaries carry traced lines and some only whole-frame peaks, so the two
+    # kinds were kept apart rather than merged.
+    return dict(base, lines=fitted, axis=axis, quantity=quantity,
+                status=status,
+                usable=bool(fitted_lines), validated=status == 'validated',
+                holdout_scored=bool(held_points),
+                holdout_points=len(held_points),
+                holdout_recovered=len(recovered),
+                holdout_max_error_mm=worst,
+                repeatability=_repeatability(fitted_lines),
+                mixed_identities=len(kinds) > 1,
+                identity_unstable=identity_unstable,
+                identity_sets=identity_sets,
+                settings_mismatch=(signatures if len(signatures) > 1 else []))
+
+
+def fit_exit_code(fit):
+    """The exit status a `--fit` run should leave behind.
+
+    0 only for a validated calibration: a held-out distance came back as a
+    distance, and no further from the tape than the tolerance fixed before the
+    run. 2 when nothing was fitted at all - no points, one distance only, or the
+    runs refused as not comparable. 3 for everything in between: a line was
+    fitted, but the fit was never accepted, because no holdout was asked for, no
+    run was taken at the holdout distance, the holdout inverted to no distance,
+    or it came back further off than the tolerance. A dataset of one distance,
+    and a fit that was scored but never judged, must not leave the shell a
+    success.
+    """
+    status = fit.get('status')
+    if status == 'validated':
+        return 0
+    if status in ('not-fitted', 'refused', 'no-points'):
+        return 2
+    return 3
 
 
 def format_report(result, log=print):
@@ -831,6 +1690,18 @@ def format_report(result, log=print):
     illumination = result.get('illumination') or {}
     if illumination:
         log('  driven with: %s' % json.dumps(illumination, sort_keys=True))
+    control = result.get('control')
+    if control:
+        log('  control %s: %d closed-gate observations subtracted from every '
+            'observation of this run; its difference correlated with this '
+            'run\'s at %s, leaving a mean pattern of %.3f levels'
+            % (control['recording'], control['observations'],
+               ('r = %.3f' % control['correlation']
+                if control.get('correlation') is not None else 'nothing'),
+               control.get('pattern_mean_after', 0.0)))
+    else:
+        log('  no control run given: this difference still carries whatever the '
+            'two tagged buffers of a period differ by with the projector shut')
     lit_clip = result.get('lit_clipped_pixels', 0)
     buffers = max(result['observations'], 1) * result['width'] * result['height']
     log('  pattern over the frame: mean %.3f levels, peak %d, difference pixels '
@@ -900,6 +1771,33 @@ def format_report(result, log=print):
     log('  widest line %d spans %d columns and tilts %.2f rows across it'
         % (result['lines'].index(widest), widest['columns'],
            widest['max_row'] - widest['min_row']))
+    tracks = result.get('tracks') or []
+    if tracks:
+        # The same lines read a second way, and the way the triangulation will
+        # actually be built: followed along their own length, so a drifting line
+        # stays one line, and positioned on each row rather than once per band.
+        # `repeat` is the standard deviation of the line's middle across the
+        # observations of this run - what the same scene says twice.
+        log('  lines followed along their own length and refined row by row '
+            '(%d tracks, position is a %s):'
+            % (len(tracks), 'column' if result.get('line_axis') == 'vertical'
+               else 'row'))
+        log('  %-5s %-10s %-8s %-7s %-6s %-6s %-6s %-8s %-8s %s'
+            % ('line', 'position', 'drift', 'covers', 'wide', 'peak', 'rows',
+               'resid', 'repeat', 'refused'))
+        for track in tracks:
+            log('  %-5d %-10.3f %-8.2f %-7.2f %-6.1f %-6.1f %-6d %-8.2f %-8.3f '
+                '%d weak, %d amb'
+                % (track['id'], track['mid'], track['drift'], track['span'],
+                   track['width'], track['peak'], len(track['rows']),
+                   track['residual'], track['repeat']['std'],
+                   track['weak'], track['ambiguous']))
+        log('  the line positions across the frame: %s'
+            % ', '.join('%.2f' % track['mid'] for track in tracks))
+        spacings = [b['mid'] - a['mid'] for a, b in zip(tracks, tracks[1:])]
+        if spacings:
+            log('  spacing between them: %s' % ', '.join('%.2f' % gap
+                                                         for gap in spacings))
 
 
 def format_fit(fit, log=print):
@@ -912,30 +1810,128 @@ def format_fit(fit, log=print):
             'those is arithmetic, not triangulation:' % len(suspect))
         for source in suspect:
             log('  %s' % source)
+    if fit.get('mixed_identities'):
+        log('WARNING: some of these summaries carry no traced lines, so their '
+            'lines are matched across runs by position and not by identity. A '
+            'line that moves far enough between two distances is split in two by '
+            'that, and a traced line is never matched to an untraced peak at '
+            'all: measure every run with the tracer before reading a fit that '
+            'mixes them.')
+    if fit.get('identity_unstable'):
+        log('WARNING: the traced lines are not the same set in every run. A '
+            'traced identity is a rank across the frame, so when one line drops '
+            'out at one distance every line after it moves up a number, and '
+            'line-1 in one run is line-2 in the next. A fit that joins line-1 '
+            'to line-1 may be joining two different lines.')
+    if fit.get('settings_mismatch'):
+        log('WARNING: these runs were taken at %d different device settings. A '
+            'distance fit assumes the only thing that changed is where the '
+            'target stands, and exposure and the gate writes change what the '
+            'pattern looks like on the sensor:'
+            % len(fit['settings_mismatch']))
+        for signature in fit['settings_mismatch']:
+            log('  %s' % signature)
     if not fit.get('lines'):
         log('nothing to fit: %s' % fit.get('note', 'no lines matched'))
+        log(_verdict(fit))
         return
-    for index, group in enumerate(fit['lines']):
-        log('line %d (center row %d): %d points'
-            % (index, group['center'], len(group['points'])))
-        for distance, row, source in sorted(group['points']):
-            log('  %8.1f mm -> row %9.3f  (%s)' % (distance, row, source))
+    quantity = fit.get('quantity') or 'position'
+    for group in fit['lines']:
+        log('%s: %d points, measured as a %s%s'
+            % (group['id'], len(group['points']), quantity,
+               '' if fit.get('axis') != 'mixed' else ' (the runs disagree on '
+                                                     'which axis they are on)'))
+        for distance, position, source in sorted(group['points']):
+            log('  %8.1f mm -> %s %9.3f  (%s)'
+                % (distance, quantity, position, source))
+        if not group.get('inverse_fit'):
+            # Points grouped is not points fitted: with one distance there is no
+            # line to read a distance off, however many runs agree on it.
+            log('  not fitted: %s' % group.get('fit_status', 'no fit'))
         for name in ('inverse_fit', 'direct_fit'):
             fitted = group.get(name)
             if not fitted:
                 continue
             if name == 'inverse_fit':
-                formula = 'row = %.4f + %.2f / d' % (fitted['intercept'],
-                                                     fitted['slope'])
+                formula = '%s = %.4f + %.2f / d' % (quantity, fitted['intercept'],
+                                                    fitted['slope'])
             else:
-                formula = 'row = %.4f + %.6f * d' % (fitted['intercept'],
-                                                     fitted['slope'])
-            log('  %-11s %s  max residual %.3f rows'
-                % (name, formula, fitted['max_residual']))
+                formula = '%s = %.4f + %.6f * d' % (quantity, fitted['intercept'],
+                                                    fitted['slope'])
+            log('  %-11s %s  max residual %.3f %s'
+                % (name, formula, fitted['max_residual'], quantity))
         for step in group.get('shift_per_mm', []):
-            log('  %6.1f -> %6.1f mm: %+.3f rows (%+.5f rows/mm)'
-                % (step['from_mm'], step['to_mm'], step['row_shift'],
-                   step['rows_per_mm']))
+            log('  %6.1f -> %6.1f mm: %+.3f %s (%+.5f %s/mm)'
+                % (step['from_mm'], step['to_mm'], step['row_shift'], quantity,
+                   step['rows_per_mm'], quantity))
+        for point in group.get('holdout', []):
+            # The number the milestone is actually judged on: a distance the fit
+            # never saw, recovered from the position alone.
+            log('  HELD OUT %8.1f mm: measured %s %.3f, the fit predicts %.3f '
+                '(%+.3f), which inverts to %s'
+                % (point['distance_mm'], quantity, point['measured'],
+                   point['predicted'], point['position_error'],
+                   ('%.1f mm (%+.1f off)' % (point['estimated_mm'],
+                                             point['distance_error_mm'])
+                    if point.get('estimated_mm') is not None
+                    else 'no distance: the position is on the wrong side of '
+                         'the fit')))
+    repeat = fit.get('repeatability') or {}
+    if repeat.get('placements'):
+        # The error bar every distance number here inherits: two placements at
+        # one nominal distance, put through the fit, and how far apart they land
+        # in millimetres. A holdout error with nothing beside it is one draw.
+        log('repeatability - repeats of one placement, through this fit:')
+        for entry in repeat['placements']:
+            log('  %s at %6.1f mm: %d repeats, %.3f %s apart, %.1f mm apart'
+                % (entry['id'], entry['distance_mm'], entry['repeats'],
+                   entry['position_spread'], quantity, entry['spread_mm']))
+        log('  widest %.1f mm: a holdout error at or under that is the bench '
+            'moving, not the fit being right' % repeat['max_spread_mm'])
+    else:
+        log('repeatability: no placement was measured twice, so no distance '
+            'number here has an error bar beside it')
+    if fit.get('holdout_points'):
+        log('holdout: %d of %d held-out point(s) came back as a distance%s'
+            % (fit['holdout_recovered'], fit['holdout_points'],
+               (', worst %.1f mm off the tape' % fit['holdout_max_error_mm'])
+               if fit.get('holdout_max_error_mm') is not None else ''))
+    log(_verdict(fit))
+
+
+_VERDICTS = {
+    'validated': 'VERDICT: validated - the fit recovered a distance it was '
+                 'never fitted on, within the tolerance fixed before the run. '
+                 'That is the only claim here that could have been wrong and '
+                 'was not.',
+    'holdout-scored': 'VERDICT: holdout scored, not accepted - the fit '
+                      'recovered a distance it never saw, but no '
+                      '--max-error-mm was given, so nothing here says whether '
+                      'that error is small. Fix the tolerance before the run, '
+                      'not after the number is seen.',
+    'holdout-failed': 'VERDICT: holdout failed - a held-out distance was '
+                      'scored and did not come back: it inverted to no usable '
+                      'distance, or it came back further from the tape than the '
+                      'tolerance allows. This fit does not carry metric scale.',
+    'fitted': 'VERDICT: not validated - a line was fitted, but no distance was '
+              'held out of it. This says the points are consistent with one '
+              'line, not that the line is right.',
+    'fitted-unvalidated': 'VERDICT: not validated - a holdout distance was '
+                          'asked for and no run was taken at it, so the fit '
+                          'was never scored.',
+    'not-fitted': 'VERDICT: not fitted - no line has two different distances to '
+                  'go through. These are measurements, not a calibration.',
+    'no-points': 'VERDICT: not fitted - ',
+    'refused': 'VERDICT: refused - ',
+}
+
+
+def _verdict(fit):
+    """One line saying what the fit is allowed to be believed for."""
+    status = fit.get('status') or 'no-points'
+    if status in ('no-points', 'refused'):
+        return _VERDICTS[status] + str(fit.get('note', 'nothing to fit'))
+    return _VERDICTS.get(status, 'VERDICT: %s' % status)
 
 
 def load_summary(path):
@@ -964,12 +1960,55 @@ def main():
                          '(default %.0f)' % MIN_LINE_PROMINENCE)
     ap.add_argument('--json', action='store_true',
                     help='print the measurement as JSON instead of a report')
+    ap.add_argument('--control', default=None, metavar='RECORDING',
+                    help='a recording of the same scene with the projector\'s '
+                         'gates closed: its mean difference is taken out of '
+                         'every observation before anything is measured, and '
+                         'the correlation between the two differences is '
+                         'reported')
     ap.add_argument('--write', action='store_true',
                     help='also write scene.json next to the recording')
     ap.add_argument('--fit', nargs='*', default=None, metavar='SCENE_JSON',
-                    help='fit line row against distance across scene.json files '
-                         'instead of measuring one recording')
+                    help='fit line position against distance across scene.json '
+                         'files instead of measuring one recording')
+    ap.add_argument('--holdout-mm', type=float, default=None,
+                    help='with --fit: a distance to keep out of the fit and '
+                         'then recover from it - the only check that the line '
+                         'through the other distances is the right one. Exits 3 '
+                         'when no run was taken at that distance, so a fit that '
+                         'was never scored does not look like a pass')
+    ap.add_argument('--max-error-mm', type=float, default=None,
+                    help='with --fit: how far the recovered holdout distance '
+                         'may sit from the tape and still count as recovered. '
+                         'Without it a scored holdout is reported but not '
+                         'accepted and the run exits 3, so the tolerance is '
+                         'fixed before the error is seen, not after it')
     args = ap.parse_args()
+
+    if (args.max_error_mm is not None
+            and _usable_tolerance(args.max_error_mm) is None):
+        # A nan tolerance compares false against every error, which would let
+        # every holdout pass; a negative one fails every holdout. Both are one
+        # typo away, and both decide the verdict, so they are caught here.
+        print('--max-error-mm %r is not a tolerance: it has to be a finite, '
+              'non-negative number of millimetres' % (args.max_error_mm,))
+        return 1
+
+    if (args.holdout_mm is not None
+            and _usable_distance(args.holdout_mm) is None):
+        # A nan holdout matches no run, and the run would report "no run was
+        # taken at that distance" about a distance that was never typed.
+        print('--holdout-mm %r is not a distance: it has to be a positive, '
+              'finite number of millimetres' % (args.holdout_mm,))
+        return 1
+
+    if args.distance_mm is not None and _usable_distance(args.distance_mm) is None:
+        # The distance is typed by hand and the fit divides by it, so a zero, a
+        # negative or a nan is caught where it is written rather than three
+        # tools later, next to a slope that has already gone the wrong way.
+        print('--distance-mm %r is not a distance: it has to be a positive, '
+              'finite number of millimetres' % (args.distance_mm,))
+        return 1
 
     if args.fit is not None:
         if not args.fit:
@@ -981,19 +2020,21 @@ def main():
             except (OSError, ValueError) as exc:
                 print('%s: %s' % (path, exc))
                 return 1
-        fit = fit_distance(results)
+        fit = fit_distance(results, holdout_mm=args.holdout_mm,
+                           max_error_mm=args.max_error_mm)
         if args.json:
             print(json.dumps(fit, indent=1))
         else:
             format_fit(fit)
-        return 0 if fit.get('lines') else 2
+        return fit_exit_code(fit)
 
     if not args.target:
         ap.error('a recording directory is needed unless --fit is used')
     try:
         recording = load_recording(args.target)
         result = analyze(recording, min_signal=args.min_signal,
-                         min_prominence=args.min_prominence)
+                         min_prominence=args.min_prominence,
+                         control=args.control)
     except (OSError, ValueError) as exc:
         print('%s' % exc)
         return 1

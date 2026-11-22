@@ -3347,23 +3347,27 @@ class PikaSceneTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
-    def image(self, lines, background=BACKGROUND):
+    def image(self, lines, background=BACKGROUND, size=None):
         """A flat scene: `background` everywhere, plus the given lines.
 
         Each line is (row, above, peak, below) - the three rows of its profile,
         so the centroid has wings to fit through and the test knows what row the
-        line is really at.
+        line is really at. `size` overrides the class frame for a scene that
+        needs room for the geometry under test: a line that drifts across the
+        frame has nowhere to drift in 16 columns.
         """
-        pixels = [[background] * self.WIDTH for _ in range(self.HEIGHT)]
+        width, height = size or (self.WIDTH, self.HEIGHT)
+        pixels = [[background] * width for _ in range(height)]
         for row, above, peak, below in lines:
-            for column in range(self.WIDTH):
+            for column in range(width):
                 pixels[row - 1][column] += above
                 pixels[row][column] += peak
                 pixels[row + 1][column] += below
         return bytes(min(255, v) for row in pixels for v in row)
 
-    def recording(self, scenes, fourcc="GREY", illumination=None):
+    def recording(self, scenes, fourcc="GREY", illumination=None, size=None):
         """Write each (ambient, lit) pair as one period, tagged as a run tags it."""
+        width, height = size or (self.WIDTH, self.HEIGHT)
         buffers = []
         for position, (ambient, lit) in enumerate(scenes):
             base = position * 30200
@@ -3380,8 +3384,8 @@ class PikaSceneTests(unittest.TestCase):
         manifest = {
             "device": "2bc5:0c0b", "interface": 0, "role": "de",
             "negotiated": {"node": "/dev/video2", "fourcc": fourcc,
-                           "width": self.WIDTH, "height": self.HEIGHT,
-                           "frame_bytes": self.WIDTH * self.HEIGHT,
+                           "width": width, "height": height,
+                           "frame_bytes": width * height,
                            "fps": 30, "metadata_node": None,
                            "skipped_warmup": 0, "dropped_reads": 0,
                            "short_frames": 0},
@@ -3395,7 +3399,9 @@ class PikaSceneTests(unittest.TestCase):
 
     def measure(self, scenes, **kwargs):
         fourcc = kwargs.pop("fourcc", "GREY")
-        return self.scene.analyze(self.recording(scenes, fourcc=fourcc), **kwargs)
+        size = kwargs.pop("size", None)
+        return self.scene.analyze(self.recording(scenes, fourcc=fourcc,
+                                                 size=size), **kwargs)
 
     def test_the_ambient_buffer_is_subtracted_not_assumed_away(self):
         # The scene's own light is in both buffers, so the difference is the
@@ -3749,6 +3755,1005 @@ class PikaSceneTests(unittest.TestCase):
                                                    "median_row": 6.0}]}])
         self.assertEqual(fit["lines"], [])
         self.assertIn("fewer than two", fit["note"])
+
+    def traced(self, columns, slope=0.0, background=BACKGROUND, size=None):
+        """Vertical lines, optionally sliding across the frame as they go down.
+
+        The bench lines do this: each moves 13-20 columns over the 960 rows of
+        the frame. The whole-frame profile the line count used to come from sees
+        one such line at several rows of the transposed frame and returns
+        several peaks - which is how seven lines came back as 16 centers.
+        """
+        width, height = size or (self.WIDTH, self.HEIGHT)
+        pixels = [[background] * width for _ in range(height)]
+        for column in columns:
+            for row in range(height):
+                here = int(round(column + slope * (row - height / 2.0)))
+                if 1 <= here < width - 1:
+                    pixels[row][here - 1] += 4
+                    pixels[row][here] += 30
+                    pixels[row][here + 1] += 4
+        return bytes(min(255, v) for row in pixels for v in row)
+
+    def test_a_line_that_drifts_across_the_frame_stays_one_line(self):
+        # The measurement a triangulation is actually built from: three lines
+        # sliding across the frame come back as three tracks, each with one
+        # position at the middle of the line and a position on every fourth row
+        # of it. The frame has to be big for this to mean anything - on 16
+        # columns a drift of five columns is most of the width, and the axis
+        # test reads such a frame as filled.
+        size = (48, 96)
+        result = self.measure([(self.image([], size=size),
+                                self.traced([8, 24, 40], slope=0.06,
+                                            size=size))], size=size)
+        self.assertEqual(result["line_axis"], "vertical")
+        tracks = result["tracks"]
+        self.assertEqual(len(tracks), 3)
+        self.assertEqual([track["id"] for track in tracks], [0, 1, 2])
+        for track, expected in zip(tracks, (8, 24, 40)):
+            self.assertLess(abs(track["mid"] - expected), 1.5)
+            self.assertGreater(track["span"], 0.5)
+            # Not one number for the whole line: a position on every fourth row
+            # of it, which is what a distance fit is built out of.
+            self.assertGreater(len(track["rows"]), size[1] // 8)
+            self.assertEqual(track["rows"][0][0], 0)
+
+    def test_a_traced_line_is_positioned_on_every_row_of_it(self):
+        # One number for a whole line is not where a line is. A distance fit
+        # wants a position at each row of the frame, and wants it to better than
+        # a pixel, because the movement it is asking about is a fraction of a
+        # column per millimetre. Here the true position is a different fraction
+        # of a column on every row, so the test is of the sub-pixel reading and
+        # not of where the pixel grid happened to fall.
+        import numpy
+        rows, columns = 120, 60
+        frame = numpy.zeros((rows, columns))
+        truth = []
+        for row in range(rows):
+            centre = 20.0 + 0.2 * row
+            truth.append(centre)
+            for offset in range(-3, 4):
+                column = int(round(centre)) + offset
+                if 0 <= column < columns:
+                    frame[row, column] = 60.0 * numpy.exp(
+                        -((column - centre) ** 2) / (2 * 1.2 ** 2))
+        tracks, axis = self.scene.trace_lines(frame, min_signal=5.0, band=16)
+        self.assertEqual(axis, "vertical")
+        self.assertEqual(len(tracks), 1)
+        positions = tracks[0]["rows"]
+        self.assertGreater(len(positions), rows // 4 - 1)
+        errors = [abs(position - truth[int(along)])
+                  for along, position in positions]
+        self.assertLess(max(errors), 0.15)
+        # A line read this cleanly has nothing refused, and the count of what
+        # was refused travels with the numbers instead of being quietly dropped.
+        self.assertEqual(tracks[0]["ambiguous"], 0)
+        self.assertEqual(tracks[0]["weak"], 0)
+
+    def test_the_band_is_sized_off_the_axis_the_lines_run_along(self):
+        # A band has to be short against the direction the lines run along, and
+        # which extent that is depends on which way the lines go: the height for
+        # lines running top to bottom, the width for lines running left to right.
+        # Sized off the height, a frame 200 rows tall whose lines run across 40
+        # columns gets a 32-column band - most of the frame - and the joining has
+        # two points to join, which is the whole-frame profile the tracer was
+        # written to replace. Four bands here, not two.
+        width, height = 40, 200
+        frame = [[0.0] * width for _ in range(height)]
+        for base in (10, 25):
+            for column in range(2, 38):
+                row = base + column // 4
+                frame[row][column] = 60.0
+                frame[row + 1][column] = 40.0
+        tracks, axis = self.scene.trace_lines(frame, min_signal=10.0)
+        self.assertEqual(axis, "horizontal")
+        self.assertEqual(len(tracks), 2)
+        for track in tracks:
+            self.assertGreaterEqual(len(track["points"]), 3)
+            self.assertGreater(track["span"], 0.7)
+            self.assertAlmostEqual(track["width"], 2.0)
+
+    def test_a_control_run_is_taken_out_of_the_pattern_and_reported(self):
+        # A period's two tagged buffers are not the same instrument: a run with
+        # every gate shut still subtracts to a repeating image, so a lit run's
+        # difference carries that standing offset along with the projector. Here
+        # the control is a standing band at row 2 and the lit run is that same
+        # band plus the line at row 6. Subtracting leaves the line and nothing
+        # else; not subtracting measures the band as if it were projected.
+        standing = [(2, 2, 20, 2)]
+        control = self.recording([(self.image([]), self.image(standing))])
+        scenes = [(self.image([]), self.image(standing + [(6, 4, 30, 4)]))]
+        without = self.measure(scenes)
+        self.assertEqual(len(without["lines"]), 2)
+        # The whole frame's mean of the difference: 2+20+2 of standing band and
+        # 4+30+4 of line, over the 12 rows of the frame.
+        self.assertAlmostEqual(without["pattern_mean"], 62.0 / 12.0, places=3)
+        result = self.measure(scenes, control=control)
+        self.assertEqual(result["control"]["observations"], 1)
+        self.assertGreater(result["control"]["correlation"], 0.4)
+        self.assertEqual(len(result["lines"]), 1)
+        self.assertAlmostEqual(result["lines"][0]["median_row"], 6.0, places=3)
+        # The standing band is gone out of the mean as well as out of the count.
+        self.assertAlmostEqual(result["pattern_mean"], 38.0 / 12.0, places=3)
+        self.assertIn("control", self.report(result))
+
+    def test_a_control_of_another_frame_size_is_refused(self):
+        # Subtracting two images of different sizes is not a subtraction, and a
+        # silently reshaped control would put every line of the run to bed.
+        control = self.recording([(self.image([]), self.image([]))])
+        control["negotiated"]["width"] = self.WIDTH + 1
+        with self.assertRaises(ValueError):
+            self.measure([(self.image([]), self.image([(6, 4, 30, 4)]))],
+                         control=control)
+
+    def test_a_control_with_nothing_in_it_is_refused(self):
+        # A control with no lit/ambient pair has no difference, and taking
+        # "nothing" out of the pattern would be reported as a subtraction.
+        control = self.recording([(self.image([]), self.image([]))])
+        control["entries"] = []
+        with self.assertRaises(ValueError):
+            self.measure([(self.image([]), self.image([(6, 4, 30, 4)]))],
+                         control=control)
+
+    def tracks_at(self, distances, intercept=400.0, slope=60000.0):
+        """scene.json-shaped results whose lines were found by tracing.
+
+        One line running the height of the frame, at a column that follows the
+        inverse model. Its `median_row` - the middle row of the line's own run,
+        a position *along* it - is deliberately a different number, so a fit that
+        used it instead of the column would be caught.
+        """
+        return [{"recording": "run-%g" % distance, "distance_mm": distance,
+                 "line_axis": "vertical",
+                 "lines": [{"center": 9, "median_row": 500.0}],
+                 "tracks": [{"id": 0,
+                             "mid": intercept + slope / distance}]}
+                for distance in sorted(distances)]
+
+    def test_the_fit_uses_the_column_a_vertical_line_moved_in(self):
+        # A line running the height of the frame moves *across* the frame as the
+        # target moves. Its median_row is the middle row of its own run: fitting
+        # that against distance fits the length of a line, and on the bench that
+        # is what the fit was doing.
+        fit = self.scene.fit_distance(self.tracks_at([100.0, 150.0, 200.0]))
+        self.assertEqual(fit["quantity"], "column")
+        group = fit["lines"][0]
+        self.assertEqual(group["id"], "line-0")
+        self.assertEqual(group["quantity"], "column")
+        self.assertAlmostEqual(group["inverse_fit"]["slope"], 60000.0, places=6)
+        self.assertAlmostEqual(group["inverse_fit"]["intercept"], 400.0,
+                               places=6)
+
+    def test_lines_keep_their_identity_across_runs_by_rank_not_by_position(self):
+        # The position is the very thing a distance fit expects to move, so it
+        # cannot also be how a line is recognised from one run to the next. Two
+        # lines 40 columns apart are the same two lines at every distance.
+        results = []
+        for distance in (100.0, 200.0):
+            results.append({
+                "recording": "run-%g" % distance, "distance_mm": distance,
+                "line_axis": "vertical", "lines": [],
+                "tracks": [{"id": 0, "mid": 100.0 + 1000.0 / distance},
+                           {"id": 1, "mid": 140.0 - 1000.0 / distance}]})
+        fit = self.scene.fit_distance(results)
+        self.assertEqual([group["id"] for group in fit["lines"]],
+                         ["line-0", "line-1"])
+        for group in fit["lines"]:
+            self.assertEqual(len(group["points"]), 2)
+
+    def test_a_held_out_distance_is_recovered_from_the_fit(self):
+        # Three points always lie on a line, so a fit through them says nothing
+        # about the fourth. Here the fit never sees 150 mm: the position that
+        # distance landed on is turned back into a distance, and that has to come
+        # back at the number the tape measure said.
+        fit = self.scene.fit_distance(self.tracks_at([100.0, 150.0, 200.0,
+                                                      300.0]),
+                                      holdout_mm=150.0)
+        group = fit["lines"][0]
+        self.assertEqual(group["distances"], [100.0, 200.0, 300.0])
+        self.assertEqual(len(group["holdout"]), 1)
+        point = group["holdout"][0]
+        self.assertEqual(point["distance_mm"], 150.0)
+        self.assertAlmostEqual(point["position_error"], 0.0, places=6)
+        self.assertAlmostEqual(point["estimated_mm"], 150.0, places=6)
+        self.assertAlmostEqual(point["distance_error_mm"], 0.0, places=6)
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertIn("HELD OUT", buffer.getvalue())
+
+    def test_a_fit_across_runs_of_both_kinds_keeps_them_apart(self):
+        # Measured on the bench: the 192=0 run has traced lines, the 192=1 run
+        # has one whole-frame peak, and handing both to one fit raised TypeError
+        # in the comparison between the two kinds of identity. They are not the
+        # same kind of measurement: a traced line's identity is its rank across
+        # the frame, an untraced peak's is a position, and the one thing a
+        # distance fit expects to move is the position.
+        results = [{"recording": "traced", "distance_mm": 100.0,
+                    "line_axis": "vertical", "lines": [],
+                    "tracks": [{"id": 0, "mid": 300.0}]},
+                   {"recording": "peaks", "distance_mm": 200.0,
+                    "line_axis": "vertical", "tracks": [],
+                    "lines": [{"center": 302, "median_row": 480.0}]}]
+        fit = self.scene.fit_distance(results)
+        self.assertTrue(fit["mixed_identities"])
+        self.assertEqual([group["id"] for group in fit["lines"]],
+                         ["line-0", 302])
+        for group in fit["lines"]:
+            self.assertEqual(len(group["points"]), 1)
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertIn("no traced lines", buffer.getvalue())
+
+    def test_a_distance_the_tape_could_not_have_said_is_named_not_fitted(self):
+        # The fit divides by the distance, so a zero is a crash and a negative
+        # or a nan is a slope with the wrong sign. All three are one typo in
+        # --distance-mm away, and the run that carried it has to be named.
+        for bad in (0.0, -200.0, float("nan")):
+            results = self.tracks_at([100.0, 200.0])
+            results.append({"recording": "typo", "distance_mm": bad,
+                            "line_axis": "vertical", "lines": [],
+                            "tracks": [{"id": 0, "mid": 700.0}]})
+            fit = self.scene.fit_distance(results)
+            self.assertEqual(fit["unusable_distances"], ["typo"], repr(bad))
+            self.assertEqual([point[0] for point in fit["lines"][0]["points"]],
+                             [100.0, 200.0])
+
+    def test_a_distance_is_checked_where_it_is_typed_not_where_it_is_used(self):
+        # --distance-mm is typed by hand at the bench and the fit divides by it,
+        # so the check belongs where the number is written.
+        for bad in (0.0, -200.0, float("nan"), None, "200 mm"):
+            self.assertIsNone(self.scene._usable_distance(bad), repr(bad))
+        self.assertEqual(self.scene._usable_distance("200"), 200.0)
+        self.assertEqual(self.scene._usable_distance(float("inf")), None)
+        # One placement typed two ways is still one placement, and half a
+        # millimetre away is not it.
+        self.assertTrue(self.scene._same_distance(200.0, 200))
+        self.assertFalse(self.scene._same_distance(200.0, 200.5))
+
+    def test_a_fit_across_two_different_axes_is_refused(self):
+        # A column and a row are not two readings of one quantity, and a fit
+        # that pooled them would print a slope made of unrelated numbers.
+        results = self.tracks_at([100.0, 200.0])
+        results.append({"recording": "sideways", "distance_mm": 300.0,
+                        "line_axis": "horizontal", "tracks": [],
+                        "lines": [{"center": 9, "median_row": 420.0}]})
+        fit = self.scene.fit_distance(results)
+        self.assertEqual(fit["status"], "refused")
+        self.assertEqual(fit["lines"], [])
+        self.assertEqual(self.scene.fit_exit_code(fit), 2)
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertIn("which axis", buffer.getvalue())
+
+    def test_points_at_one_distance_are_measurements_not_a_calibration(self):
+        # What the bench has today: every lines1000-* run at the same 200 mm.
+        # The grouping succeeds and the lines are real, so this is exactly the
+        # case a report must not be allowed to read as a result.
+        fit = self.scene.fit_distance(self.tracks_at([200.0, 200.0]))
+        self.assertEqual(fit["status"], "not-fitted")
+        self.assertFalse(fit["usable"])
+        self.assertEqual(fit["lines"][0]["fit_status"], "one distance only")
+        self.assertEqual(self.scene.fit_exit_code(fit), 2)
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertIn("not fitted", buffer.getvalue())
+
+    def test_a_holdout_distance_that_was_never_measured_is_said_so(self):
+        # Asking for a holdout the bench never recorded must not read as a
+        # validated fit: the line was never scored against anything.
+        fit = self.scene.fit_distance(self.tracks_at([100.0, 150.0, 200.0]),
+                                      holdout_mm=250.0)
+        self.assertEqual(fit["status"], "fitted-unvalidated")
+        self.assertTrue(fit["lines"][0]["holdout_missing"])
+        self.assertFalse(fit["validated"])
+        self.assertEqual(self.scene.fit_exit_code(fit), 3)
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertIn("never scored", buffer.getvalue())
+
+
+    def test_a_holdout_on_the_wrong_side_of_the_fit_is_not_a_distance(self):
+        # Inverting the fit can hand back a negative distance. That is a
+        # position the target cannot stand at, not a measurement that happened
+        # to be far off, and printing it as an error in millimetres would
+        # invent a number the tape never saw.
+        results = self.tracks_at([100.0, 200.0, 300.0])
+        results.append({"recording": "run-150", "distance_mm": 150.0,
+                        "line_axis": "vertical", "lines": [],
+                        "tracks": [{"id": 0, "mid": 100.0}]})
+        fit = self.scene.fit_distance(results, holdout_mm=150.0)
+        point = fit["lines"][0]["holdout"][0]
+        self.assertIsNone(point["estimated_mm"])
+        self.assertIsNone(point["distance_error_mm"])
+        # Scoring a holdout is not passing one. This used to come back
+        # 'validated' with exit 0 over a holdout that inverted to no distance at
+        # all - a failed prediction reported as a checked one.
+        self.assertEqual(fit["status"], "holdout-failed")
+        self.assertTrue(fit["holdout_scored"])
+        self.assertEqual(fit["holdout_points"], 1)
+        self.assertEqual(fit["holdout_recovered"], 0)
+        self.assertFalse(fit["lines"][0]["holdout_ok"])
+        self.assertFalse(fit["validated"])
+        self.assertEqual(self.scene.fit_exit_code(fit), 3)
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertIn("holdout: 0 of 1", buffer.getvalue())
+
+    def test_a_fit_that_loses_a_line_says_the_rank_is_not_a_name(self):
+        # A traced identity is a rank across the frame, not a name. If the
+        # leftmost line drops out at one distance, every line after it moves up
+        # a number, and line-0 in one run is line-1 in the next.
+        results = [{"recording": "run-100", "distance_mm": 100.0,
+                    "line_axis": "vertical", "lines": [],
+                    "tracks": [{"id": 0, "mid": 100.0},
+                               {"id": 1, "mid": 200.0}]},
+                   {"recording": "run-200", "distance_mm": 200.0,
+                    "line_axis": "vertical", "lines": [],
+                    "tracks": [{"id": 0, "mid": 150.0}]}]
+        fit = self.scene.fit_distance(results)
+        self.assertTrue(fit["identity_unstable"])
+        # A warning above a slope that is still returned is not what stops the
+        # slope being read. The rank is not a name, so there is no fit to be had
+        # here at all and the run says so.
+        self.assertEqual(fit["status"], "refused")
+        self.assertEqual(fit["lines"], [])
+        self.assertEqual(self.scene.fit_exit_code(fit), 2)
+        self.assertEqual(sorted(fit["identity_sets"].values()),
+                         [["line-0"], ["line-0", "line-1"]])
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertIn("rank across the frame", buffer.getvalue())
+        self.assertIn("do not trace the same set of lines", buffer.getvalue())
+
+    def test_a_fit_across_runs_at_different_settings_says_they_differ(self):
+        # A distance fit assumes the only thing that moved between runs is the
+        # target. Two runs at different exposures are two experiments; the same
+        # settings in every run must not raise it.
+        results = self.tracks_at([100.0, 200.0])
+        results[0]["illumination"] = {"preset": "line-mode-6",
+                                      "as_read_back": {"192": 0, "2026": 1000}}
+        results[1]["illumination"] = {"preset": "line-mode-6",
+                                      "as_read_back": {"192": 0, "2026": 2000}}
+        fit = self.scene.fit_distance(results)
+        self.assertEqual(len(fit["settings_mismatch"]), 2)
+        # Two settings are two experiments, and the slope printed over them is an
+        # average of runs whose emitters were driven differently. This used to be
+        # a warning above a slope that was still returned, and still exited 0.
+        self.assertEqual(fit["status"], "refused")
+        self.assertEqual(fit["lines"], [])
+        self.assertEqual(self.scene.fit_exit_code(fit), 2)
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertIn("device settings", buffer.getvalue())
+        same = self.tracks_at([100.0, 200.0])
+        for run in same:
+            run["illumination"] = {"preset": "line-mode-6",
+                                   "as_read_back": {"192": 0, "2026": 1000}}
+        fit = self.scene.fit_distance(same)
+        self.assertEqual(fit["settings_mismatch"], [])
+        self.assertEqual(fit["status"], "fitted")
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertNotIn("device settings", buffer.getvalue())
+
+    def test_a_scored_holdout_is_not_an_accepted_one_until_toleranced(self):
+        # The bench question is not "did the fit print an error" but "is that
+        # error small enough". Asked with no tolerance the run reports the error
+        # and refuses to call it a pass; asked with one it passes or fails on it.
+        results = self.tracks_at([100.0, 200.0, 300.0])
+        fit = self.scene.fit_distance(results, holdout_mm=200.0)
+        self.assertEqual(fit["status"], "holdout-scored")
+        self.assertTrue(fit["holdout_scored"])
+        self.assertEqual(fit["holdout_recovered"], 1)
+        self.assertFalse(fit["validated"])
+        self.assertEqual(self.scene.fit_exit_code(fit), 3)
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertIn("--max-error-mm", buffer.getvalue())
+        fit = self.scene.fit_distance(results, holdout_mm=200.0,
+                                      max_error_mm=5.0)
+        self.assertEqual(fit["status"], "validated")
+        self.assertTrue(fit["validated"])
+        self.assertEqual(fit["max_error_mm"], 5.0)
+        self.assertEqual(self.scene.fit_exit_code(fit), 0)
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertIn("VERDICT: validated", buffer.getvalue())
+
+    def test_a_holdout_outside_the_tolerance_fails_rather_than_passes(self):
+        # A fit that recovers 200 mm as 250 mm has been shown to be wrong, not
+        # right to within a margin nobody chose. The tolerance is what makes the
+        # holdout a test rather than a printout.
+        results = self.tracks_at([100.0, 300.0])
+        results.append({"recording": "run-200", "distance_mm": 200.0,
+                        "line_axis": "vertical", "lines": [],
+                        "tracks": [{"id": 0, "mid": 400.0 + 60000.0 / 250.0}]})
+        fit = self.scene.fit_distance(results, holdout_mm=200.0,
+                                      max_error_mm=5.0)
+        point = fit["lines"][0]["holdout"][0]
+        self.assertAlmostEqual(point["estimated_mm"], 250.0, places=6)
+        self.assertAlmostEqual(point["distance_error_mm"], 50.0, places=6)
+        self.assertAlmostEqual(fit["holdout_max_error_mm"], 50.0, places=6)
+        self.assertFalse(fit["lines"][0]["holdout_ok"])
+        self.assertEqual(fit["status"], "holdout-failed")
+        self.assertFalse(fit["validated"])
+        self.assertEqual(self.scene.fit_exit_code(fit), 3)
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertIn("VERDICT: holdout failed", buffer.getvalue())
+
+    def test_a_fit_with_no_holdout_asked_is_not_an_accepted_calibration(self):
+        # A line through three distances is consistent, not correct. It used to
+        # exit 0, which is how a sweep that never scored itself got reported as
+        # a result.
+        fit = self.scene.fit_distance(self.tracks_at([100.0, 200.0, 300.0]))
+        self.assertEqual(fit["status"], "fitted")
+        self.assertTrue(fit["usable"])
+        self.assertFalse(fit["validated"])
+        self.assertEqual(self.scene.fit_exit_code(fit), 3)
+
+    def test_repeats_of_one_placement_put_an_error_bar_on_the_fit(self):
+        # The holdout error is one number, and whether it is small depends on how
+        # far apart two placements at the same nominal distance already land.
+        # That spread is the only error bar this dataset can produce without a
+        # second instrument, so it is computed and printed, not left to be
+        # eyeballed off the point list.
+        results = self.tracks_at([100.0, 200.0, 300.0])
+        results.append({"recording": "run-200-again", "distance_mm": 200.0,
+                        "line_axis": "vertical", "lines": [],
+                        "tracks": [{"id": 0, "mid": 400.0 + 60000.0 / 195.0}]})
+        fit = self.scene.fit_distance(results)
+        repeat = fit["repeatability"]
+        self.assertEqual(repeat["placements_measured"], 1)
+        entry = repeat["placements"][0]
+        self.assertEqual(entry["repeats"], 2)
+        self.assertAlmostEqual(entry["spread_mm"], 5.0, delta=0.2)
+        self.assertAlmostEqual(repeat["max_spread_mm"], 5.0, delta=0.2)
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertIn("repeatability - repeats of one placement",
+                      buffer.getvalue())
+        # And with no repeats the report says there is no error bar at all,
+        # rather than letting the silence be read as agreement.
+        fit = self.scene.fit_distance(self.tracks_at([100.0, 200.0, 300.0]))
+        self.assertIsNone(fit["repeatability"]["max_spread_mm"])
+        buffer = io.StringIO()
+        self.scene.format_fit(fit, log=buffer.write)
+        self.assertIn("no placement was measured twice", buffer.getvalue())
+
+    def test_a_tolerance_that_is_not_one_is_refused_where_it_is_typed(self):
+        import contextlib
+        # --max-error-mm decides the verdict, so a nan - which compares false
+        # against every error and would pass every holdout - and a negative,
+        # which would fail every one, are caught where they are typed. A holdout
+        # of 0 matches no run and would be reported as a distance never measured.
+        argv_backup = list(sys.argv)
+        try:
+            for bad in ("-5", "nan"):
+                sys.argv = ["pika_scene.py", "--fit", "anything",
+                            "--max-error-mm", bad]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(self.scene.main(), 1)
+            sys.argv = ["pika_scene.py", "--fit", "anything",
+                        "--holdout-mm", "0"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.scene.main(), 1)
+        finally:
+            sys.argv = argv_backup
+
+
+class PikaDistanceSweepTests(unittest.TestCase):
+    """The bench driver that walks the distance sweep the scene fit needs.
+
+    No unit is opened and no frame is read in here. What is under test is the
+    judgement the driver carries: what it asks for, what it refuses, what it
+    records, and what the run is allowed to claim at the end. The tools it drives
+    are stood in for at the command boundary, which is the boundary the real ones
+    sit behind.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sweep = load_module(
+            "pika_collect_distance", ROOT / "tools" / "pika_collect_distance.py")
+        cls.scene = load_module("pika_scene_for_sweep_tests",
+                                ROOT / "tools" / "pika_scene.py")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.session = os.path.join(self.tmp.name, "m4")
+
+    def summary(self, label, tracks=7, axis="vertical", control_mean=0.4,
+                line_like=True, observations=8, correlation=0.2):
+        """What `pika_scene.py --write` leaves behind for one placement."""
+        return {
+            "recording": os.path.join(self.session, label),
+            "label": label, "width": 1280, "height": 960,
+            "observations": observations,
+            "shape": {"line_like": line_like, "blobs": tracks,
+                      "note": "seven lines" if line_like else "a speckle field"},
+            "line_axis": axis,
+            "tracks": [{"id": number, "mid": 400.0 + 60000.0 / 200.0}
+                       for number in range(tracks)],
+            "lit_clipped_pixels": 0, "pattern_mean": 12.0,
+            "control": {"mean": control_mean, "correlation": correlation,
+                        "observations": 8},
+        }
+
+    def bench(self, summaries=None, illuminations=None, fit=None,
+              fit_code=0, capture_code=0, measure_code=0, measure_text=None):
+        """Stand in for every tool the sweep drives, at the command boundary."""
+        state = {"commands": [], "summaries": dict(summaries or {}),
+                 "illuminations": dict(illuminations or {}), "fit": fit,
+                 "fit_code": fit_code, "capture_code": capture_code,
+                 "measure_code": measure_code, "measure_text": measure_text}
+
+        def run_fn(cmd):
+            state["commands"].append(list(cmd))
+            tool = os.path.basename(cmd[1])
+            if tool == "pika_state.py":
+                return 0, ""
+            if tool == "pika_session.py":
+                out = cmd[cmd.index("--out") + 1]
+                if state["capture_code"]:
+                    return state["capture_code"], "the unit was busy"
+                os.makedirs(out, exist_ok=True)
+                label = os.path.basename(out)
+                illumination = state["illuminations"].get(label) or {
+                    "preset": "off" if label.endswith("-control")
+                    else "line-mode-0",
+                    "as_read_back": {"192": 0, "3": 1}}
+                with open(os.path.join(out, "manifest.json"), "w") as handle:
+                    json.dump({"illumination": illumination}, handle)
+                return 0, ""
+            if "--fit" in cmd:
+                fitted = state["fit"] if state["fit"] is not None else {
+                    "status": "validated", "lines": [], "holdout_points": 1,
+                    "holdout_recovered": 1, "holdout_max_error_mm": 2.0,
+                    "max_error_mm": 10.0}
+                return state["fit_code"], json.dumps(fitted)
+            label = os.path.basename(cmd[2])
+            if state["measure_code"]:
+                return (state["measure_code"],
+                        state["measure_text"] or "the measurement failed")
+            if state["measure_text"] is not None:
+                return 0, state["measure_text"]
+            return 0, json.dumps(state["summaries"].get(label)
+                                 or self.summary(label))
+        return state, run_fn
+
+    def ask(self, answers):
+        """The operator, answering in order. The prompts asked come back too."""
+        queue, asked = list(answers), []
+
+        def ask_fn(prompt):
+            asked.append(prompt)
+            return queue.pop(0) if queue else ""
+        return ask_fn, asked
+
+    def quiet(self):
+        return lambda *text: None
+
+    def manifest(self):
+        with open(os.path.join(self.session, "collect.json")) as handle:
+            return json.load(handle)
+
+
+    def test_the_distance_the_fit_divides_by_is_read_off_the_tape(self):
+        # The plan says 200 mm. The rig says 199.5, or it says 203. The number the
+        # fit divides by has to be the second one, and the first one has to stay
+        # beside it, because the gap between them is a fact about the bench that
+        # no later tool can recover.
+        state, run_fn = self.bench()
+        ask_fn, asked = self.ask(["149.5", "199.5", "250.5"])
+        code = self.sweep.main(["--session", self.session, "--distances",
+                                "150", "200", "250", "--holdout-mm", "250",
+                                "--repeats", "0", "--yes", "--skip-state-check"],
+                               ask=ask_fn, log=self.quiet(), run_fn=run_fn)
+        self.assertEqual(code, 0)
+        measuring = [cmd for cmd in state["commands"]
+                     if os.path.basename(cmd[1]) == "pika_scene.py"
+                     and "--fit" not in cmd]
+        self.assertEqual(len(measuring), 3)
+        for cmd in measuring:
+            self.assertNotEqual(cmd[cmd.index("--distance-mm") + 1], "200")
+        by_label = {entry["label"]: entry
+                    for entry in self.manifest()["placements"]}
+        self.assertEqual(by_label["flat-200mm"]["measured_mm"], 199.5)
+        self.assertEqual(by_label["flat-200mm"]["requested_mm"], 200.0)
+        self.assertEqual(by_label["flat-200mm"]["deviation_mm"], -0.5)
+        self.assertEqual(by_label["flat-250mm"]["role"], "holdout")
+        self.assertEqual(by_label["flat-250mm"]["measured_mm"], 250.5)
+        # The holdout is captured like every other placement: keeping it out of
+        # the fit is the fit tool's job, and a distance nobody measured is not a
+        # check on anything.
+        self.assertTrue(any(cmd[cmd.index("--lit") + 1] == "line-mode-0"
+                            and cmd[cmd.index("--out") + 1].endswith("flat-250mm")
+                            for cmd in state["commands"]
+                            if os.path.basename(cmd[1]) == "pika_session.py"))
+
+    def test_a_control_is_taken_before_the_lit_run_it_belongs_to(self):
+        # One closed-gate run per lit run, taken first, with the unit dark in
+        # between: the two have to see the same scene, and a control taken after
+        # the emitters have been driven sees the scene as they left it.
+        state, run_fn = self.bench()
+        ask_fn, _ = self.ask(["150", "200", "250"])
+        self.sweep.main(["--session", self.session, "--distances", "150", "200",
+                         "250", "--holdout-mm", "250", "--repeats", "0",
+                         "--yes", "--skip-state-check"],
+                        ask=ask_fn, log=self.quiet(), run_fn=run_fn)
+        captures = [(cmd[cmd.index("--lit") + 1],
+                     os.path.basename(cmd[cmd.index("--out") + 1]))
+                    for cmd in state["commands"]
+                    if os.path.basename(cmd[1]) == "pika_session.py"]
+        self.assertEqual(captures[:2], [("off", "flat-150mm-control"),
+                                        ("line-mode-0", "flat-150mm")])
+        measuring = [cmd for cmd in state["commands"]
+                     if os.path.basename(cmd[1]) == "pika_scene.py"
+                     and "--fit" not in cmd]
+        self.assertEqual(len(measuring), 3)
+        for cmd in measuring:
+            # Each placement is measured against the control taken at that
+            # placement, not against the first one: the ambient the control
+            # carries belongs to the scene as that run saw it.
+            recording = cmd[2]
+            self.assertEqual(cmd[cmd.index("--control") + 1],
+                             recording + "-control")
+
+
+    def test_a_distance_that_is_not_one_is_asked_again_and_never_reaches_fit(self):
+        # The fit divides by this number. A zero, a negative and a typed word are
+        # all one keystroke away at a bench where the hands are holding a target,
+        # and none of them can be found afterwards: the slope just comes out with
+        # the wrong sign and the holdout inherits it.
+        state, run_fn = self.bench()
+        ask_fn, asked = self.ask(["0", "two hundred", "-150", "150", "200", "250"])
+        log = []
+        code = self.sweep.main(["--session", self.session, "--distances", "150",
+                                "200", "250", "--holdout-mm", "250",
+                                "--repeats", "0", "--yes", "--skip-state-check"],
+                               ask=ask_fn, log=log.append, run_fn=run_fn)
+        self.assertEqual(code, 0)
+        self.assertEqual(asked.count("  measured mm > "), 6)
+        self.assertIn("not a distance", "\n".join(log))
+        measuring = [cmd for cmd in state["commands"]
+                     if os.path.basename(cmd[1]) == "pika_scene.py"
+                     and "--fit" not in cmd]
+        self.assertEqual([cmd[cmd.index("--distance-mm") + 1]
+                          for cmd in measuring], ["150", "200", "250"])
+
+    def test_two_placements_at_one_distance_are_refused_before_the_bench(self):
+        # Two runs at one distance say nothing about where the line goes as the
+        # target moves, and the fit needs two distances to have a line to go
+        # through. Said before the target is clamped down, not after.
+        def no_bench(cmd):
+            raise AssertionError("the bench was started for a sweep that cannot "
+                                 "produce a fit: %s" % cmd)
+
+        log = []
+        for argv in (["--distances", "200", "200", "250", "--holdout-mm", "250"],
+                     ["--distances", "150", "200", "--holdout-mm", "250"],
+                     ["--distances", "150", "200", "250", "--holdout-mm", "225"],
+                     ["--distances", "150", "200", "250", "--holdout-mm", "250",
+                      "--max-error-mm", "-5"],
+                     ["--distances", "150", "200", "250", "--holdout-mm", "250",
+                      "--max-error-mm", "nan"]):
+            log.clear()
+            self.assertEqual(self.sweep.main(["--session", self.session,
+                                              "--repeats", "0", "--yes"]
+                                             + argv, ask=lambda prompt: "",
+                                             log=log.append, run_fn=no_bench), 2)
+            self.assertTrue(log, "refused without saying why")
+
+
+    def test_a_control_that_is_not_dark_stops_the_sweep_at_that_placement(self):
+        # A closed-gate run whose difference is not flat is a run whose gates were
+        # not shut. Subtracting it takes the projector out of the pattern and
+        # leaves the sensor's own standing offset labelled as a measurement, which
+        # is the failure the control exists to catch.
+        state, run_fn = self.bench(summaries={
+            "flat-200mm": self.summary("flat-200mm", control_mean=40.0)})
+        ask_fn, _ = self.ask(["150", "200", "250"])
+        log = []
+        code = self.sweep.main(["--session", self.session, "--distances", "150",
+                                "200", "250", "--holdout-mm", "250",
+                                "--repeats", "0", "--yes", "--skip-state-check"],
+                               ask=ask_fn, log=log.append, run_fn=run_fn)
+        self.assertEqual(code, 1)
+        self.assertIn("not dark", "\n".join(log))
+        by_label = {entry["label"]: entry
+                    for entry in self.manifest()["placements"]}
+        self.assertEqual(by_label["flat-200mm"]["status"], "rejected")
+        self.assertEqual(by_label["flat-200mm"]["control_mean"], 40.0)
+        # And it stops there: the sweep does not walk on to the next placement
+        # with a bad point already in it.
+        self.assertFalse(any(os.path.basename(cmd[1]) == "pika_session.py"
+                             and cmd[cmd.index("--out") + 1].endswith("flat-250mm")
+                             for cmd in state["commands"]))
+
+    def test_a_line_that_drops_out_between_placements_is_said_at_that_placement(
+            self):
+        # A traced identity is a rank across the frame. When one line goes dark at
+        # one distance, every line after it moves up a number, and the fit refuses
+        # the whole sweep for it. Learning that from the verdict after five
+        # placements wastes four that were paid for in clamping and taping.
+        state, run_fn = self.bench(summaries={
+            "flat-250mm": self.summary("flat-250mm", tracks=6)})
+        ask_fn, _ = self.ask(["150", "200", "250"])
+        log = []
+        code = self.sweep.main(["--session", self.session, "--distances", "150",
+                                "200", "250", "--holdout-mm", "250",
+                                "--repeats", "0", "--yes", "--skip-state-check"],
+                               ask=ask_fn, log=log.append, run_fn=run_fn)
+        self.assertEqual(code, 1)
+        self.assertIn("rank across the frame", "\n".join(log))
+        entry = [item for item in self.manifest()["placements"]
+                 if item["label"] == "flat-250mm"][0]
+        self.assertEqual(entry["status"], "rejected")
+        self.assertFalse(any("--fit" in cmd for cmd in state["commands"]))
+
+    def test_settings_that_move_mid_sweep_are_said_at_the_placement(self):
+        # A distance fit assumes the only thing that changed between runs is where
+        # the target stands. Exposure and the gate writes change what the pattern
+        # looks like on the sensor, so a sweep that drifts is two experiments -
+        # and the fit refuses it, which is why the drift is named here.
+        state, run_fn = self.bench(illuminations={
+            "flat-200mm": {"preset": "line-mode-0",
+                           "as_read_back": {"192": 0, "3": 1, "2026": 2000}}})
+        ask_fn, _ = self.ask(["150", "200", "250"])
+        log = []
+        code = self.sweep.main(["--session", self.session, "--distances", "150",
+                                "200", "250", "--holdout-mm", "250",
+                                "--repeats", "0", "--yes", "--skip-state-check"],
+                               ask=ask_fn, log=log.append, run_fn=run_fn)
+        self.assertEqual(code, 1)
+        self.assertIn("different device settings", "\n".join(log))
+
+    def test_a_speckle_field_is_not_taken_as_a_set_of_lines(self):
+        # The count of peaks cannot tell a set of lines from a field of grains;
+        # only the shape can, and a row matched across a speckle field is a match
+        # between grains of one field. The fit refuses such a scene, and the sweep
+        # refuses to collect one.
+        state, run_fn = self.bench(summaries={
+            "flat-150mm": self.summary("flat-150mm", line_like=False)})
+        ask_fn, _ = self.ask(["150", "200", "250"])
+        log = []
+        code = self.sweep.main(["--session", self.session, "--distances", "150",
+                                "200", "250", "--holdout-mm", "250",
+                                "--repeats", "0", "--yes", "--skip-state-check"],
+                               ask=ask_fn, log=log.append, run_fn=run_fn)
+        self.assertEqual(code, 1)
+        self.assertIn("not line-like", "\n".join(log))
+        self.assertFalse(any("--fit" in cmd for cmd in state["commands"]))
+
+
+    def test_a_sweep_resumes_without_asking_twice_for_one_placement(self):
+        # The expensive part of a sweep is the bench: the target clamped, the tape
+        # read, the placement remembered. An interrupted run has to pick up where
+        # it stopped, and a resume that re-asks for captured placements is a sweep
+        # that has to be done again from the beginning.
+        _, run_fn = self.bench()
+        ask_fn, asked = self.ask(["150", "q"])
+        self.assertEqual(self.sweep.main(["--session", self.session, "--distances",
+                                          "150", "200", "250", "--holdout-mm",
+                                          "250", "--repeats", "0", "--yes",
+                                          "--skip-state-check"],
+                                         ask=ask_fn, log=self.quiet(),
+                                         run_fn=run_fn), 1)
+        # Stopping at one placement stops the sweep: the distances no longer span
+        # what was asked for, so the run does not walk on and ask again.
+        self.assertEqual(asked.count("  measured mm > "), 2)
+        state, run_fn = self.bench()
+        ask_fn, asked = self.ask(["200", "250"])
+        self.assertEqual(self.sweep.main(["--session", self.session, "--distances",
+                                          "150", "200", "250", "--holdout-mm",
+                                          "250", "--repeats", "0", "--yes",
+                                          "--skip-state-check"],
+                                         ask=ask_fn, log=self.quiet(),
+                                         run_fn=run_fn), 0)
+        self.assertEqual(asked.count("  measured mm > "), 2)
+        entries = self.manifest()["placements"]
+        self.assertEqual(len(entries), 3)
+        self.assertEqual([entry["measured_mm"] for entry in entries],
+                         [150.0, 200.0, 250.0])
+
+    def test_a_tolerance_changed_on_a_resume_is_not_taken(self):
+        # --max-error-mm decides the verdict. Chosen before the sweep it is a
+        # tolerance; retyped after the error has been printed it is a number
+        # picked to pass, and the resume that lets it through has no result worth
+        # the word.
+        state, run_fn = self.bench()
+        ask_fn, _ = self.ask(["150", "200", "250"])
+        self.sweep.main(["--session", self.session, "--distances", "150", "200",
+                         "250", "--holdout-mm", "250", "--repeats", "0",
+                         "--max-error-mm", "10", "--yes", "--skip-state-check"],
+                        ask=ask_fn, log=self.quiet(), run_fn=run_fn)
+        state, run_fn = self.bench()
+        log = []
+        self.sweep.main(["--session", self.session, "--distances", "150", "200",
+                         "250", "--holdout-mm", "250", "--repeats", "0",
+                         "--max-error-mm", "500", "--yes", "--skip-state-check"],
+                        ask=lambda prompt: "", log=log.append, run_fn=run_fn)
+        fitting = [cmd for cmd in state["commands"] if "--fit" in cmd]
+        self.assertEqual(len(fitting), 1)
+        self.assertEqual(fitting[0][fitting[0].index("--max-error-mm") + 1], "10")
+        self.assertIn("not a tolerance", "\n".join(log))
+
+    def test_the_verdict_is_the_fit_tool_s_own_exit_code(self):
+        # Two tools, one number. A sweep whose fit comes back not validated has to
+        # leave the shell with the code that says so, or the sweep reads as a
+        # result to whatever ran it.
+        for status, code in (("validated", 0), ("holdout-failed", 3),
+                             ("fitted", 3), ("refused", 2)):
+            state, run_fn = self.bench(
+                fit={"status": status, "lines": [], "note": "for the report"},
+                fit_code=code)
+            ask_fn, _ = self.ask(["150", "200", "250"])
+            log = []
+            self.assertEqual(self.sweep.main(["--session", self.session,
+                                              "--distances", "150", "200", "250",
+                                              "--holdout-mm", "250", "--repeats",
+                                              "0", "--yes", "--skip-state-check"],
+                                             ask=ask_fn, log=log.append,
+                                             run_fn=run_fn), code, status)
+            self.assertIn("VERDICT", "\n".join(log))
+        self.assertEqual(self.manifest()["fit"]["status"], "refused")
+
+    def test_stopping_partway_fits_nothing(self):
+        # A sweep abandoned halfway is not a fit over the placements that happen to
+        # have been taken: the distances no longer span what was asked for, and a
+        # slope read off a truncated range is a slope nobody asked for.
+        state, run_fn = self.bench()
+        ask_fn, _ = self.ask(["150", "q"])
+        log = []
+        self.assertEqual(self.sweep.main(["--session", self.session, "--distances",
+                                          "150", "200", "250", "--holdout-mm",
+                                          "250", "--repeats", "0", "--yes",
+                                          "--skip-state-check"],
+                                         ask=ask_fn, log=log.append,
+                                         run_fn=run_fn), 1)
+        self.assertIn("nothing was fitted", "\n".join(log))
+        self.assertFalse(any("--fit" in cmd for cmd in state["commands"]))
+
+
+    def test_a_capture_that_did_not_finish_is_recorded_and_stops_the_sweep(self):
+        # A capture that failed leaves a directory behind and a unit that may or
+        # may not have put its gates back. Neither is a data point, and neither is
+        # recoverable by measuring it anyway: the run says so and stops.
+        state, run_fn = self.bench(capture_code=2)
+        log = []
+        self.assertEqual(self.sweep.main(["--session", self.session, "--distances",
+                                          "150", "200", "250", "--holdout-mm",
+                                          "250", "--repeats", "0", "--yes",
+                                          "--skip-state-check"],
+                                         ask=lambda prompt: "150", log=log.append,
+                                         run_fn=run_fn), 1)
+        self.assertIn("did not complete", "\n".join(log))
+        entry = self.manifest()["placements"][0]
+        self.assertEqual(entry["status"], "failed")
+        self.assertFalse(any(os.path.basename(cmd[1]) == "pika_scene.py"
+                             for cmd in state["commands"]))
+
+    def test_the_unit_is_asked_whether_it_is_clean_before_anything_is_captured(
+            self):
+        # A gate left lit by an earlier run is in both the control and the lit run,
+        # and the subtraction then takes the projector out of the pattern. The
+        # audit is what says the bench is starting from dark.
+        def no_capture(cmd):
+            raise AssertionError("a capture was taken without the unit being "
+                                 "audited first: %s" % cmd)
+
+        state, run_fn = self.bench()
+        real = run_fn
+
+        def audit_busy(cmd):
+            if os.path.basename(cmd[1]) == "pika_state.py":
+                return 2, "prop 152 reads 1, not 0"
+            return real(cmd)
+
+        log = []
+        self.assertEqual(self.sweep.main(["--session", self.session, "--distances",
+                                          "150", "200", "250", "--holdout-mm",
+                                          "250", "--repeats", "0", "--yes"],
+                                         ask=lambda prompt: "", log=log.append,
+                                         run_fn=audit_busy), 2)
+        self.assertIn("did not come back clean", "\n".join(log))
+        self.assertFalse(any(os.path.basename(cmd[1]) == "pika_session.py"
+                             for cmd in state["commands"]))
+        # And the audit is the first thing run, before any question is asked.
+        state, run_fn = self.bench()
+        self.sweep.main(["--session", self.session, "--distances", "150", "200",
+                         "250", "--holdout-mm", "250", "--repeats", "0"],
+                        ask=lambda prompt: "n", log=self.quiet(), run_fn=run_fn)
+        self.assertEqual(os.path.basename(state["commands"][0][1]),
+                         "pika_state.py")
+
+    def test_the_plan_can_be_read_without_opening_a_unit_or_writing_a_file(self):
+        # The sweep is several placements, a control each, and a tape reading each.
+        # Reading that off before starting is free, and it is how the order and the
+        # holdout get checked by a person rather than by the run.
+        def nothing_happens(cmd):
+            raise AssertionError("a tool was run for a plan-only sweep: %s" % cmd)
+
+        log = []
+        self.assertEqual(self.sweep.main(["--session", self.session, "--distances",
+                                          "150", "200", "250", "--holdout-mm",
+                                          "250", "--repeats", "1", "--plan-only"],
+                                         ask=lambda prompt: "", log=log.append,
+                                         run_fn=nothing_happens), 0)
+        printed = "\n".join(log)
+        self.assertIn("flat-250mm (holdout)", printed)
+        self.assertIn("flat-150mm-r2", printed)
+        log = []
+        self.assertEqual(self.sweep.main(["--session", self.session, "--distances",
+                                          "150", "200", "250", "--holdout-mm",
+                                          "250", "--repeats", "0", "--dry-run"],
+                                         ask=lambda prompt: "", log=log.append,
+                                         run_fn=nothing_happens), 0)
+        printed = "\n".join(log)
+        self.assertIn("--lit off", printed)
+        self.assertIn("--lit line-mode-0", printed)
+        self.assertIn("--control", printed)
+        self.assertFalse(os.path.exists(os.path.join(self.session,
+                                                     "collect.json")))
+
+
+    def test_a_measurement_that_did_not_finish_stops_the_sweep(self):
+        # A placement whose measurement failed has no scene.json for the fit.
+        # Carrying on would fit a sweep with a hole in it and print the error of
+        # what survived as though it were the error of the sweep.
+        state, run_fn = self.bench(measure_code=1)
+        ask_fn, _ = self.ask(["150", "200", "250"])
+        code = self.sweep.main(["--session", self.session, "--distances",
+                                "150", "200", "250", "--holdout-mm", "250",
+                                "--repeats", "0", "--yes", "--skip-state-check"],
+                               ask=ask_fn, log=self.quiet(), run_fn=run_fn)
+        self.assertEqual(code, 1)
+        entries = self.manifest()["placements"]
+        self.assertEqual(1, len(entries))
+        self.assertEqual("failed", entries[0]["status"])
+        self.assertTrue(entries[0]["problems"])
+        self.assertFalse([cmd for cmd in state["commands"] if "--fit" in cmd])
+
+    def test_a_measurement_that_came_back_unreadable_is_not_a_data_point(self):
+        # Exit code zero and output that is not a scene summary is still no
+        # measurement. Parsing it quietly would put a placement in the manifest
+        # with no distance, no axis and no lines behind it.
+        state, run_fn = self.bench(measure_text="traceback: something else")
+        ask_fn, _ = self.ask(["150", "200", "250"])
+        code = self.sweep.main(["--session", self.session, "--distances",
+                                "150", "200", "250", "--holdout-mm", "250",
+                                "--repeats", "0", "--yes", "--skip-state-check"],
+                               ask=ask_fn, log=self.quiet(), run_fn=run_fn)
+        self.assertEqual(code, 1)
+        self.assertEqual("failed", self.manifest()["placements"][0]["status"])
+        self.assertFalse([cmd for cmd in state["commands"] if "--fit" in cmd])
+
+    def test_overwrite_takes_a_finished_placement_again(self):
+        # Resume is the default because the bench is expensive. When the operator
+        # says otherwise, the placement is taken again and the record replaces the
+        # old one rather than sitting beside it: two entries for one label would
+        # put the same distance into the fit twice.
+        base = ["--session", self.session, "--distances", "150", "200", "250",
+                "--holdout-mm", "250", "--repeats", "0", "--yes",
+                "--skip-state-check"]
+        ask_fn, _ = self.ask(["150", "200", "250"])
+        self.assertEqual(0, self.sweep.main(base, ask=ask_fn,
+                                            log=self.quiet(),
+                                            run_fn=self.bench()[1]))
+        state, run_fn = self.bench()
+        ask_again, _ = self.ask(["151", "201", "251"])
+        code = self.sweep.main(base + ["--overwrite"], ask=ask_again,
+                               log=self.quiet(), run_fn=run_fn)
+        self.assertEqual(code, 0)
+        captured = [cmd for cmd in state["commands"]
+                    if os.path.basename(cmd[1]) == "pika_session.py"]
+        self.assertEqual(6, len(captured))
+        entries = self.manifest()["placements"]
+        self.assertEqual(3, len(entries))
+        self.assertEqual([151.0, 201.0, 251.0],
+                         [entry["measured_mm"] for entry in entries])
 
 
 class PikaBulkStreamFramingTests(unittest.TestCase):
