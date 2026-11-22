@@ -42,6 +42,16 @@ One placement, in order
      Runs at different settings are different experiments and the fit refuses
      them; learning that after five placements is five placements wasted.
 
+Repeats
+-------
+`--repeats N` puts a second (and third) capture of every placement in the plan,
+labelled `-r2`, `-r3`. Nothing moves for those: the same target, in the same
+clamp, at the same tape reading, captured again. The gap between the two readings
+is the error bar every distance number in the sweep inherits - without it the
+holdout error is one draw, and there is no way to say whether 2.5 mm is the rig
+or the toolchain. An empty line at a repeat means "no repeat for this placement":
+the sweep carries on and the fit reports no repeatability.
+
 Resume
 ------
 Every placement is written to `<session>/collect.json` as it finishes, so an
@@ -272,9 +282,17 @@ def distance_problems(distance, placement, captured, min_separation,
                         % (distance, tape_tolerance, placement['requested_mm']))
     if placement['role'] == 'train':
         for other in captured:
-            if other.get('label') == placement['label']:
-                continue
             if other.get('role') != 'train':
+                continue
+            if other.get('measured_mm') is None:
+                continue
+            # The placement this one repeats, and any other repeat of it: one
+            # target, one clamp, one distance - which is what a repeat is for.
+            # Matched on the requested placement rather than the label, because
+            # `-r2` is not the label of the placement it repeats: matching on
+            # labels never fires, and the operator is told that the only correct
+            # answer at a repeat is a clash.
+            if same_mm(other.get('requested_mm'), placement['requested_mm']):
                 continue
             if abs(other['measured_mm'] - distance) < min_separation:
                 problems.append('%g mm is within %g mm of %s, already captured '
@@ -300,23 +318,80 @@ The unit emits nothing while you answer: every capture is its own session run
 and puts the gates back to dark on the way out whatever it does."""
 
 
-def ask_measured(placement, captured, args, ask, log):
+def first_reading(captured, placement):
+    """The capture this repeat is a second reading of, if the sweep has one.
+
+    Matched on the requested placement, not the label: `-r2` belongs to the same
+    target in the same clamp as the placement it is named after, and the pair of
+    them is one measurement taken twice rather than two measurements.
+    """
+    for entry in captured:
+        if (entry.get('role') == placement['role']
+                and entry.get('measured_mm') is not None
+                and same_mm(entry.get('requested_mm'),
+                            placement['requested_mm'])
+                and int(entry.get('repeat') or 0) < int(placement['repeat'])):
+            return entry
+    return None
+
+
+def ask_measured(placement, captured, args, ask, log, taken_now=None):
     """The distance the tape says for one placement, or STOP or SKIP.
 
     Asked, not assumed. The number the fit divides by is the distance the target
     actually stood at; the requested placement is only where the rig was aimed,
     and recording it as though it were the measurement is exactly the
     false-precision this sweep exists to avoid.
+
+    A repeat is asked for in different words, because the bench does something
+    different with it: nothing. Left with the same prompt as a fresh placement,
+    `flat-150mm-r2` reads as "go and put the target back at 150 mm", which invites
+    the operator to move something that was not meant to move - or to give up on
+    the repeat, which is the error bar the sweep then does not have.
+
+    `taken_now` says which placements this run captured itself. A repeat of a
+    placement captured in an earlier run cannot be a second reading of one
+    placement - the target has been taken off the rig and put back since - so it
+    is asked for as a re-setting, and said to be one. Two numbers out of the same
+    directory that mean different things is how a bench starts believing figures
+    it has no business believing.
     """
+    taken_now = taken_now or set()
     log('')
     log('%s - %s' % (placement['label'],
                      'held out of the fit and recovered from it'
                      if placement['role'] == 'holdout'
                      else 'fitted through'))
-    log('  Put the target at %g mm, clamp it down, then read the tape.'
-        % placement['requested_mm'])
-    log('  Type the measured millimetres. An empty line skips this placement; '
-        "q stops the sweep.")
+    if placement['repeat']:
+        original = first_reading(captured, placement)
+        named = original['label'] if original else 'the placement before it'
+        if original and original['label'] in taken_now:
+            log('  Repeat %d of %s: the target does NOT move.'
+                % (placement['repeat'] + 1, named))
+            log('  Do not unclamp, re-aim or re-tape anything. This is a second '
+                'reading of one placement, and the gap between the two readings '
+                'is the error bar on every distance number in this sweep.')
+            log('  Type what you typed for %s (%g mm), unless you took the tape '
+                'to the rig again.' % (named, original['measured_mm']))
+        else:
+            log('  Repeat %d of %s, asked for in a later run than that capture: '
+                'the target has come off the rig since, so this cannot be a '
+                'second reading of one placement.'
+                % (placement['repeat'] + 1, named))
+            log('  Put it back at %s and clamp it the way it was clamped before, '
+                'then read the tape. The gap that produces includes how well the '
+                'target goes back, which is a wider bar than a back-to-back '
+                'repeat; the fit reports both in the same place, and only the '
+                'back-to-back one is the toolchain on its own.'
+                % ('%g mm' % original['measured_mm'] if original
+                   else 'the distance this placement asks for'))
+        log('  An empty line means no repeat for this placement: the sweep loses '
+            'the error bar on it and carries on. q stops the sweep.')
+    else:
+        log('  Put the target at %g mm, clamp it down, then read the tape.'
+            % placement['requested_mm'])
+        log('  Type the measured millimetres. An empty line skips this placement; '
+            "q stops the sweep.")
     while True:
         answer = str(ask('  measured mm > ')).strip()
         if answer.lower() in ('q', 'quit', 'stop'):
@@ -613,6 +688,19 @@ def done_entry(manifest, label):
     return None
 
 
+def entry_for(manifest, label):
+    """Whatever the sweep record says about one label, under any status.
+
+    `done_entry` answers "is this placement in the can". This answers "has this
+    placement been tried at all", which is what a skip has to know before it is
+    allowed to write over a record.
+    """
+    for entry in manifest.get('placements') or []:
+        if entry.get('label') == label:
+            return entry
+    return None
+
+
 def capture_one(args, placement, measured, previous, first_illumination,
                 log, run_fn):
     """One placement: control, lit run, measurement, and whether it holds up.
@@ -674,6 +762,10 @@ def main(argv=None, ask=input, log=print, run_fn=None):
                   else ' (holdout)') for entry in plan))
     log('fit through the rest, recover %g mm from it, accept it to within %g mm'
         % (args.holdout_mm, args.max_error_mm))
+    if any(entry['repeat'] for entry in plan):
+        log('the -rN placements are second captures of the placement above them: '
+            'the target does not move, and the gap between the two readings is '
+            'the error bar on every distance in this sweep')
     if args.plan_only:
         for entry in plan:
             log('  %-16s %s' % (entry['label'], entry['role']))
@@ -688,6 +780,23 @@ def main(argv=None, ask=input, log=print, run_fn=None):
         log('resuming %s: %d placement(s) already captured'
             % (args.session, sum(1 for entry in manifest['placements']
                                  if entry.get('status') == 'done')))
+    for placement in plan:
+        # A capture on disk that this sweep is not going to use is the most
+        # expensive confusion available at a bench: the rig was set up, the
+        # emitters ran, and the fit will never see any of it. Said here, before
+        # anything is asked for, rather than left for whoever reads the
+        # directory afterwards.
+        if done_entry(manifest, placement['label']):
+            continue
+        scene = os.path.join(args.session, placement['label'], 'scene.json')
+        if not os.path.exists(scene):
+            continue
+        earlier = entry_for(manifest, placement['label'])
+        log('WARNING: %s has a measurement on disk (%s)%s, and this sweep will '
+            'not fit it. --overwrite takes it again; leaving it out means the '
+            'capture was paid for and never used'
+            % (placement['label'], scene,
+               ' - the record says %s' % earlier['status'] if earlier else ''))
     # The tolerance is fixed before the sweep, so resuming with a different one
     # is moving the goal posts after seeing the error. The recorded value wins,
     # and says so out loud.
@@ -737,6 +846,7 @@ def main(argv=None, ask=input, log=print, run_fn=None):
             log('nothing was captured')
             return 1
     captured, previous, first_illumination, stopped = [], None, None, False
+    taken_now = set()
     for placement in plan:
         existing = done_entry(manifest, placement['label'])
         if existing and not args.overwrite:
@@ -748,13 +858,24 @@ def main(argv=None, ask=input, log=print, run_fn=None):
             first_illumination = (first_illumination
                                   or existing.get('illumination'))
             continue
-        measured = ask_measured(placement, captured, args, ask, log)
+        measured = ask_measured(placement, captured, args, ask, log, taken_now)
         if measured is STOP:
             stopped = True
             break
         if measured is SKIP:
-            record_placement(manifest, placement, 'skipped')
-            save_session(args.session, manifest)
+            earlier = entry_for(manifest, placement['label'])
+            if earlier and earlier.get('recording'):
+                # Skipping is not forgetting. There is a capture on disk under
+                # this label and a reason in the record for why it was not taken
+                # into the sweep; blanking that record would leave a directory
+                # the next person cannot account for and no way to find out why.
+                log('  %s skipped: the capture already on disk (%s, last '
+                    'recorded %s) stays out of the fit, and collect.json keeps '
+                    'saying why' % (placement['label'], earlier['recording'],
+                                    earlier['status']))
+            else:
+                record_placement(manifest, placement, 'skipped')
+                save_session(args.session, manifest)
             continue
         status, problems, summary, recording, control, illumination = \
             capture_one(args, placement, measured, previous, first_illumination,
@@ -776,6 +897,7 @@ def main(argv=None, ask=input, log=print, run_fn=None):
             % (placement['label'], measured, entry['tracks'], entry['axis'],
                entry['observations'], entry['pattern_mean'] or 0.0))
         captured.append(entry)
+        taken_now.add(entry['label'])
         previous = entry
         first_illumination = first_illumination or illumination
     if stopped:

@@ -4616,7 +4616,6 @@ class PikaDistanceSweepTests(unittest.TestCase):
         self.assertIn("nothing was fitted", "\n".join(log))
         self.assertFalse(any("--fit" in cmd for cmd in state["commands"]))
 
-
     def test_a_capture_that_did_not_finish_is_recorded_and_stops_the_sweep(self):
         # A capture that failed leaves a directory behind and a unit that may or
         # may not have put its gates back. Neither is a data point, and neither is
@@ -4754,6 +4753,135 @@ class PikaDistanceSweepTests(unittest.TestCase):
         self.assertEqual(3, len(entries))
         self.assertEqual([151.0, 201.0, 251.0],
                          [entry["measured_mm"] for entry in entries])
+
+    def test_a_repeat_is_asked_for_as_a_second_reading_not_a_new_placement(self):
+        # A repeat is one placement captured twice, and the only thing the bench is
+        # supposed to do with it is nothing. Asked in the same words as a fresh
+        # placement, `-r2` at 150 mm reads as "go and put the target back at
+        # 150 mm" - and then the one correct answer, the same tape reading, is
+        # refused as a distance clash. An operator who is told both of those skips
+        # the repeat, and the sweep loses the error bar it was there to get.
+        base = ["--session", self.session, "--distances", "150", "200", "250",
+                "--holdout-mm", "250", "--repeats", "1", "--yes",
+                "--skip-state-check"]
+        state, run_fn = self.bench()
+        ask_fn, asked = self.ask(["150", "150", "200", "200", "250", "250"])
+        log = []
+        self.assertEqual(0, self.sweep.main(base, ask=ask_fn, log=log.append,
+                                            run_fn=run_fn))
+        # Six placements asked for, six answers taken, and no confirmation asked
+        # for along the way: the repeat of a distance is not a second placement at
+        # that distance.
+        self.assertEqual(6, asked.count("  measured mm > "))
+        self.assertEqual(0, asked.count(
+            "  type it again, or y to take it anyway > "))
+        said = "\n".join(log)
+        self.assertIn("Repeat 2 of flat-150mm: the target does NOT move", said)
+        self.assertIn("Type what you typed for flat-150mm (150 mm)", said)
+        entries = self.manifest()["placements"]
+        self.assertEqual(6, len(entries))
+        self.assertTrue(all(entry["status"] == "done" for entry in entries))
+        self.assertEqual([150.0, 150.0, 200.0, 200.0, 250.0, 250.0],
+                         [entry["measured_mm"] for entry in entries])
+
+    def test_a_repeat_taken_in_a_later_run_is_said_to_be_a_re_setting(self):
+        # A repeat only measures the toolchain when nothing was touched between
+        # the two captures. Resumed into a later run, the target has been off the
+        # rig and back on since, and the number that comes out says something
+        # about the bench as well. That has to be said out loud: two numbers in
+        # one column of one report otherwise read as the same measurement to
+        # whoever reads them next.
+        distances = ["--session", self.session, "--distances", "150", "200",
+                     "250", "--holdout-mm", "250", "--yes",
+                     "--skip-state-check"]
+        ask_fn, _ = self.ask(["150", "200", "250"])
+        self.assertEqual(0, self.sweep.main(distances + ["--repeats", "0"],
+                                            ask=ask_fn, log=self.quiet(),
+                                            run_fn=self.bench()[1]))
+        state, run_fn = self.bench()
+        ask_again, asked = self.ask(["150", "200", "250"])
+        log = []
+        self.assertEqual(0, self.sweep.main(distances + ["--repeats", "1"],
+                                            ask=ask_again, log=log.append,
+                                            run_fn=run_fn))
+        # Only the repeats are asked for: the primaries are in the can.
+        self.assertEqual(3, asked.count("  measured mm > "))
+        said = "\n".join(log)
+        self.assertIn("asked for in a later run than that capture", said)
+        self.assertIn("wider bar than a back-to-back repeat", said)
+        self.assertNotIn("the target does NOT move", said)
+
+    def test_skipping_a_repeat_keeps_the_capture_already_on_disk_accounted_for(self):
+        # An empty line at a repeat means "no second reading of this placement". It
+        # must not also mean the capture already sitting under that label never
+        # happened: the recording on disk and the reason it was or was not taken
+        # into the sweep are the only record of bench time already paid for.
+        base = ["--session", self.session, "--distances", "150", "200", "250",
+                "--holdout-mm", "250", "--repeats", "1", "--yes",
+                "--skip-state-check"]
+        ask_fn, _ = self.ask(["150", "150", "200", "200", "250", "250"])
+        self.assertEqual(0, self.sweep.main(base, ask=ask_fn,
+                                            log=self.quiet(),
+                                            run_fn=self.bench()[1]))
+        before = [entry for entry in self.manifest()["placements"]
+                  if entry["label"] == "flat-150mm-r2"][0]
+        state, run_fn = self.bench()
+        ask_again, _ = self.ask(["150", "", "200", "", "250", ""])
+        log = []
+        self.assertEqual(0, self.sweep.main(base + ["--overwrite"],
+                                            ask=ask_again, log=log.append,
+                                            run_fn=run_fn))
+        after = [entry for entry in self.manifest()["placements"]
+                 if entry["label"] == "flat-150mm-r2"][0]
+        self.assertEqual("done", after["status"])
+        self.assertEqual(before["recording"], after["recording"])
+        self.assertEqual(before["measured_mm"], after["measured_mm"])
+        self.assertIn("stays out of the fit", "\n".join(log))
+        # And it really is out of the fit: only the three placements taken this
+        # time are handed to the tool that divides by them.
+        fitted = [cmd for cmd in state["commands"] if "--fit" in cmd][0]
+        self.assertEqual(3, len([path for path in fitted
+                                 if path.endswith("scene.json")]))
+        self.assertFalse(any("flat-150mm-r2" in path for path in fitted))
+
+    def test_a_measurement_on_disk_that_the_sweep_will_not_use_is_said_out_loud(self):
+        # The most expensive confusion at a bench is a capture that was paid for
+        # and never fitted: the target was clamped, the tape was read, the emitters
+        # ran, and the fit is never handed any of it. That happens when a
+        # placement is recorded skipped or rejected after it was already captured,
+        # so the directory is there and nothing says so.
+        ask_fn, _ = self.ask(["150", "200", "250"])
+        self.assertEqual(0, self.sweep.main(
+            ["--session", self.session, "--distances", "150", "200", "250",
+             "--holdout-mm", "250", "--repeats", "0", "--yes",
+             "--skip-state-check"], ask=ask_fn, log=self.quiet(),
+            run_fn=self.bench()[1]))
+        orphan = os.path.join(self.session, "flat-150mm-r2")
+        os.makedirs(orphan)
+        with open(os.path.join(orphan, "scene.json"), "w") as handle:
+            json.dump({"recording": orphan}, handle)
+        state, run_fn = self.bench()
+        queue, transcript = ["150", "200", "250"], []
+
+        def ask_again(prompt):
+            # Shares one list with the log so the order the operator saw them in
+            # is the order this test can check.
+            transcript.append("ask: %s" % prompt)
+            return queue.pop(0) if queue else ""
+
+        self.assertEqual(0, self.sweep.main(
+            ["--session", self.session, "--distances", "150", "200", "250",
+             "--holdout-mm", "250", "--repeats", "1", "--yes",
+             "--skip-state-check"], ask=ask_again, log=transcript.append,
+            run_fn=run_fn))
+        said = "\n".join(transcript)
+        self.assertIn("flat-150mm-r2 has a measurement on disk", said)
+        self.assertIn("this sweep will not fit it", said)
+        # Said before anything was asked, and the placement is still offered: the
+        # warning is not a decision the tool makes on the operator's behalf.
+        self.assertLess(said.index("has a measurement on disk"),
+                        said.index("ask:   measured mm > "))
+        self.assertEqual(3, transcript.count("ask:   measured mm > "))
 
 
 class PikaBulkStreamFramingTests(unittest.TestCase):

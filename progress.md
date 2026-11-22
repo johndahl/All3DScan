@@ -28,8 +28,8 @@ written up under "Milestone 2 acceptance" below.
 | --- | --- |
 | 1 Evidence and baselines | done |
 | 2 Reliable laser-mode session | **run on the bench 2026-11-22**; unplug case not run |
-| 3 Data and timing model | offline half done — framing, replay, axis, tracer, control subtraction, distance-fit code; **the bench half (captures at several measured distances) has not been run** |
-| 4 Calibration for reconstruction | 4027 access closed; the fit tool exists, runs on the captures and now reports its own validity; **no distance sweep, so no metric scale and nothing validated** |
+| 3 Data and timing model | offline half done — framing, replay, axis, tracer, control subtraction, distance-fit code; **bench half run 2026-11-22 at 150/200/250/300 mm (`captures/m4`); the repeats that would put an error bar on it were skipped** |
+| 4 Calibration for reconstruction | 4027 access closed; the fit tool exists, runs on the captures and reports its own validity; **m4 came back validated — the held-out 250 mm recovered to 2.52 mm against a 10 mm tolerance — with no repeatability bar yet** |
 | 5 Laser depth offline | not started — waiting on milestone 3's bench half |
 | 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
@@ -935,6 +935,65 @@ something that is not a scene summary marking its placement failed and stopping
 before the fit, and `--overwrite` replacing a finished placement's record instead
 of adding a second entry for one label. `python3 -m unittest tests.test_python_tools`:
 281 tests, OK (2 skipped, device-dependent).
+
+## The sweep ran on the bench, and the repeats were the part that did not work (2026-11-22)
+
+`captures/m4/` is a real sweep: 150, 200, 250 and 300 mm (the tape said 298 at the
+last one), seven lines traced along the vertical axis at every placement, a
+closed-gate control beside each, and the fit over 150/200/300 scored against 250
+mm held out. It came back `validated`: the held-out 250 mm was recovered for all
+seven lines to within **2.52 mm** of the tape, against the 10 mm tolerance fixed
+before the sweep started, exit 0. That is the first number this project has
+produced that says how far wrong it is, rather than that it made a point cloud.
+
+It is also one draw. `--repeats 1` was in the command line and every `-r2`
+placement was skipped, so the fit reports `repeatability.placements_measured: 0`
+and there is no error bar under the 2.52 mm — nothing separates the rig's
+repeatability from the toolchain's.
+
+**Why the repeats were skipped, in the tool's fault.** At a repeat the tool said
+exactly what it says at a fresh placement — "Put the target at 150 mm, clamp it
+down, then read the tape" — and then refused the only correct answer: *"150 mm is
+within 5 mm of flat-150mm, already captured at 150 mm"*. The separation check that
+is documented to exempt a repeat matched on the **label**, and `flat-150mm-r2` is
+not the label of the placement it repeats, so the exemption never fired. A
+placement introduced in the same words as a new one, whose correct answer is then
+refused as a clash, is a placement that gets skipped — and the sweep loses the
+error bar it was there to get.
+
+**Fixed.** The separation check matches the requested placement now, so the same
+tape reading twice is accepted without being argued about. A repeat is asked for in
+its own words: the target does not move, nothing is unclamped, and the gap between
+the two readings is the error bar on every distance in the sweep. A repeat asked
+for in a *later* run than the capture it repeats is said to be one — the target has
+come off the rig since, so the number includes how well it goes back, which is a
+wider bar than a back-to-back repeat, and both land in the same column of the same
+report.
+
+**And the skips had costed data.** `flat-150mm-r2` and `flat-200mm-r2` in
+`captures/m4/` were captured at 19:32 and 19:36 — frames.raw, manifest, scene.json,
+six lines at the first and seven at the second — and a later run recorded both as
+`skipped` with no recording and no reason, because pressing enter at a placement
+wrote a fresh empty record over whatever was there. Two directories of bench time
+now sit in the session accounted for as never having happened, and the fit is not
+given them. An empty line now means "no repeat for this placement" and leaves the
+earlier record alone, and a measurement on disk that the sweep will not fit is
+named out loud before anything is asked for.
+
+**Tests.** Four more on the sweep tool at the same boundary: the same tape reading
+twice accepted with no confirmation asked for, a repeat taken in a later run said
+to be a re-setting rather than a second reading, a skip leaving a finished
+placement's record and recording path intact and out of the fit, and an orphan
+measurement on disk named before the first question. `python3 -m unittest
+tests.test_python_tools`: 285 tests, OK (2 skipped, device-dependent).
+
+**What the bench has to do next.** Re-run the sweep with `--repeats 1` and take
+each `-r2` immediately after its placement without touching the clamp, the target
+or the tape: that is the only way the pair says something about the toolchain
+rather than about how well the target goes back. The 150 mm repeat is the one to
+watch — the capture already on disk traced six lines where every other placement
+traced seven, which is a line dropping out of trace at the near end and is exactly
+what the fit refuses a sweep for.
 
 **The Step 2 protocol above still stands; the tool now carries it.** One
 difference worth knowing before reading a session directory: the tool names the
