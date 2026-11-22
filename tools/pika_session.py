@@ -367,7 +367,7 @@ def restore_signal_handlers(installed):
 # ---------------------------------------------------------------------------
 
 def stream_evidence(node_pair, fps, frames, skip, log, pgm=None, out=None,
-                    interface=None, role=None):
+                    interface=None, role=None, illumination=None):
     """Open the infrared function and report what the sensor actually sees.
 
     Selecting a mode is only worth anything if the pattern reaches the sensor,
@@ -382,6 +382,13 @@ def stream_evidence(node_pair, fps, frames, skip, log, pgm=None, out=None,
     the run can be re-read by `pika_replay.py`. Without it the session's answer
     to "what does this mode look like" exists only as a live report and cannot
     be worked on offline.
+
+    `illumination` is what the run asked the emitters to do next to what the
+    device was actually holding when the stream opened. It goes into the
+    manifest because the pattern the frames hold depends on it: the measured
+    pattern contribution is 0.79 levels at exposure 200 and 7.19 at 3000, so a
+    recording whose exposure is unknown cannot be compared with one whose
+    exposure is known.
     """
     from pika_capture import capture, write_recording  # noqa: PLC0415
     from pika_mode_probe import pattern_signature, save_pgm  # noqa: PLC0415
@@ -410,7 +417,8 @@ def stream_evidence(node_pair, fps, frames, skip, log, pgm=None, out=None,
     if out:
         # The live report says what the sensor saw while the run was running;
         # the recording is what lets the same question be asked again offline.
-        recording = write_recording(out, interface, role, info, kept, packets)
+        recording = write_recording(out, interface, role, info, kept, packets,
+                                    illumination=illumination)
         log('  wrote %s and manifest.json (%d buffers)' % (recording, len(kept)))
     return {'frames': len(kept), 'kinds': kinds, 'setup': info,
             'brightest_mean': brightest[0] if brightest else None,
@@ -525,8 +533,10 @@ def run_session(args, log=echo):
 
         if args.capture:
             from probe_pika_protocol import find_pika_nodes  # noqa: PLC0415
-            from pika_capture import illuminate, pick_function  # noqa: PLC0415
+            from pika_capture import (illuminate, illumination_record,  # noqa: PLC0415
+                                      pick_function, read_illumination_state)
             interface, node_pair, role = pick_function(find_pika_nodes(), 'de')
+            applied = None
             if args.lit:
                 # Measured: the mode write alone lights nothing. Thirty frames
                 # streamed 12 s after a verified switch to 'Laser Lines Scan'
@@ -540,13 +550,17 @@ def run_session(args, log=echo):
                        else ', exposure %d' % args.exposure))
                 illumination = illuminate(node_pair['capture'], args.lit,
                                           args.exposure)
+                applied = read_illumination_state(illumination[0])
             log('opening the de function (interface %s) %.1f s after the write'
                 % (interface, args.settle))
             try:
                 result['stream'] = stream_evidence(node_pair, args.fps,
                                                    args.capture, args.skip, log,
                                                    args.pgm, args.out,
-                                                   interface, role)
+                                                   interface, role,
+                                                   illumination_record(args.lit,
+                                                                      args.exposure,
+                                                                      applied))
             except SessionError:
                 # SessionError is a RuntimeError, and the outer handler below
                 # already knows what to do with it. Only the V4L2 side - which

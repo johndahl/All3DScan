@@ -497,7 +497,8 @@ def _frame_records(frames, packets):
 # ---------------------------------------------------------------------------
 
 
-def write_recording(out_dir, interface, role, info, frames, packets):
+def write_recording(out_dir, interface, role, info, frames, packets,
+                    illumination=None):
     """Write `frames.raw` + `manifest.json` for a capture; return the raw path.
 
     Split out of main() because a session tool that switches the work mode and
@@ -507,6 +508,13 @@ def write_recording(out_dir, interface, role, info, frames, packets):
 
     Offsets are recorded because MJPG frames are variable-sized, so frames.raw
     cannot be split by arithmetic the way GREY can.
+
+    `illumination` records what the run asked the emitters to do and what the
+    device was actually holding when the stream opened. A scene measurement is
+    only reusable if the exposure and preset it was taken at travel with it:
+    the pattern contribution was measured to run 0.79 levels at exposure 200
+    and 7.19 at 3000, so a number read off a recording whose exposure is
+    unknown is not a number at all.
     """
     os.makedirs(out_dir, exist_ok=True)
     raw = os.path.join(out_dir, 'frames.raw')
@@ -518,6 +526,8 @@ def write_recording(out_dir, interface, role, info, frames, packets):
         'interface': interface, 'role': role, 'negotiated': info,
         'frames': _frame_records(frames, packets),
     }
+    if illumination:
+        manifest['illumination'] = illumination
     with open(os.path.join(out_dir, 'manifest.json'), 'w') as f:
         json.dump(manifest, f, indent=1)
     return raw
@@ -647,6 +657,41 @@ def illuminate(node, preset, exposure=0):
             print('  restore after failure failed: %s' % e)
         raise
     return t, baseline
+
+
+def read_illumination_state(transport):
+    """Every illumination property as the device holds it right now.
+
+    Read back rather than echoed from what was written: prop 192 has been
+    measured refusing every write while the unit sits in 'Speckle Scan' and
+    holding its own value, so the request is not evidence about the device.
+    """
+    state = {}
+    for pid in (PROP_EXPOSURE,) + ILLUMINATION_GATES + ILLUMINATION_MODIFIERS:
+        try:
+            values = property_values(transport.transceive(build_get_property(pid)))
+        except Exception:
+            values = None
+        state[str(pid)] = values[0] if values else None
+    return state
+
+
+def illumination_record(preset, exposure, applied):
+    """What a run asked the emitters to do, next to what the device held.
+
+    Both halves matter: the request says what the run intended, the read-back
+    says what the frames were taken under. Neither alone answers a later
+    question about a recording.
+    """
+    if preset is None and not exposure:
+        return None
+    return {
+        'preset': preset,
+        'requested_exposure': exposure,
+        'requested_properties': {str(k): v
+                                 for k, v in (PRESETS.get(preset) or {}).items()},
+        'as_read_back': applied or {},
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -857,12 +902,18 @@ def main():
     info = None
     transport = None
     baseline = {}
+    applied = None
     try:
         if args.lit:
             print('  illuminating: preset %r%s'
                   % (args.lit,
                      '' if not args.exposure else ', exposure %d' % args.exposure))
             transport, baseline = illuminate(pair['capture'], args.lit, args.exposure)
+            # Read the emitters back before the stream opens, so the recording
+            # says what the frames were taken under rather than what was asked
+            # for. This is before capture on purpose: the settle is measured from
+            # stream start, so reads here cost nothing the measurement cares about.
+            applied = read_illumination_state(transport)
         frames, packets, info = capture(pair, (tag, args.width, args.height),
                                         args.fps, args.frames, skip=skip,
                                         with_meta=not args.no_meta)
@@ -897,7 +948,10 @@ def main():
 
     entries = _frame_records(frames, packets)
     if args.out:
-        raw = write_recording(args.out, interface, role, info, frames, packets)
+        raw = write_recording(args.out, interface, role, info, frames, packets,
+                              illumination=illumination_record(args.lit,
+                                                               args.exposure,
+                                                               applied))
         print('wrote %s (%d frames) and manifest.json' % (raw, len(frames)))
 
     if uncompressed:

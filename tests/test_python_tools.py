@@ -2,6 +2,7 @@ import importlib.util
 import argparse
 import ctypes
 import hashlib
+import io
 import json
 import os
 import struct
@@ -2819,7 +2820,7 @@ class PikaSessionTests(unittest.TestCase):
         seen = []
 
         def streams(pair, fps, frames, skip, log, pgm, out=None,
-                    interface=None, role=None):
+                    interface=None, role=None, illumination=None):
             seen.append(pair)
             return {"frames": frames, "kinds": {}, "setup": {},
                     "brightest_mean": None, "recording": None}
@@ -2958,17 +2959,22 @@ class PikaSessionTests(unittest.TestCase):
         capture_mod = importlib.import_module("pika_capture")
         nodes = {0: {"capture": "/dev/video2", "metadata": "/dev/video0"}}
         original = (probe.find_pika_nodes, capture_mod.pick_function,
-                    capture_mod.illuminate, capture_mod.teardown_illumination,
+                    capture_mod.illuminate, capture_mod.read_illumination_state,
+                    capture_mod.teardown_illumination,
                     self.session.stream_evidence)
 
         def undo():
             (probe.find_pika_nodes, capture_mod.pick_function,
-             capture_mod.illuminate, capture_mod.teardown_illumination,
+             capture_mod.illuminate, capture_mod.read_illumination_state,
+             capture_mod.teardown_illumination,
              self.session.stream_evidence) = original
 
         probe.find_pika_nodes = lambda: nodes
         capture_mod.pick_function = lambda found, want: (0, nodes[0], want)
         capture_mod.illuminate = lambda node, preset, exposure: ("t", "b")
+        # The read-back is a device round trip; the fake transport is a tuple,
+        # so it has to be replaced rather than exercised.
+        capture_mod.read_illumination_state = lambda t: {"2026": 1500}
         capture_mod.teardown_illumination = teardown
         self.session.stream_evidence = lambda *_a, **_k: {
             "frames": 0, "kinds": {}, "setup": {}, "brightest_mean": None,
@@ -3316,6 +3322,324 @@ class PikaReplayTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("truncated-buffer", result.stdout)
         self.assertIn("0 observations", result.stdout)
+
+
+class PikaSceneTests(unittest.TestCase):
+    """What a controlled scene looks like, on frames built to a known geometry.
+
+    The frames here are built, not recorded: the point of these tests is that a
+    line placed at a known row comes back at that row, and that can only be
+    asserted against a scene whose true answer is known. The bench recordings
+    under captures/ are what say the same about real pixels.
+    """
+
+    WIDTH = 16
+    HEIGHT = 12
+    BACKGROUND = 20
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scene = load_module("pika_scene", ROOT / "tools" / "pika_scene.py")
+        cls.capture = load_module("pika_capture_for_scene_tests",
+                                  ROOT / "tools" / "pika_capture.py")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def image(self, lines, background=BACKGROUND):
+        """A flat scene: `background` everywhere, plus the given lines.
+
+        Each line is (row, above, peak, below) - the three rows of its profile,
+        so the centroid has wings to fit through and the test knows what row the
+        line is really at.
+        """
+        pixels = [[background] * self.WIDTH for _ in range(self.HEIGHT)]
+        for row, above, peak, below in lines:
+            for column in range(self.WIDTH):
+                pixels[row - 1][column] += above
+                pixels[row][column] += peak
+                pixels[row + 1][column] += below
+        return bytes(min(255, v) for row in pixels for v in row)
+
+    def recording(self, scenes, fourcc="GREY", illumination=None):
+        """Write each (ambient, lit) pair as one period, tagged as a run tags it."""
+        buffers = []
+        for position, (ambient, lit) in enumerate(scenes):
+            base = position * 30200
+            buffers.append((ambient, 1000000 + base))
+            buffers.append((lit, 1000000 + base + 3100))
+        frames = [(seq, data, ts) for seq, (data, ts) in enumerate(buffers)]
+        entries = self.capture._frame_records(frames, [None] * len(frames))
+        for index, entry in enumerate(entries):
+            entry["metadata"] = {"records": [
+                {"device_clock_ns": 0,
+                 "fields": [0, 0, 0, 0, 50338 + (index % 2), 0, 0]}]}
+        with open(os.path.join(self.tmp.name, "frames.raw"), "wb") as handle:
+            handle.write(b"".join(data for data, _ts in buffers))
+        manifest = {
+            "device": "2bc5:0c0b", "interface": 0, "role": "de",
+            "negotiated": {"node": "/dev/video2", "fourcc": fourcc,
+                           "width": self.WIDTH, "height": self.HEIGHT,
+                           "frame_bytes": self.WIDTH * self.HEIGHT,
+                           "fps": 30, "metadata_node": None,
+                           "skipped_warmup": 0, "dropped_reads": 0,
+                           "short_frames": 0},
+            "frames": entries,
+        }
+        if illumination:
+            manifest["illumination"] = illumination
+        with open(os.path.join(self.tmp.name, "manifest.json"), "w") as handle:
+            json.dump(manifest, handle)
+        return self.scene.load_recording(self.tmp.name)
+
+    def measure(self, scenes, **kwargs):
+        fourcc = kwargs.pop("fourcc", "GREY")
+        return self.scene.analyze(self.recording(scenes, fourcc=fourcc), **kwargs)
+
+    def test_the_ambient_buffer_is_subtracted_not_assumed_away(self):
+        # The scene's own light is in both buffers, so the difference is the
+        # projector's contribution alone. A threshold applied to the lit buffer
+        # would instead measure the room.
+        result = self.measure([(self.image([]), self.image([(6, 5, 30, 5)]))])
+        self.assertEqual(result["observations"], 1)
+        self.assertEqual(len(result["lines"]), 1)
+        self.assertEqual(result["lines"][0]["peak_signal"], 30)
+        self.assertAlmostEqual(result["lines"][0]["median_row"], 6.0, places=3)
+
+    def test_a_scene_brighter_than_the_pattern_does_not_hide_it(self):
+        # A white card under room light sits far above the pattern's own levels;
+        # the subtraction is what makes the line readable on top of it.
+        result = self.measure([(self.image([], background=200),
+                                self.image([(6, 4, 24, 4)], background=200))])
+        self.assertEqual(len(result["lines"]), 1)
+        self.assertAlmostEqual(result["lines"][0]["median_row"], 6.0, places=3)
+
+    def test_a_scene_that_changed_between_the_buffers_shows_as_negative(self):
+        # Not clipped away at zero: where the ambient buffer is brighter the
+        # scene moved or the light flickered, and that is the first thing to
+        # know before any number taken from the difference is believed.
+        result = self.measure([(self.image([(6, 0, 40, 0)]), self.image([]))])
+        self.assertEqual(result["lines"], [])
+        self.assertLess(result["pattern_mean"], 0.0)
+
+
+    def test_two_lines_are_separated_at_their_profile_minima(self):
+        result = self.measure([(self.image([]),
+                                self.image([(3, 4, 30, 4), (8, 4, 24, 4)]))])
+        self.assertEqual([line["median_row"] for line in result["lines"]],
+                         [3.0, 8.0])
+
+    def test_the_shoulders_of_one_line_are_not_counted_as_two(self):
+        # A line wide enough to light three rows gives a plateau in the row
+        # profile, and a plateau has more than one local maximum. Prominence is
+        # what keeps such a line from being counted as two.
+        result = self.measure([(self.image([]), self.image([(6, 20, 30, 20)]))])
+        self.assertEqual(len(result["lines"]), 1)
+        self.assertAlmostEqual(result["lines"][0]["median_row"], 6.0, places=3)
+
+    def test_the_centroid_is_sub_pixel(self):
+        # The peak row is 6 but the row below it is brighter, so the line is
+        # really between 6 and 7. An integer detector would answer 6 and lose
+        # the only resolution a distance measurement is made of.
+        result = self.measure([(self.image([]), self.image([(6, 8, 40, 24)]))])
+        self.assertEqual(len(result["lines"]), 1)
+        row = result["lines"][0]["median_row"]
+        self.assertGreater(row, 6.0)
+        self.assertLess(row, 7.0)
+
+    def test_a_clipped_column_is_counted_and_not_centroided(self):
+        # A pixel at the clip level has no peak to fit: the parabola through a
+        # flat top lands wherever the clip happened. Those columns are dropped
+        # and counted, so the rest of the line is still a measurement.
+        lit = bytearray(self.image([(6, 4, 30, 4)]))
+        for column in range(4):
+            lit[6 * self.WIDTH + column] = self.scene.SATURATED_AT
+        result = self.measure([(self.image([]), bytes(lit))])
+        self.assertEqual(len(result["lines"]), 1)
+        self.assertEqual(result["lines"][0]["saturated_columns"], 4)
+        self.assertEqual(result["lines"][0]["columns"], self.WIDTH - 4)
+
+    def test_the_threshold_comes_from_the_scene_not_a_constant(self):
+        # The same line at two illuminations. A threshold that suits the bright
+        # one sits under the noise of the dim one, and one that suits the dim one
+        # sits above the line in the bright one. The scene's own level is what
+        # moves between them, so the threshold moves with it.
+        dim = self.measure([(self.image([]), self.image([(6, 2, 10, 2)]))])
+        bright = self.measure([(self.image([]), self.image([(6, 20, 100, 20)]))])
+        self.assertAlmostEqual(dim["lines"][0]["median_row"], 6.0, places=3)
+        self.assertAlmostEqual(bright["lines"][0]["median_row"], 6.0, places=3)
+        self.assertLess(dim["min_signal"], bright["min_signal"])
+        self.assertFalse(dim["min_signal_given"])
+
+    def test_a_clipped_column_does_not_set_the_threshold(self):
+        # The clip is not a level of the scene. A handful of columns pinned at
+        # the clip level set the 99th percentile, which put the threshold above
+        # the line those same columns were meant to be ignored by.
+        plain = self.image([(6, 4, 30, 4)])
+        lit = bytearray(plain)
+        for column in range(4):
+            lit[6 * self.WIDTH + column] = self.scene.SATURATED_AT
+        without = self.measure([(self.image([]), plain)])
+        with_clip = self.measure([(self.image([]), bytes(lit))])
+        self.assertEqual(without["min_signal"], with_clip["min_signal"])
+        self.assertEqual(len(with_clip["lines"]), 1)
+
+    def test_a_flooded_scene_says_so(self):
+        # A hundred peaks in a row profile are not a hundred lines of projected
+        # pattern. The tool has to say that out loud instead of printing them as
+        # measurements.
+        result = self.measure([(self.image([]), self.image([(6, 4, 30, 4)]))])
+        self.assertNotIn("WARNING", self.report(result))
+        flooded = dict(result)
+        flooded["lines_per_observation"] = [self.scene.MAX_PLAUSIBLE_LINES + 20]
+        self.assertIn("WARNING", self.report(flooded))
+
+    def report(self, result):
+        buffer = io.StringIO()
+        self.scene.format_report(result, log=buffer.write)
+        return buffer.getvalue()
+
+    def test_the_sweep_reports_the_count_at_each_threshold(self):
+        # The threshold is the part of the measurement the scene does not settle,
+        # so the reading has to show it: the line count at each multiple of the
+        # scene's own level. On the bench that count runs from 19 peaks to 3, and
+        # saying so is the finding rather than a rounding error.
+        result = self.measure([(self.image([]), self.image([(6, 4, 30, 4)]))])
+        swept = result["threshold_sweep"]
+        self.assertEqual(len(swept), len(self.scene.PROFILE_SWEEP))
+        thresholds = [point["threshold"] for point in swept]
+        self.assertEqual(thresholds, sorted(thresholds))
+        peaks = [point["peaks"] for point in swept]
+        self.assertEqual(peaks[0], 1)
+        self.assertLessEqual(peaks[-1], peaks[0])
+        # The threshold the measurement is taken at is one of the reported points,
+        # so the table is the reading's own error bar and not a decoration.
+        self.assertIn(self.scene.SIGNAL_OVER_P99, self.scene.PROFILE_SWEEP)
+        chosen = [point for point in swept
+                  if point["multiple"] == self.scene.SIGNAL_OVER_P99]
+        self.assertEqual(chosen[0]["threshold"], result["min_signal"])
+
+    def test_one_noisy_period_does_not_set_the_number(self):
+        # Three periods of the same scene, the second one with the line 3 rows
+        # off. The per-column median is what makes a single bad period a period
+        # rather than a result.
+        good = self.image([(6, 4, 30, 4)])
+        shifted = self.image([(9, 4, 30, 4)])
+        result = self.measure([(self.image([]), good),
+                               (self.image([]), shifted),
+                               (self.image([]), good)])
+        self.assertEqual(result["observations"], 3)
+        self.assertEqual(result["lines_per_observation"], [1, 1, 1])
+        self.assertEqual(len(result["lines"]), 1)
+        self.assertEqual(result["lines"][0]["observations"], 3)
+        self.assertAlmostEqual(result["lines"][0]["median_row"], 6.0, places=3)
+
+    def test_a_compressed_recording_is_refused_rather_than_subtracted(self):
+        # MJPG payload is entropy: subtracting one compressed buffer from
+        # another produces numbers with no relation to the scene.
+        with self.assertRaises(ValueError) as caught:
+            self.measure([(self.image([]), self.image([(6, 4, 30, 4)]))],
+                         fourcc="MJPG")
+        self.assertIn("compressed", str(caught.exception))
+
+    def test_a_scene_with_no_pattern_says_so(self):
+        result = self.measure([(self.image([]), self.image([]))])
+        self.assertEqual(result["lines"], [])
+        self.assertEqual(result["lines_per_observation"], [0])
+
+    def line_at(self, row):
+        """A line whose true centre is the given row, to the half pixel."""
+        peak = int(row)
+        fraction = row - peak
+        return self.image([(peak, 0, int(round(40 * (1 - fraction))),
+                            int(round(40 * fraction)))])
+
+    def test_a_line_exactly_between_two_rows_comes_back_as_that_half_row(self):
+        # The sub-pixel estimate checked against a scene whose answer is known
+        # exactly, not just bounded: a triangular profile straddling rows 6 and
+        # 7 has to come back as 6.5, and an integer detector would say 6.
+        result = self.measure([(self.image([]), self.line_at(6.5))])
+        self.assertAlmostEqual(result["lines"][0]["median_row"], 6.5, places=3)
+
+    def test_a_card_moved_away_moves_the_line_the_other_way(self):
+        # Three scenes, the line nearer the top of the frame each time the card
+        # goes further away. The line moves by whole rows between periods, and
+        # still has to come back as one line whose row is the middle period's:
+        # a track that broke on a whole-row move would report three lines.
+        result = self.measure([(self.image([]), self.line_at(row))
+                               for row in (8.5, 6.5, 5.5)])
+        self.assertEqual(len(result["lines"]), 1)
+        line = result["lines"][0]
+        self.assertEqual(line["observations"], 3)
+        self.assertAlmostEqual(line["median_row"], 6.5, places=3)
+        # min_row/max_row are the tilt of the line across its columns once the
+        # periods have pooled, not the spread between them.
+        self.assertAlmostEqual(line["min_row"], 6.5, places=3)
+        self.assertAlmostEqual(line["max_row"], 6.5, places=3)
+
+    def test_the_measurement_carries_the_illumination_the_run_was_driven_with(self):
+        # The reproducibility half of the milestone reaching the measurement.
+        # The pattern contribution was measured at 0.79 to 7.19 levels across
+        # the exposure sweep, so a line row means nothing without the exposure
+        # it was taken at, and that has to travel with the number.
+        recording = self.recording(
+            [(self.image([]), self.image([(6, 4, 30, 4)]))],
+            illumination={"exposure_absolute": 500,
+                          "requested": {"exposure_absolute": 500}})
+        result = self.scene.analyze(recording)
+        self.assertEqual(result["illumination"]["exposure_absolute"], 500)
+
+    def runs(self, rows, center=9):
+        """scene.json-shaped results for one line at the given distances."""
+        return [{"recording": "run-%g" % distance, "distance_mm": distance,
+                 "lines": [{"center": center, "median_row": row}]}
+                for distance, row in sorted(rows.items())]
+
+    def test_the_rows_of_a_card_at_three_distances_follow_the_inverse_model(self):
+        # What the milestone is for. A flat card moved along the axis puts the
+        # line at rows following row = a + b/distance; the inverse fit recovers
+        # a and b to the last digit, and the fit in d - the first guess - leaves
+        # a bow the size of a millimetre.
+        fit = self.scene.fit_distance(self.runs({100.0: 10.0, 150.0: 8.0,
+                                                 200.0: 7.0}))
+        self.assertEqual(len(fit["lines"]), 1)
+        group = fit["lines"][0]
+        self.assertEqual(group["distances"], [100.0, 150.0, 200.0])
+        self.assertAlmostEqual(group["inverse_fit"]["slope"], 600.0, places=6)
+        self.assertAlmostEqual(group["inverse_fit"]["intercept"], 4.0, places=6)
+        self.assertLess(group["inverse_fit"]["max_residual"], 1e-9)
+        self.assertGreater(group["direct_fit"]["max_residual"], 1e-3)
+
+    def test_the_sensitivity_between_two_runs_keeps_its_sign(self):
+        # The number a bench report is asked for: rows per millimetre. Its sign
+        # says which way the rig moves, so a fit that reported only a magnitude
+        # would hide a target mounted the wrong way round.
+        group = self.scene.fit_distance(self.runs({100.0: 10.0,
+                                                   200.0: 7.0}))["lines"][0]
+        step = group["shift_per_mm"][0]
+        self.assertAlmostEqual(step["row_shift"], -3.0, places=6)
+        self.assertAlmostEqual(step["rows_per_mm"], -0.03, places=6)
+
+    def test_two_lines_of_a_pattern_are_not_merged_into_one_fit(self):
+        # Lines are matched across runs by how close their centers are, so the
+        # two lines of one pattern stay two lines however far each of them
+        # moves between runs.
+        results = [{"recording": "run-%g" % distance, "distance_mm": distance,
+                    "lines": [{"center": 9, "median_row": 10.0 - distance / 100.0},
+                              {"center": 40, "median_row": 40.0 + distance / 100.0}]}
+                   for distance in (100.0, 200.0)]
+        fit = self.scene.fit_distance(results)
+        self.assertEqual([group["center"] for group in fit["lines"]], [9, 40])
+
+    def test_a_run_measured_without_its_distance_is_left_out_of_the_fit(self):
+        # A row with no distance attached is a measurement, not a data point:
+        # fitting it against something else's distance would invent one.
+        fit = self.scene.fit_distance([{"recording": "a", "distance_mm": None,
+                                        "lines": [{"center": 9,
+                                                   "median_row": 6.0}]}])
+        self.assertEqual(fit["lines"], [])
+        self.assertIn("fewer than two", fit["note"])
 
 
 class PikaBulkStreamFramingTests(unittest.TestCase):

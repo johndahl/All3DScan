@@ -431,12 +431,79 @@ of the fixture tests compares the capture's decoded 4027/4034 against the same
 structures read live off the unit, so the two independent routes to those bytes
 cannot drift apart silently. Everything else in the baseline table is unchanged.
 
+## Milestone 3 scene measurement: what sets the threshold (2026-11-22)
+
+`tools/pika_scene.py` measures where the projected lines are. The bench half of
+milestone 3 turned into a question about the one number in it that the scene does
+not settle for itself: the signal level above which a pixel counts as part of a
+line.
+
+**What the exposure sweep says.** `captures/m3-exposure/` is the same desk
+(whiteboard at ~300 mm) at six IR exposures, 200 to 3000. At a fixed 2-level
+threshold the scene is a different scene at every exposure:
+
+| exposure | rows carrying signal (of 960) | median row, columns (of 1280) | widest row | peaks |
+|---|---|---|---|---|
+| 200  | 688 | 20  | 211 | 19  |
+| 500  | 915 | 84  | 339 | 52  |
+| 1000 | 958 | 168 | 489 | 59  |
+| 1500 | 960 | 220 | 546 | 80  |
+| 2000 | 960 | 274 | 600 | 90  |
+| 3000 | 960 | 393 | 755 | 114 |
+
+No fixed threshold reads that as a line pattern: at the low end the lines are
+barely above the floor, at the high end the whole frame is above it and the
+"lines" are the desk's own texture.
+
+**What replaced it.** The threshold is now taken from the recording: the 99th
+percentile of the pattern difference, clipped pixels left out, times
+`SIGNAL_OVER_P99` (0.5), floored at `DEFAULT_MIN_SIGNAL`. Across the same sweep
+that gives 7, 16, 28, 36, 40 and 45 levels, and the row profile stops moving with
+the exposure:
+
+| exposure | threshold | rows carrying signal | median row | widest row | peaks |
+|---|---|---|---|---|---|
+| 200  | 7.0  | 458 | 0  | 169 | 13 |
+| 500  | 16.1 | 470 | 0  | 174 | 10 |
+| 1000 | 27.5 | 487 | 1  | 178 | 11 |
+| 1500 | 35.5 | 505 | 2  | 182 | 14 |
+| 2000 | 40.5 | 524 | 3  | 190 | 14 |
+| 3000 | 44.5 | 604 | 11 | 202 | 19 |
+
+(The "peaks" column in both tables is the median number of lines measured per
+observation; the sweep below counts peaks on the mean of the observations' row
+profiles, which is a steadier number and not the same one.)
+
+**Two defects the real data forced out of the unit tests.**
+
+- *The clip is not a level of the scene.* Four columns pinned at the clip level
+  set the 99th percentile at 230, which put the threshold above the 30-level line
+  those same columns were meant to be ignored by, and the line vanished. The
+  percentile now excludes exactly the pixels `centroid_rows` refuses to fit.
+- *Track stealing in `aggregate`.* Matching each line to the nearest existing
+  track let one line claim a track another line in the same observation had
+  already reached, merging two lines into one. `_assign` sorts every candidate
+  pair by distance and takes them greedily, so a track is claimed once per
+  observation.
+
+**What is still open, and is now reported instead of hidden.** The line count on
+that desk is not a property of the desk: `analyze` prints the peak count at 0.25,
+0.5, 1.0 and 2.0 times the scene level, and at exposure 200 it runs 11, 11, 20,
+23 across that range. Settling it needs ground truth for how many lines the work
+mode projects, which is a question for the device, not for the recording.
+`MAX_PLAUSIBLE_LINES` (20) makes an implausible count print a warning rather than
+a table that reads like measurements.
+
+The Python tools suite is now **224 run, 0 failed, 2 skipped** (21 of them on
+`pika_scene.py`, including the two defects above as regression tests).
+
 ## Blockers
 
-**The unit is not on the bus.** As of 2026-11-22 `lsusb` shows no `2bc5:0c0b` and
-`/sys/bus/usb/devices` has no Orbbec device. That blocks the two things that
-need bench time — milestone 2's acceptance runs and milestone 3's controlled
-scenes — and nothing else. Everything else in the plan is work, not waiting.
+**None on the bench.** The unit was off the bus earlier on 2026-11-22; it is
+wired now (`lsusb` shows `2bc5:0c0b`), and `captures/m2-acceptance/` and
+`captures/m3-exposure/` are recordings taken from it. What is left on the bench is
+measurement work rather than waiting: a controlled target at known distances, and
+a scene whose projected line count is known independently of the recording.
 
 The open questions in `plan.md` ("What is not established") are work, not
 blockers — they are answered by captures and experiments, not by waiting.
