@@ -4,7 +4,9 @@ import ctypes
 import hashlib
 import io
 import json
+import math
 import os
+import statistics
 import struct
 import subprocess
 import sys
@@ -5723,6 +5725,678 @@ class PikaLookTests(unittest.TestCase):
         self.assertEqual(array.tolist(), [[0, 85], [170, 255]])
 
 
+class PikaDepthTests(unittest.TestCase):
+    """Sparse metric depth from the traced lines of a distance sweep.
+
+    The scene these tests show the tool is synthetic and noiseless: three lines
+    whose column at a given row, at a given distance, the test knows exactly.
+    That is deliberate. A reconstruction that returns 250.000000 mm for a target
+    the tape measured at 250 mm has answered the question, and one that returns
+    250 mm for every row of a target that is not at 250 mm has not - and against
+    a tracer's own noise those two cannot be told apart. What the noise of a real
+    trace does to these numbers is what the bench captures are for; what is under
+    test here is the judgement, and a judgement cannot be checked against a
+    number nobody knows.
+    """
+
+    # The scene's ground truth. A line's column is its own offset, plus a
+    # parallax term over the distance, plus a shape term in the row. The shape
+    # is cubic on purpose: an order-1 or order-2 fit cannot represent it, and
+    # the row-wise depth this tool promises is exactly what that costs.
+    BASE = {0: 300.0, 1: 390.0, 2: 480.0}
+    PARALLAX = 40000.0
+    SHAPE = (0.0, 0.0, 30.0, 5.0)
+    ROWS = range(120, 881, 20)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.depth = load_module("pika_depth", ROOT / "tools" / "pika_depth.py")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.session = os.path.join(self.tmp.name, "m5")
+
+    def across(self, line, distance, row):
+        t = (row - 500.0) / 400.0
+        return (self.BASE[line] + self.PARALLAX / distance +
+                sum(coefficient * t ** power
+                    for power, coefficient in enumerate(self.SHAPE)))
+
+    def capture(self, label, distance, lines=(0, 1, 2), rows=None, shift=0.0,
+                axis="vertical", preset="line-mode-0", read_back=None,
+                true_distance=None):
+        """One scene summary, as `pika_scene.py --write` leaves it.
+
+        `distance` is what the tape said and goes in the summary; `true_distance`
+        is what the target is actually standing at, and is what the traced
+        positions are made from. They differ in the tests that ask what happens
+        when the calibration and the tape disagree.
+        """
+        rows = list(self.ROWS if rows is None else rows)
+        geometry = distance if true_distance is None else true_distance
+        tracks = []
+        for line in lines:
+            positions = [[float(row), self.across(line, geometry, row) + shift]
+                         for row in rows]
+            tracks.append({"id": line,
+                           "mid": positions[len(positions) // 2][1],
+                           "rows": positions})
+        return {"recording": os.path.join(self.session, label),
+                "label": label, "distance_mm": distance, "line_axis": axis,
+                "width": 1280, "height": 960,
+                "illumination": {"preset": preset,
+                                 "as_read_back": read_back or {"192": 0,
+                                                               "3": 1}},
+                "tracks": tracks}
+
+    def sweep(self, **kwargs):
+        """Two repeats at each of 200 and 300 mm, as the bench leaves them."""
+        return [self.capture(label, distance, **kwargs)
+                for distance, labels in
+                ((200.0, ("flat-200mm", "flat-200mm-r2")),
+                 (300.0, ("flat-300mm", "flat-300mm-r2")))
+                for label in labels]
+
+    def samples(self, summary, identity="line-0"):
+        return [sample for sample in self.depth.line_samples(summary)
+                if sample[0] == identity]
+
+    def fit_of(self, calibration, identity):
+        """One line's fit out of a calibration, by the name it was fitted as."""
+        for line in calibration["lines"]:
+            if line["identity"] == identity:
+                return line
+        raise AssertionError("the calibration carries no fit for %s" % identity)
+
+    def intrinsics(self, width=1280, height=960, blob=True):
+        """A `pika_calibration.py` manifest, with and without property 4027."""
+        path = os.path.join(self.tmp.name, "manifest.json")
+        if blob:
+            properties = [{"property": 4027, "sha256": "ab" * 32,
+                           "decoded": {"warnings": [],
+                                       "depth_intrinsic": {
+                                           "fx": 657.0, "fy": 657.0,
+                                           "cx": 640.0, "cy": 480.0,
+                                           "width": float(width),
+                                           "height": float(height)}}}]
+        else:
+            properties = [{"property": 4026, "decoded": {}}]
+        with open(path, "w") as handle:
+            json.dump({"taken_utc": "2026-11-21T21:23:46Z",
+                       "properties": properties}, handle)
+        return self.depth.load_intrinsics(path)
+
+    def test_a_target_at_a_known_distance_comes_back_as_that_distance(self):
+        # The whole point of the model: a target the tape measured at 250 mm,
+        # reconstructed from a fit made at 200 and 300 mm, comes back at 250 mm
+        # at every row of every line. The scene is exact, so "comes back" means
+        # to the last decimal - anything else is the model, not the tracer.
+        calibration = self.depth.build_calibration(
+            self.sweep() + [self.capture("flat-250mm", 250.0)],
+            holdout_mm=[250.0], max_error_mm=10.0)
+        self.assertEqual(calibration["status"], "validated")
+        self.assertEqual(self.depth.calibration_exit_code(calibration), 0)
+        self.assertEqual(calibration["fitted_range_mm"], [200.0, 300.0])
+        self.assertEqual(calibration["supported_range_mm"], [180.0, 320.0])
+        self.assertEqual(calibration["holdout"]["status"], "validated")
+        result = self.depth.reconstruct(self.capture("flat-250mm", 250.0),
+                                        calibration, distance_mm=250.0)
+        self.assertEqual(result["status"], "reconstructed")
+        self.assertEqual(result["counts"], {})
+        self.assertEqual(result["rejected"], [])
+        self.assertEqual(len(result["points"]), 3 * len(list(self.ROWS)))
+        for point in result["points"]:
+            self.assertAlmostEqual(point["depth_mm"], 250.0, places=6)
+            self.assertAlmostEqual(point["distance_error_mm"], 0.0, places=6)
+            self.assertNotIn("x_mm", point)
+
+    def test_the_shape_order_is_chosen_on_a_capture_the_fit_was_not_shown(self):
+        # The distances are fixed by the bench, so the only question the training
+        # captures can answer is whether the shape term generalises to another
+        # placement of the same target. The scene's shape is cubic: an order-2
+        # fit leaves a real residual and an order-3 fit leaves none, and orders
+        # above 3 are the same fit at this order - so the answer is 3, the
+        # cheapest of the ones that generalise, not the last of them.
+        calibration = self.depth.build_calibration(self.sweep(),
+                                                   max_error_mm=10.0)
+        self.assertEqual(sorted(calibration["orders"]),
+                         ["line-0", "line-1", "line-2"])
+        for identity, entry in calibration["orders"].items():
+            self.assertTrue(entry["cross_validated"], identity)
+            self.assertFalse(entry["fixed_by_option"], identity)
+            scores = entry["leave_one_capture_out_rms_columns"]
+            self.assertGreater(scores["2"], 0.1, identity)
+            self.assertLess(scores["3"], 1e-6, identity)
+            self.assertEqual(entry["chosen"], 3, identity)
+        # No holdout was asked for, so nothing was judged: the calibration is
+        # fitted, and says so rather than leaving the shell as a success.
+        self.assertEqual(calibration["status"], "no-holdout")
+        self.assertEqual(self.depth.calibration_exit_code(calibration), 3)
+
+    def test_forcing_the_order_leaves_the_depth_wrong_where_the_shape_is(self):
+        # --order is a debugging escape, and this is what it costs: pinned to 1,
+        # the fit cannot represent the scene's cubic shape, and the depth stops
+        # being one number across the target. The tool says which order it used
+        # and does not pretend the choice was measured.
+        calibration = self.depth.build_calibration(self.sweep(), order=1)
+        for entry in calibration["orders"].values():
+            self.assertEqual(entry["chosen"], 1)
+            self.assertTrue(entry["fixed_by_option"])
+            # The scores for the other orders are still in the file: the choice
+            # was not measured, but what it cost can be.
+            self.assertEqual(sorted(entry["leave_one_capture_out_rms_columns"]),
+                             ["1", "2", "3", "4", "5"])
+            self.assertGreater(entry["leave_one_capture_out_rms_columns"]["1"],
+                               entry["leave_one_capture_out_rms_columns"]["3"])
+        result = self.depth.reconstruct(self.capture("flat-250mm", 250.0),
+                                        calibration, distance_mm=250.0)
+        depths = [point["depth_mm"] for point in result["points"]]
+        self.assertGreater(max(depths) - min(depths), 1.0)
+        self.assertGreater(max(abs(point["distance_error_mm"])
+                               for point in result["points"]), 5.0)
+
+    def test_a_row_outside_the_traced_span_is_still_a_point_and_says_so(self):
+        # The along range is what the captures traced, and the support is the
+        # part of it every fitted capture traced: the top rows here are traced
+        # by two of the four captures and not the other two, so at those rows
+        # the shape term is being asked about rows half the fit has no data for.
+        # A row inside the first and outside the second is still a depth - the
+        # hyperbola is fitted, and extrapolating along a fitted line is a
+        # different thing from extrapolating the distance term - but the point
+        # carries the flag so a reader downstream knows the row was not traced
+        # by every capture the fit was made on.
+        summaries = self.sweep()
+        for index in (1, 3):
+            summaries[index] = self.capture(
+                summaries[index]["label"], summaries[index]["distance_mm"],
+                rows=range(200, 881, 20))
+        calibration = self.depth.build_calibration(summaries)
+        fit = self.fit_of(calibration, "line-0")
+        self.assertEqual(fit["along_min"], float(min(self.ROWS)))
+        self.assertEqual(fit["along_max"], float(max(self.ROWS)))
+        self.assertEqual(fit["along_support"], [200.0, 880.0])
+        result = self.depth.reconstruct(
+            self.capture("flat-250mm", 250.0, rows=range(60, 921, 20)),
+            calibration, distance_mm=250.0)
+        inside = [point for point in result["points"]
+                  if point["within_row_support"]]
+        outside = [point for point in result["points"]
+                   if not point["within_row_support"]]
+        self.assertTrue(inside and outside)
+        self.assertTrue(all(200.0 <= point["along"] <= 880.0
+                            for point in inside))
+        self.assertTrue(all(point["along"] < 200.0 or point["along"] > 880.0
+                            for point in outside))
+        # Extrapolated or not, the depth is still the one the tape would read.
+        for point in result["points"]:
+            self.assertAlmostEqual(point["depth_mm"], 250.0, places=6)
+        # The rows no capture of this line was ever traced at are not points,
+        # and say which of the three kinds of gap they are.
+        self.assertEqual(result["counts"].get("row-untraced"),
+                         len(result["rejected"]))
+        self.assertTrue(all(rejected["reason"] == "row-untraced"
+                            for rejected in result["rejected"]))
+        self.assertTrue(all(rejected["identity"] in ("line-0", "line-1",
+                                                     "line-2")
+                            for rejected in result["rejected"]))
+
+    def test_a_line_is_only_fitted_on_enough_samples_at_enough_distances(self):
+        # The two things a line fit needs and the two ways a capture can fail to
+        # have them. Both are refusals, not warnings: a fit through one distance
+        # has no parallax in it, and a fit through ten points is an
+        # interpolation of them.
+        samples = self.samples(self.capture("flat-200mm", 200.0))
+        samples += self.samples(self.capture("flat-300mm", 300.0))
+        fit, problem = self.depth.fit_line(samples, 3)
+        self.assertIsNone(problem)
+        self.assertLess(fit["residual_rms_columns"], 1e-9)
+        self.assertLess(fit["residual_max_columns"], 1e-9)
+        self.assertEqual(fit["order"], 3)
+        self.assertEqual(fit["samples"], 2 * len(self.ROWS))
+        self.assertEqual(fit["captures"], 2)
+        self.assertEqual(fit["distances"], [200.0, 300.0])
+        self.assertEqual(fit["along_min"], float(min(self.ROWS)))
+        self.assertEqual(fit["along_max"], float(max(self.ROWS)))
+        self.assertEqual(fit["along_support"], [float(min(self.ROWS)),
+                                                float(max(self.ROWS))])
+        self.assertEqual(fit["along_centre"], 500.0)
+        self.assertEqual(fit["along_scale"], 380.0)
+        # One distance: the fit has nothing to move.
+        self.assertIsNone(self.depth.fit_line(samples[:38], 3)[0])
+        self.assertIn("1 distinct distance",
+                      self.depth.fit_line(samples[:38], 3)[1])
+        # Ten samples at two distances: under the twelve a line needs.
+        thin = samples[:5] + samples[38:43]
+        self.assertEqual(len(thin), 10)
+        self.assertIn("under the 12 a line needs",
+                      self.depth.fit_line(thin, 3)[1])
+        # An order below one is not a shape term at all.
+        self.assertIn("not a shape term", self.depth.fit_line(samples, 0)[1])
+
+    def test_a_sweep_at_one_distance_fits_nothing_and_says_why(self):
+        # The distances are fixed by the bench, so the sweep that cannot be
+        # fitted is the one that was taken at one of them. Every line is refused
+        # and the calibration says so in words, not by returning a model whose
+        # B is whatever the least-squares solver felt like.
+        calibration = self.depth.build_calibration(
+            [self.capture(label, 250.0)
+             for label in ("flat-250mm", "flat-250mm-r2")])
+        self.assertEqual(calibration["status"], "not-fitted")
+        self.assertEqual(self.depth.calibration_exit_code(calibration), 2)
+        self.assertEqual(calibration["lines"], [])
+        self.assertEqual(len(calibration["refused_lines"]), 3)
+        for refused in calibration["refused_lines"]:
+            self.assertIn("one distance", refused["reason"])
+            self.assertIn(refused["identity"], ("line-0", "line-1", "line-2"))
+        self.assertEqual(sorted(line["identity"]
+                                for line in calibration["refused_lines"]),
+                         ["line-0", "line-1", "line-2"])
+
+    def test_a_sweep_without_repeats_cannot_cross_validate_and_says_so(self):
+        # One capture per distance: leaving one out leaves one distance, and a
+        # line through one distance is not a fit. The order is not chosen, and
+        # the calibration says it was not rather than quietly taking one.
+        calibration = self.depth.build_calibration(
+            [self.capture("flat-200mm", 200.0),
+             self.capture("flat-300mm", 300.0)])
+        self.assertEqual(calibration["status"], "no-holdout")
+        for entry in calibration["orders"].values():
+            self.assertFalse(entry["cross_validated"])
+            self.assertFalse(entry["fixed_by_option"])
+            self.assertEqual(entry["chosen"], 1)
+            self.assertTrue(all(score is None for score
+                                in entry["leave_one_capture_out_rms_columns"]
+                                .values()))
+
+    def test_choose_order_takes_the_cheapest_model_that_generalises(self):
+        # The rule the choice rests on, without the fits around it: the lowest
+        # order whose held-out residual is as good as the best, and the first
+        # order when nothing was measurable to choose on.
+        self.assertEqual(self.depth.choose_order(
+            {1: 3.3, 2: 2.0, 3: 2.01, 4: 2.02, 5: 2.03}), (2, True))
+        self.assertEqual(self.depth.choose_order(
+            {1: 2.0, 2: 2.0, 3: 2.0}), (1, True))
+        self.assertEqual(self.depth.choose_order(
+            {order: None for order in self.depth.ROW_ORDERS}), (1, False))
+
+    def test_captures_taken_at_different_settings_are_not_pooled(self):
+        # A distance fit assumes the only thing that moved between captures is
+        # the target. A different illumination preset, or the same preset read
+        # back at a different projector level, changes what the pattern looks
+        # like on the sensor - so the captures are different experiments, and
+        # pooling them is a fit through both.
+        for label, kwargs in (("preset", {"preset": "line-mode-1"}),
+                              ("projector level",
+                               {"read_back": {"192": 4000, "3": 1}})):
+            summaries = self.sweep()
+            summaries[2] = self.capture("flat-300mm", 300.0, **kwargs)
+            calibration = self.depth.build_calibration(summaries)
+            self.assertEqual(calibration["status"], "refused", label)
+            self.assertEqual(self.depth.calibration_exit_code(calibration), 1)
+            self.assertTrue(any("device settings" in problem
+                                for problem in calibration["problems"]), label)
+
+    def test_a_scene_traced_on_the_other_axis_is_refused(self):
+        # Along and across mean the opposite thing for a scene whose lines run
+        # the other way, and the fit would happily read the parallax off the
+        # wrong axis. The calibration is fine; the scene is what does not match
+        # it, and the refusal says which axis each was measured on.
+        calibration = self.depth.build_calibration(self.sweep())
+        self.assertEqual(calibration["axis"], "vertical")
+        result = self.depth.reconstruct(
+            self.capture("flat-250mm", 250.0, axis="horizontal"),
+            calibration, distance_mm=250.0)
+        self.assertEqual(result["status"], "refused")
+        self.assertTrue(any("along and across are each other" in problem
+                            for problem in result["problems"]))
+
+    def test_a_scene_that_traced_a_different_set_of_lines_is_refused(self):
+        # A line the calibration has no fit for has no depth to give, and a
+        # point cloud missing one of the lines is not the same measurement as
+        # one that has them all.
+        calibration = self.depth.build_calibration(self.sweep())
+        result = self.depth.reconstruct(
+            self.capture("flat-250mm", 250.0, lines=(0, 2)),
+            calibration, distance_mm=250.0)
+        self.assertEqual(result["status"], "refused")
+        self.assertTrue(any("not the same set of ranks" in problem
+                            for problem in result["problems"]))
+
+    def test_a_holdout_within_the_tolerance_validates_the_calibration(self):
+        # The holdout is a capture the fit was not shown, at a distance the sweep
+        # covers. Within the tolerance, the calibration is validated - and the
+        # holdout's own numbers are the evidence, not the training residuals.
+        calibration = self.depth.build_calibration(
+            self.sweep() + [self.capture("flat-250mm", 250.0)],
+            holdout_mm=[250.0], max_error_mm=10.0)
+        self.assertEqual(calibration["status"], "validated")
+        self.assertEqual(self.depth.calibration_exit_code(calibration), 0)
+        entry = calibration["holdout"]["captures"][0]
+        self.assertEqual(entry["capture"],
+                         os.path.join(self.session, "flat-250mm"))
+        self.assertEqual(entry["status"], "reconstructed")
+        self.assertEqual(entry["points"], 3 * len(self.ROWS))
+        self.assertEqual(entry["rejected"], {})
+        self.assertLess(entry["error_rms_mm"], 1e-6)
+        self.assertEqual(entry["within_tolerance"], 1.0)
+        self.assertEqual(len(entry["lines"]), 3)
+        for line in entry["lines"]:
+            self.assertAlmostEqual(line["median_error_mm"], 0.0, places=6)
+            self.assertEqual(line["points"], len(self.ROWS))
+        # No intrinsics were given, so there are no lateral millimetres to fit a
+        # plane through. The consistency check is declined, not reported flat.
+        self.assertIsNone(entry["plane_fit"])
+
+    def test_a_holdout_outside_the_tolerance_fails_the_calibration(self):
+        # The tape said 250 mm and the target is standing at 262 mm: the fit
+        # cannot know that, and the holdout is how anyone finds out. The
+        # calibration is still written and still reported - a failed holdout is
+        # a measurement, not a crash - but it is not validated, and the shell
+        # says so.
+        calibration = self.depth.build_calibration(
+            self.sweep() + [self.capture("flat-250mm", 250.0,
+                                         true_distance=262.0)],
+            holdout_mm=[250.0], max_error_mm=10.0)
+        self.assertEqual(calibration["status"], "holdout-failed")
+        self.assertEqual(self.depth.calibration_exit_code(calibration), 3)
+        entry = calibration["holdout"]["captures"][0]
+        self.assertEqual(entry["status"], "reconstructed")
+        self.assertAlmostEqual(entry["error_rms_mm"], 12.0, places=6)
+        self.assertEqual(entry["within_tolerance"], 0.0)
+        for line in entry["lines"]:
+            self.assertAlmostEqual(line["median_error_mm"], 12.0, places=6)
+            self.assertEqual(line["points"], len(self.ROWS))
+
+    def test_a_holdout_that_yielded_no_points_fails_the_calibration(self):
+        # A calibration that cannot place the target at all has not reconstructed
+        # it, whatever it was fitted on. The holdout here stands at 500 mm, twice
+        # the span the fit was made over: every position is refused as out of
+        # range, and the calibration is not validated on the strength of the two
+        # distances it does know.
+        calibration = self.depth.build_calibration(
+            self.sweep() + [self.capture("flat-500mm", 500.0)],
+            holdout_mm=[500.0], max_error_mm=10.0)
+        self.assertEqual(calibration["status"], "holdout-failed")
+        self.assertEqual(self.depth.calibration_exit_code(calibration), 3)
+        entry = calibration["holdout"]["captures"][0]
+        self.assertEqual(entry["status"], "no-points")
+        self.assertEqual(entry["points"], 0)
+        self.assertEqual(entry["rejected"].get("out-of-range"),
+                         3 * len(self.ROWS))
+
+    def test_a_holdout_without_a_tolerance_is_scored_and_not_validated(self):
+        # Without --max-error-mm there is no number to judge the holdout
+        # against, so the tool reports the error and declines to call it a
+        # validation. The exit code is the one that says "measured, not
+        # validated", not the success code.
+        calibration = self.depth.build_calibration(
+            self.sweep() + [self.capture("flat-250mm", 250.0)],
+            holdout_mm=[250.0])
+        self.assertEqual(calibration["status"], "scored")
+        self.assertEqual(self.depth.calibration_exit_code(calibration), 3)
+        entry = calibration["holdout"]["captures"][0]
+        self.assertEqual(entry["status"], "reconstructed")
+        self.assertIsNone(entry["within_tolerance"])
+        self.assertLess(entry["error_rms_mm"], 1e-6)
+
+    def test_a_target_outside_the_fitted_range_is_left_out_as_out_of_range(self):
+        # Extrapolating the distance term is where the hyperbola stops being a
+        # measurement: at twice the fitted span the parallax the fit is reading
+        # is smaller than the error in the columns it was fitted from. The rows
+        # are still traced and still refused, one per position, with the depth
+        # the fit would have given.
+        calibration = self.depth.build_calibration(self.sweep())
+        self.assertEqual(calibration["supported_range_mm"], [180.0, 320.0])
+        result = self.depth.reconstruct(self.capture("flat-500mm", 500.0),
+                                        calibration, distance_mm=500.0)
+        self.assertEqual(result["status"], "no-points")
+        self.assertEqual(result["points"], [])
+        self.assertEqual(result["counts"].get("out-of-range"),
+                         3 * len(self.ROWS))
+        self.assertEqual(len(result["rejected"]), 3 * len(self.ROWS))
+        self.assertEqual({rejected["identity"]
+                          for rejected in result["rejected"]},
+                         {"line-0", "line-1", "line-2"})
+        for rejected in result["rejected"]:
+            self.assertEqual(rejected["reason"], "out-of-range")
+
+    def test_a_position_behind_the_fit_is_left_out_as_behind_asymptote(self):
+        # A column to the left of the line's own offset is a depth the model
+        # cannot mean - the hyperbola has an asymptote there, and the depth
+        # comes out negative. The other lines of the same scene are still
+        # points: one impossible position does not refuse the capture.
+        summary = self.capture("flat-250mm", 250.0)
+        for position in summary["tracks"][2]["rows"]:
+            position[1] -= 40000.0
+        result = self.depth.reconstruct(summary,
+                                        self.depth.build_calibration(
+                                            self.sweep()),
+                                        distance_mm=250.0)
+        self.assertEqual(result["counts"].get("behind-asymptote"),
+                         len(self.ROWS))
+        self.assertEqual(len(result["points"]), 2 * len(self.ROWS))
+        self.assertTrue(all(point["identity"] != "line-2"
+                            for point in result["points"]))
+        self.assertEqual({rejected["identity"]
+                          for rejected in result["rejected"]}, {"line-2"})
+        for rejected in result["rejected"]:
+            self.assertEqual(rejected["reason"], "behind-asymptote")
+
+    def test_the_depth_intrinsics_come_from_the_blob_and_nowhere_else(self):
+        # Property 4027 is the only place these numbers exist on this device.
+        # A manifest without it is not a manifest the tool can work around: the
+        # alternative is a focal length someone typed, and a wrong focal length
+        # is absorbed by the fitted pair B = f * x0, so the depth comes out
+        # right and the lateral coordinates come out wrong with it.
+        intrinsics = self.intrinsics()
+        self.assertEqual(intrinsics["blob_sha256"], "ab" * 32)
+        self.assertEqual(intrinsics["fx"], 657.0)
+        self.assertEqual(intrinsics["width"], 1280.0)
+        self.assertEqual(intrinsics["source"],
+                         os.path.join(self.tmp.name, "manifest.json"))
+        with self.assertRaises(ValueError) as caught:
+            self.intrinsics(blob=False)
+        self.assertIn("4027", str(caught.exception))
+
+    def test_intrinsics_read_at_another_frame_size_are_refused(self):
+        # The intrinsics are numbers for one frame size, and a recording at
+        # another size is not the same sensor readout. Both directions are
+        # refused: the calibration that was given the wrong manifest, and the
+        # calibration that has outlived the frame size it was read at.
+        calibration = self.depth.build_calibration(
+            self.sweep(), intrinsics=self.intrinsics(width=640, height=480))
+        self.assertEqual(calibration["status"], "refused")
+        self.assertEqual(self.depth.calibration_exit_code(calibration), 1)
+        self.assertTrue(any("640x480" in problem
+                            for problem in calibration["problems"]))
+        calibration = self.depth.build_calibration(
+            self.sweep(), intrinsics=self.intrinsics())
+        summary = self.capture("flat-250mm", 250.0)
+        summary["width"], summary["height"] = 1936, 1216
+        result = self.depth.reconstruct(summary, calibration,
+                                        distance_mm=250.0)
+        self.assertEqual(result["status"], "refused")
+        self.assertTrue(any("1936x1216" in problem
+                            for problem in result["problems"]))
+
+    def test_xyz_come_from_the_intrinsics_and_only_from_them(self):
+        # Without the intrinsics there is no lateral scale, and the point cloud
+        # is rows, columns and a depth - which is what the tool measured, and no
+        # more. With them the same points carry millimetres, and the PLY that
+        # needs them is written. The CSV keeps its empty columns either way, so
+        # the file a reader parses has the same shape in both cases.
+        calibration = self.depth.build_calibration(self.sweep())
+        result = self.depth.reconstruct(self.capture("flat-250mm", 250.0),
+                                        calibration, distance_mm=250.0)
+        for point in result["points"]:
+            self.assertNotIn("x_mm", point)
+            self.assertNotIn("z_mm", point)
+        out = os.path.join(self.tmp.name, "out")
+        os.makedirs(out)
+        self.depth.write_points_csv(os.path.join(out, "sparse_depth.csv"),
+                                    result["points"])
+        with open(os.path.join(out, "sparse_depth.csv")) as handle:
+            rows = [line.split(",") for line in handle.read().splitlines()]
+        self.assertEqual(rows[0], ["identity", "row", "column", "along",
+                                   "across", "depth_mm", "x_mm", "y_mm",
+                                   "z_mm", "distance_error_mm",
+                                   "within_row_support", "source"])
+        self.assertEqual(len(rows) - 1, len(result["points"]))
+        for row in rows[1:]:
+            self.assertEqual(row[6], "")     # x_mm
+            self.assertEqual(row[7], "")     # y_mm
+            self.assertEqual(row[8], "")     # z_mm
+            self.assertAlmostEqual(float(row[5]), 250.0, places=4)
+            self.assertAlmostEqual(float(row[9]), 0.0, places=4)
+            self.assertEqual(row[10], "1")   # every row traced twice
+            self.assertEqual(row[11],
+                             os.path.join(self.session, "flat-250mm"))
+        # A scene with no tape reading of its own keeps the error column and
+        # leaves it empty: an empty field reads as "not measured", a zero reads
+        # as measured and exact.
+        unmeasured = self.depth.reconstruct(
+            self.capture("flat-250mm", 250.0), calibration, distance_mm=None)
+        self.depth.write_points_csv(os.path.join(out, "unmeasured.csv"),
+                                    unmeasured["points"])
+        with open(os.path.join(out, "unmeasured.csv")) as handle:
+            rows = [line.split(",") for line in handle.read().splitlines()]
+        self.assertTrue(all(row[9] == "" for row in rows[1:]))
+        with self.assertRaises(ValueError):
+            self.depth.write_points_ply(os.path.join(out, "sparse_depth.ply"),
+                                        result["points"])
+        calibration = self.depth.build_calibration(
+            self.sweep(), intrinsics=self.intrinsics())
+        result = self.depth.reconstruct(self.capture("flat-250mm", 250.0),
+                                        calibration, distance_mm=250.0)
+        self.assertEqual(calibration["intrinsics"]["blob_sha256"], "ab" * 32)
+        for point in result["points"]:
+            self.assertIn("x_mm", point)
+            self.assertIn("y_mm", point)
+            self.assertIn("z_mm", point)
+            self.assertAlmostEqual(point["z_mm"], 250.0, places=6)
+        self.depth.write_points_ply(os.path.join(out, "sparse_depth.ply"),
+                                    result["points"])
+        with open(os.path.join(out, "sparse_depth.ply")) as handle:
+            ply = handle.read()
+        self.assertIn("element vertex %d" % len(result["points"]), ply)
+        self.assertIn("property float x", ply)
+
+    def tipped(self, tilt_deg=6.0, distance=250.0, fx=657.0, cx=640.0):
+        """The same target tipped about the depth frame's y axis.
+
+        Derived from the reconstruction's own mapping so the points it produces
+        lie on one plane exactly: a plane z = d + x tan(theta), read through
+        x = (column - cx) z / fx and inverted by the fitted hyperbola, puts a
+        line's depth at (d + B tan / fx) / (1 - tan (A + shape - cx) / fx).
+        """
+        tilt = math.tan(math.radians(tilt_deg))
+        tracks = []
+        for line in sorted(self.BASE):
+            rows = []
+            for row in self.ROWS:
+                t = (row - 500.0) / 400.0
+                shape = sum(coefficient * t ** power
+                            for power, coefficient in enumerate(self.SHAPE))
+                offset = self.BASE[line] + shape - cx
+                depth = ((distance + tilt * self.PARALLAX / fx)
+                         / (1.0 - tilt * offset / fx))
+                rows.append([float(row),
+                             self.BASE[line] + self.PARALLAX / depth + shape])
+            tracks.append({"id": line, "mid": rows[len(rows) // 2][1],
+                           "rows": rows})
+        return {"recording": os.path.join(self.session, "tipped-250mm"),
+                "label": "tipped-250mm", "distance_mm": distance,
+                "line_axis": "vertical", "width": 1280, "height": 960,
+                "illumination": {"preset": "line-mode-0",
+                                 "as_read_back": {"192": 0, "3": 1}},
+                "tracks": tracks}
+
+    def test_a_flat_target_reconstructed_with_intrinsics_lies_on_one_plane(self):
+        # The consistency check the tool reports, on a target that is flat: the
+        # points of one plane lie on one plane to the last decimal, and that
+        # plane is square to the viewing direction. It is evidence the two image
+        # axes share one pinhole model and nothing more - it says nothing about
+        # whether the plane is at 250 mm, which is what the distance error
+        # reported next to it is for.
+        calibration = self.depth.build_calibration(
+            self.sweep(), intrinsics=self.intrinsics())
+        result = self.depth.reconstruct(self.capture("flat-250mm", 250.0),
+                                        calibration, distance_mm=250.0)
+        plane = self.depth.plane_fit(result["points"])
+        self.assertEqual(plane["points"], len(result["points"]))
+        self.assertLess(plane["rms_mm"], 1e-6)
+        self.assertLess(plane["max_mm"], 1e-6)
+        self.assertAlmostEqual(plane["tilt_from_viewing_deg"], 0.0, places=6)
+        self.assertAlmostEqual(plane["z_range_mm"], 0.0, places=6)
+        self.assertAlmostEqual(plane["offset_mm"], 250.0, places=6)
+
+    def test_a_tipped_target_comes_back_tipped_and_not_as_a_bump(self):
+        # The same check with the target tipped 6 degrees: the plane that comes
+        # back is tipped by 6 degrees, its points still lie on it to the last
+        # decimal, and the depth it spans is the tilt across the lateral span.
+        # A flat target lying on one plane is only evidence because a tipped
+        # target does not lie on that plane: the check tells a surface from a
+        # distance error, which is the pair the report puts side by side.
+        calibration = self.depth.build_calibration(
+            self.sweep(), intrinsics=self.intrinsics())
+        result = self.depth.reconstruct(self.tipped(), calibration,
+                                        distance_mm=250.0)
+        plane = self.depth.plane_fit(result["points"])
+        self.assertLess(plane["rms_mm"], 1e-6)
+        self.assertLess(plane["max_mm"], 1e-6)
+        self.assertAlmostEqual(plane["tilt_from_viewing_deg"], 6.0, places=6)
+        # The plane's distance from the origin is measured along its own normal,
+        # so a tipped plane sits closer to the origin than the tape distance it
+        # crosses by a factor of the cosine of the tilt.
+        self.assertAlmostEqual(plane["offset_mm"],
+                               250.0 * math.cos(math.radians(6.0)), places=6)
+        lateral = [point["x_mm"] for point in result["points"]]
+        self.assertAlmostEqual(plane["z_range_mm"],
+                               (max(lateral) - min(lateral))
+                               * math.tan(math.radians(6.0)), places=6)
+        self.assertGreater(plane["z_range_mm"], 5.0)
+
+    def test_a_written_calibration_carries_what_a_reader_needs_to_doubt_it(self):
+        # The calibration file is the thing a later run trusts, so what it takes
+        # to doubt it has to be in the file: which captures it was fitted on and
+        # at what distance, which order each line was fitted at and what the
+        # held-out capture cost, the axis and settings it is valid for, and the
+        # provenance of the intrinsics the lateral millimetres come from.
+        calibration = self.depth.build_calibration(
+            self.sweep() + [self.capture("flat-250mm", 250.0)],
+            holdout_mm=[250.0], max_error_mm=10.0,
+            intrinsics=self.intrinsics())
+        path = os.path.join(self.tmp.name, "depth_calibration.json")
+        with open(path, "w") as handle:
+            json.dump(calibration, handle, indent=2, sort_keys=True)
+        again = self.depth.load_calibration(path)
+        self.assertEqual(again, calibration)
+        self.assertEqual(len(again["lines"]), 3)
+        self.assertEqual(sorted(again["orders"]), ["line-0", "line-1", "line-2"])
+        self.assertEqual([source["distance_mm"] for source in again["sources"]],
+                         [200.0, 200.0, 300.0, 300.0])
+        self.assertEqual(again["intrinsics"]["blob_sha256"], "ab" * 32)
+        self.assertEqual(again["axis"], "vertical")
+        self.assertTrue(again["settings_signature"])
+        # And the round trip reconstructs: the same points, the same depths.
+        result = self.depth.reconstruct(self.capture("flat-250mm", 250.0),
+                                        again, distance_mm=250.0)
+        self.assertEqual(len(result["points"]), 3 * len(self.ROWS))
+        for point in result["points"]:
+            self.assertAlmostEqual(point["depth_mm"], 250.0, places=6)
+            self.assertIn("x_mm", point)
+        # A file with no lines in it is the record of a run that refused. Loading
+        # it as a calibration would let a reconstruct produce an empty map that
+        # looks like a result.
+        refused = os.path.join(self.tmp.name, "refused.json")
+        with open(refused, "w") as handle:
+            json.dump({"status": "refused", "problems": ["no captures"]},
+                      handle)
+        with self.assertRaises(ValueError) as caught:
+            self.depth.load_calibration(refused)
+        self.assertIn("not a depth calibration", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
-
