@@ -10,6 +10,56 @@ the application around it.
 
 ---
 
+## 2026-11-22 — A session's cleanup is now a question asked of the unit, and its capture is a recording
+
+Two gaps that the milestone list was papering over.
+
+**Milestone 2 was being counted as more done than it is.** `tools/pika_session.py`
+has a finally on every way out and 18 tests against a fake unit say so — but
+"no path leaves a stream or emitter running" is a claim about the scanner, and
+nothing in the tree could ask the scanner. A run that is `kill -9`d never runs a
+finally at all, so no tool that reports its own cleanup can cover that case.
+
+`tools/pika_state.py` is the question, asked of the unit, with an exit code: read
+the nine illumination gates, the four modifiers, exposure 2026 and the current
+work mode (1043, opcode 27), and say whether anything is lit and whether the mode
+came back. Exit 0 clean, 1 not clean, 2 no unit to ask. It is read-only and a
+test asserts that against the **opcodes actually put on the wire** (only 5, 1 and
+27 appear), not merely against the source text.
+
+Two judging rules, both of them the kind of thing that quietly makes a check
+pass when it should not:
+
+- **A property that could not be read is unknown, not off.** The XU transfer
+  buffer is always the full negotiated length, so a refused GET or one that
+  declares no payload still hands back twenty zero bytes. An audit that read
+  those as "gate 0" would certify a lit scanner as clean. Unknowns fail the audit
+  and are named.
+- **A non-zero modifier is state, not light.** Prop 192 is pinned by the work
+  mode — in `Speckle Scan` the unit holds it at 6 and refuses every write to it —
+  so 6 there is the mode, and calling it a leftover emitter would send the next
+  person chasing a gate that was never lit.
+
+**Milestone 2's output was not readable by milestone 3.** `pika_session.py
+--capture` streamed, classified the frames and threw them away; the recording
+writer lived inside `pika_capture.py main()`. Factored out as
+`pika_capture.write_recording()`, and `pika_session.py --out DIR` now writes the
+same `frames.raw` + `manifest.json` a plain capture writes — so the first real
+laser-mode capture goes straight into `pika_replay.py` instead of existing only
+as a live report. `--out` without `--capture` is refused: an empty directory
+reads as a capture rather than as a mistake.
+
+What is **not** done: the bench runs. No Pika is on this machine right now, so
+milestone 2 stays open. `progress.md` now carries the exact acceptance checklist
+(cold start, five warm starts, Ctrl-C, SIGTERM, SIGKILL, unplug mid-stream, with
+an audit after each) and says in its status block which milestones are qualified
+and which are only implemented — the checkpoint had drifted to "no driver code
+written yet" while 180 tests were passing.
+
+Tests 180 → 197, all passing (2 skipped).
+
+---
+
 ## 2026-11-21 — The device labels its own exposures, and a refused restore turns out to be a work mode
 
 Three things, all of them about trusting the wrong signal.

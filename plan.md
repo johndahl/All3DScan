@@ -282,8 +282,10 @@ run it against.
 
 - Everything measured so far is one unit, in two 120 s captures from 2026-11-21.
   Nothing here is a claim about another Pika.
-- The captures live in `/tmp` and are gitignored; they will not survive the
-  machine. Milestone 1 exists because of that.
+- The captures live in `captures/` at the repository root and are gitignored
+  (`*.pcapng`), so they survive a reboot but not a lost disk. `captures/README.md`
+  is tracked and carries the inventory and the hashes. Milestone 1 exists because
+  of that.
 - The `build-test-repair` skill is not installed in this environment, so its
   workflow could not be loaded; the discipline it prescribes is applied by hand.
 

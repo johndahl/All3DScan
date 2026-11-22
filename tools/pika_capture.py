@@ -497,6 +497,32 @@ def _frame_records(frames, packets):
 # ---------------------------------------------------------------------------
 
 
+def write_recording(out_dir, interface, role, info, frames, packets):
+    """Write `frames.raw` + `manifest.json` for a capture; return the raw path.
+
+    Split out of main() because a session tool that switches the work mode and
+    then streams wants to keep what it streamed: `pika_session.py --out` writes
+    the same recording this tool writes, so a laser-mode capture goes straight
+    into `pika_replay.py` instead of being described only by a live report.
+
+    Offsets are recorded because MJPG frames are variable-sized, so frames.raw
+    cannot be split by arithmetic the way GREY can.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    raw = os.path.join(out_dir, 'frames.raw')
+    with open(raw, 'wb') as f:
+        for _seq, data, _ts in frames:
+            f.write(data)
+    manifest = {
+        'device': '%04x:%04x' % (PIKA_VENDOR_ID, PIKA_PRODUCT_ID),
+        'interface': interface, 'role': role, 'negotiated': info,
+        'frames': _frame_records(frames, packets),
+    }
+    with open(os.path.join(out_dir, 'manifest.json'), 'w') as f:
+        json.dump(manifest, f, indent=1)
+    return raw
+
+
 def teardown_illumination(transport, baseline, force_clean=False):
     """Restore the emitters and release the handle, whatever the restore does.
 
@@ -871,20 +897,7 @@ def main():
 
     entries = _frame_records(frames, packets)
     if args.out:
-        os.makedirs(args.out, exist_ok=True)
-        raw = os.path.join(args.out, 'frames.raw')
-        with open(raw, 'wb') as f:
-            for _seq, data, _ts in frames:
-                f.write(data)
-        manifest = {
-            'device': '%04x:%04x' % (PIKA_VENDOR_ID, PIKA_PRODUCT_ID),
-            'interface': interface, 'role': role, 'negotiated': info,
-            # Offsets are recorded because MJPG frames are variable-sized, so
-            # frames.raw cannot be split by arithmetic the way GREY can.
-            'frames': entries,
-        }
-        with open(os.path.join(args.out, 'manifest.json'), 'w') as f:
-            json.dump(manifest, f, indent=1)
+        raw = write_recording(args.out, interface, role, info, frames, packets)
         print('wrote %s (%d frames) and manifest.json' % (raw, len(frames)))
 
     if uncompressed:

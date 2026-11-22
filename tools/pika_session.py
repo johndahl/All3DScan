@@ -285,7 +285,8 @@ def restore_signal_handlers(installed):
 # One session, with cleanup on every way out
 # ---------------------------------------------------------------------------
 
-def stream_evidence(node_pair, fps, frames, skip, log, pgm=None):
+def stream_evidence(node_pair, fps, frames, skip, log, pgm=None, out=None,
+                    interface=None, role=None):
     """Open the infrared function and report what the sensor actually sees.
 
     Selecting a mode is only worth anything if the pattern reaches the sensor,
@@ -295,12 +296,17 @@ def stream_evidence(node_pair, fps, frames, skip, log, pgm=None):
 
     `pgm` writes the brightest frame sampled to that path: the classifier's
     numbers say a frame is not dark, and only the pixels can say what it is.
+
+    `out` writes the whole capture as a `pika_capture.py --out` recording, so
+    the run can be re-read by `pika_replay.py`. Without it the session's answer
+    to "what does this mode look like" exists only as a live report and cannot
+    be worked on offline.
     """
-    from pika_capture import capture                # noqa: PLC0415
+    from pika_capture import capture, write_recording  # noqa: PLC0415
     from pika_mode_probe import pattern_signature, save_pgm  # noqa: PLC0415
 
-    kept, _packets, info = capture(node_pair, ('GREY', 1280, 960), fps,
-                                   frames, skip=skip)
+    kept, packets, info = capture(node_pair, ('GREY', 1280, 960), fps,
+                                  frames, skip=skip)
     log('  streamed %d frames from %s (%s %dx%d, %d B/frame, %d short)'
         % (len(kept), info['node'], info['fourcc'], info['width'],
            info['height'], info['frame_bytes'], info['short_frames']))
@@ -319,8 +325,15 @@ def stream_evidence(node_pair, fps, frames, skip, log, pgm=None):
         if pgm:
             save_pgm(pgm, brightest[1], info['width'], info['height'])
             log('  wrote %s (brightest frame, mean %.1f)' % (pgm, brightest[0]))
+    recording = None
+    if out:
+        # The live report says what the sensor saw while the run was running;
+        # the recording is what lets the same question be asked again offline.
+        recording = write_recording(out, interface, role, info, kept, packets)
+        log('  wrote %s and manifest.json (%d buffers)' % (recording, len(kept)))
     return {'frames': len(kept), 'kinds': kinds, 'setup': info,
-            'brightest_mean': brightest[0] if brightest else None}
+            'brightest_mean': brightest[0] if brightest else None,
+            'recording': recording}
 
 
 def run_session(args, log=echo):
@@ -432,7 +445,7 @@ def run_session(args, log=echo):
         if args.capture:
             from probe_pika_protocol import find_pika_nodes  # noqa: PLC0415
             from pika_capture import illuminate, pick_function  # noqa: PLC0415
-            interface, node_pair, _role = pick_function(find_pika_nodes(), 'de')
+            interface, node_pair, role = pick_function(find_pika_nodes(), 'de')
             if args.lit:
                 # Measured: the mode write alone lights nothing. Thirty frames
                 # streamed 12 s after a verified switch to 'Laser Lines Scan'
@@ -449,7 +462,8 @@ def run_session(args, log=echo):
             log('opening the de function (interface %s) %.1f s after the write'
                 % (interface, args.settle))
             result['stream'] = stream_evidence(node_pair, args.fps, args.capture,
-                                               args.skip, log, args.pgm)
+                                               args.skip, log, args.pgm, args.out,
+                                               interface, role)
         return result
     except Interrupted as exc:
         result['status'] = 'interrupted'
@@ -561,6 +575,10 @@ def main():
     ap.add_argument('--pgm', default=None,
                     help='with --capture, write the brightest streamed frame to '
                          'this PGM path for inspection')
+    ap.add_argument('--out', default=None,
+                    help='with --capture, write the whole capture as a '
+                         'pika_capture.py recording (frames.raw + manifest.json) '
+                         'to this directory, so pika_replay.py can read it back')
     ap.add_argument('--keep-mode', action='store_true',
                     help='leave the unit in the selected mode instead of '
                          'restoring what was found at connect')
@@ -585,6 +603,10 @@ def main():
                  'the emitter is lit, only a gate left set')
     if args.pgm and not args.capture:
         ap.error('--pgm needs --capture: there is no frame to write otherwise')
+    if args.out and not args.capture:
+        ap.error('--out needs --capture: there is nothing streamed to record '
+                 'otherwise, and a directory with no buffers in it reads as a '
+                 'capture rather than as a mistake')
     if args.lit and args.skip < WARMUP_FRAMES:
         args.skip = WARMUP_FRAMES
         print('  --lit: raising --skip to %d (measured projector warm-up)'

@@ -2611,7 +2611,7 @@ class PikaSessionTests(unittest.TestCase):
                                       list_only=False, dry_run=False, capture=0,
                                       fps=30, skip=8, keep_mode=False,
                                       settle=self.session.SETTLE_SECONDS,
-                                      lit=None, exposure=0, pgm=None)
+                                      lit=None, exposure=0, pgm=None, out=None)
             for key, value in overrides.items():
                 setattr(args, key, value)
             result = self.session.run_session(args, log=unit.log.append)
@@ -2805,10 +2805,11 @@ class PikaSessionTests(unittest.TestCase):
         nodes = {0: {"capture": "/dev/video2", "metadata": "/dev/video0"}}
         seen = []
 
-        def streams(pair, fps, frames, skip, log, pgm):
+        def streams(pair, fps, frames, skip, log, pgm, out=None,
+                    interface=None, role=None):
             seen.append(pair)
             return {"frames": frames, "kinds": {}, "setup": {},
-                    "brightest_mean": None}
+                    "brightest_mean": None, "recording": None}
 
         original = (probe.find_pika_nodes, capture_mod.pick_function,
                     self.session.stream_evidence)
@@ -2869,6 +2870,58 @@ class PikaSessionTests(unittest.TestCase):
         self.assertEqual(unit.writes, ["Laser Lines Scan", "Speckle Scan"])
         self.assertTrue(unit.closed)
         self.assertIn("illumination gates restored to dark", "\n".join(unit.log))
+
+    def test_a_laser_session_records_what_it_streamed(self):
+        # Milestone 2's product has to be readable by milestone 3's replay. A
+        # session that only prints a live report proves the pattern reached the
+        # sensor once and leaves nothing to work on afterwards.
+        unit = self.FakeUnit(self.speckle)
+        probe = importlib.import_module("probe_pika_protocol")
+        capture_mod = importlib.import_module("pika_capture")
+        replay = load_module("pika_replay", ROOT / "tools" / "pika_replay.py")
+        nodes = {0: {"capture": "/dev/video2", "metadata": "/dev/video0"}}
+        period = 33333
+        # The measured cadence: two buffers a frame period, 3.1 ms apart.
+        frames = [(seq, bytes([level]) * 64,
+                   1000000 + (seq // 2) * period + (3100 if seq % 2 else 0))
+                  for seq, level in enumerate([20, 200] * 3)]
+        info = {"node": "/dev/video2", "fourcc": "GREY", "width": 8, "height": 8,
+                "frame_bytes": 64, "fps": 30, "metadata_node": None,
+                "skipped_warmup": 0, "dropped_reads": 0, "short_frames": 0}
+
+        def fake_capture(pair, pix, fps, wanted, skip=0, with_meta=True):
+            return frames, [None] * len(frames), info
+
+        original = (probe.find_pika_nodes, capture_mod.pick_function,
+                    capture_mod.capture)
+        probe.find_pika_nodes = lambda: nodes
+        capture_mod.pick_function = lambda found, want: (0, nodes[0], want)
+        capture_mod.capture = fake_capture
+        tmp = tempfile.TemporaryDirectory(prefix="pika-session-recording-")
+        self.addCleanup(tmp.cleanup)
+        out = os.path.join(tmp.name, "recording")
+        try:
+            result, _ = self.run_with(unit, mode="speckle", capture=6, out=out)
+        finally:
+            (probe.find_pika_nodes, capture_mod.pick_function,
+             capture_mod.capture) = original
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["stream"]["recording"],
+                         os.path.join(out, "frames.raw"))
+        recording = replay.load_recording(out)
+        _found, _rejects, summary = replay.observations(recording)
+        self.assertEqual(summary["observations"], 3)
+        self.assertEqual(summary["buffers"], 6)
+
+    def test_out_without_capture_is_refused_rather_than_writing_an_empty_dir(self):
+        # A directory with no buffers in it reads as a capture, not as a mistake.
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "pika_session.py"),
+             "--node", "/dev/video0", "--out", "/tmp/never-written"],
+            capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--out needs --capture", result.stderr)
 
 
 class PikaReplayTests(unittest.TestCase):
@@ -3422,6 +3475,231 @@ class PikaMetaRecordFramingTests(unittest.TestCase):
         self.assertIn("metadata records: 399 over 24 buffers, 0 fragments",
                       result.stdout)
         self.assertIn("periods paired from the tags: 11", result.stdout)
+
+
+class PikaStateAuditTests(unittest.TestCase):
+    """tools/pika_state.py against a unit that answers GETs.
+
+    The audit is what turns milestone 2's "no path leaves an emitter running"
+    from a claim about the tool into a question asked of the unit, so what is
+    under test is the judging: a gate left lit has to be named, a property that
+    could not be read must not be counted as off, and the audit itself must
+    never write.
+    """
+
+    LASER = ("Laser Lines Scan", "0e73d8ce4f934fd38b0e813768728dc3", 6)
+    SPECKLE = ("Speckle Scan", "9ed3475390ade109c9fc1b2a1c71a771", 6)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.state = load_module("pika_state", ROOT / "tools" / "pika_state.py")
+
+    class FakeUnit:
+        """Answers opcode 1 (GET_PROPERTY) and 27 (read 1043), and records both.
+
+        Anything else is a write, and the fake says so loudly rather than
+        answering it: the audit's whole claim is that it changes nothing.
+        """
+
+        def __init__(self, values=None, mode=None, errors=(), undeclared=(),
+                     mode_error=False):
+            self.values = dict(values or {})
+            self.mode = mode or PikaStateAuditTests.SPECKLE
+            self.errors = set(errors)
+            self.undeclared = set(undeclared)
+            self.mode_error = mode_error
+            self.opcodes = []
+            self.closed = False
+
+        def get_len(self, selector=None):
+            return 64
+
+        def close(self):
+            self.closed = True
+
+        def transceive(self, request, retries=3):
+            opcode = struct.unpack("<HHHH", request[:8])[2]
+            self.opcodes.append(opcode)
+            if opcode == 5:                                   # heartbeat
+                return {"error": 0, "declared": 0, "data": b""}
+            if opcode == 1:                                   # GET_PROPERTY
+                prop = struct.unpack("<I", request[8:12])[0]
+                if prop in self.errors:
+                    return {"error": 1, "declared": 0, "data": b""}
+                if prop in self.undeclared:
+                    # OK, but declaring no payload: the padding that follows is
+                    # zeros, and a reader that ignores `declared` calls that off.
+                    return {"error": 0, "declared": 0, "data": b"\x00" * 20}
+                held = self.values.get(prop, 0)
+                return {"error": 0, "declared": 20,
+                        "data": struct.pack("<5i", held, 3000, 10, 1000, 10)}
+            if opcode == 27:                                  # read 1043
+                if self.mode_error:
+                    return {"error": 1, "declared": 0, "data": b""}
+                name, checksum, option = self.mode
+                record = (bytes.fromhex(checksum)
+                          + name.encode("ascii").ljust(32, b"\x00")
+                          + struct.pack("<I", option))
+                return {"error": 0, "declared": 2 + len(record),
+                        "data": struct.pack("<H", 0) + record}
+            raise AssertionError(
+                "the audit sent opcode %d, which is a write" % opcode)
+
+    def audit_of(self, unit, **kwargs):
+        return self.state.audit(unit, log=lambda _m: None, **kwargs)
+
+    def run_cli(self, argv, transport_factory, node="/dev/video0"):
+        """main() with the device replaced, so the exit code is what is judged."""
+        original = (self.state.XuTransport, self.state.find_default_node)
+        argv_backup = list(sys.argv)
+        self.state.XuTransport = transport_factory
+        self.state.find_default_node = lambda: node
+        sys.argv = ["pika_state.py"] + argv
+        try:
+            return self.state.main()
+        finally:
+            self.state.XuTransport, self.state.find_default_node = original
+            sys.argv = argv_backup
+
+    def test_a_dark_unit_reads_clean(self):
+        report = self.audit_of(self.FakeUnit())
+        self.assertEqual(report["lit"], [])
+        self.assertEqual(report["unknown"], [])
+        self.assertTrue(report["clean"])
+        self.assertEqual(len(report["gates"]),
+                         len(self.state.ILLUMINATION_GATES))
+        self.assertEqual(len(report["modifiers"]),
+                         len(self.state.ILLUMINATION_MODIFIERS))
+
+    def test_a_gate_left_lit_is_named_and_not_clean(self):
+        unit = self.FakeUnit(values={158: 1, 3: 1})
+        report = self.audit_of(unit)
+        self.assertEqual(report["lit"], [3, 158])
+        self.assertFalse(report["clean"])
+
+    def test_a_refused_get_is_unknown_and_not_off(self):
+        unit = self.FakeUnit(errors={152})
+        report = self.audit_of(unit)
+        self.assertEqual(report["unknown"], [152])
+        self.assertEqual(report["lit"], [])
+        self.assertFalse(report["clean"])
+        gate = [g for g in report["gates"] if g["prop"] == 152][0]
+        self.assertFalse(gate["readable"])
+        self.assertIsNone(gate["value"])
+
+    def test_an_ok_reply_that_declares_nothing_is_unknown_too(self):
+        # The transfer buffer is always the full negotiated length, so a
+        # property the unit does not report arrives as twenty zero bytes.
+        unit = self.FakeUnit(undeclared={6})
+        report = self.audit_of(unit)
+        self.assertEqual(report["unknown"], [6])
+        self.assertFalse(report["clean"])
+
+    def test_a_modifier_at_the_modes_own_value_is_state_not_light(self):
+        # Measured: in Speckle Scan the unit holds 192 at 6 and refuses every
+        # write to it, so 6 there is the work mode, not a leftover emitter.
+        unit = self.FakeUnit(values={192: 6})
+        report = self.audit_of(unit)
+        self.assertEqual(report["lit"], [])
+        self.assertTrue(report["clean"])
+        mod = [m for m in report["modifiers"] if m["prop"] == 192][0]
+        self.assertEqual(mod["value"], 6)
+
+    def test_the_audit_puts_no_write_opcode_on_the_wire(self):
+        unit = self.FakeUnit()
+        self.audit_of(unit)
+        self.assertFalse(set(unit.opcodes) & set(self.state.FORBIDDEN_OPCODES))
+        self.assertEqual(set(unit.opcodes), {5, 1, 27})
+
+    def test_the_tool_never_builds_a_write_frame(self):
+        source = (ROOT / "tools" / "pika_state.py").read_text()
+        for forbidden in ("build_set_property", "build_set_structure_data",
+                          "build_set_work_mode"):
+            self.assertNotIn(forbidden, source)
+
+    def test_expect_mode_accepts_the_whole_name_and_part_of_it(self):
+        unit = self.FakeUnit()
+        self.assertTrue(self.audit_of(unit,
+                                       expect_mode="Speckle Scan")["mode_matches"])
+        self.assertTrue(self.audit_of(unit, expect_mode="speckle")["mode_matches"])
+        report = self.audit_of(unit, expect_mode="Laser Lines Scan")
+        self.assertFalse(report["mode_matches"])
+        self.assertFalse(report["clean"])
+
+    def test_a_mode_left_elsewhere_by_the_run_is_the_run_being_named(self):
+        # The unit is in Laser Lines Scan because a session wrote it and did not
+        # put it back; --expect-mode is how the audit says so.
+        unit = self.FakeUnit(mode=self.LASER)
+        report = self.audit_of(unit, expect_mode="Speckle Scan")
+        self.assertEqual(report["mode"]["name"], "Laser Lines Scan")
+        self.assertFalse(report["clean"])
+        self.assertTrue(self.audit_of(unit)["clean"])
+
+    def test_an_unreadable_mode_fails_only_when_a_mode_was_asked_for(self):
+        # Light is the question the audit always answers; the mode is only
+        # judged when the caller says what it expected. Either way the audit
+        # says it could not read it rather than inventing a name.
+        unit = self.FakeUnit(mode_error=True)
+        self.assertFalse(self.audit_of(unit)["mode"]["readable"])
+        self.assertTrue(self.audit_of(unit)["clean"])
+        report = self.audit_of(unit, expect_mode="Speckle Scan")
+        self.assertFalse(report["mode_matches"])
+        self.assertFalse(report["clean"])
+
+    def test_the_cli_exits_zero_clean_and_one_when_a_gate_is_lit(self):
+        self.assertEqual(self.run_cli(["--quiet"],
+                                      lambda node: self.FakeUnit()), 0)
+        unit = self.FakeUnit(values={221: 1})
+        self.assertEqual(self.run_cli(["--quiet"], lambda node: unit), 1)
+        self.assertTrue(unit.closed)
+
+    def test_the_json_flag_carries_the_verdict_for_an_acceptance_loop(self):
+        import contextlib
+        import io
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = self.run_cli(["--json"],
+                                lambda node: self.FakeUnit(values={158: 1}))
+        self.assertEqual(code, 1)
+        report = json.loads(buffer.getvalue())
+        self.assertEqual(report["lit"], [158])
+        self.assertFalse(report["clean"])
+        self.assertEqual(report["node"], "/dev/video0")
+        self.assertEqual(report["mode"]["name"], "Speckle Scan")
+
+    def test_the_handle_is_closed_when_the_unit_dies_mid_audit(self):
+        # A leaked handle on the XU node leaves every later run unable to open
+        # the device, which reads as a dead scanner rather than a missed close.
+        class DyingUnit(self.FakeUnit):
+            def transceive(self, request, retries=3):
+                if len(self.opcodes) >= 3:
+                    raise OSError(19, "No such device")
+                return super().transceive(request, retries)
+
+        unit = DyingUnit()
+        self.assertEqual(self.run_cli(["--quiet"], lambda node: unit), 2)
+        self.assertTrue(unit.closed)
+
+    def test_no_unit_to_ask_is_two_and_not_a_verdict(self):
+        original = self.state.find_default_node
+
+        def no_unit():
+            raise OSError(19, "no Pika on the bus")
+
+        self.state.find_default_node = no_unit
+        argv_backup = list(sys.argv)
+        sys.argv = ["pika_state.py", "--quiet"]
+        try:
+            self.assertEqual(self.state.main(), 2)
+        finally:
+            self.state.find_default_node = original
+            sys.argv = argv_backup
+
+    def test_a_node_that_will_not_open_is_two_and_not_a_verdict(self):
+        def busy(node):
+            raise OSError(16, "Device or resource busy")
+
+        self.assertEqual(self.run_cli(["--quiet"], busy), 2)
 
 
 if __name__ == "__main__":

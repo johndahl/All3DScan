@@ -3,12 +3,27 @@
 Companion to `plan.md`. Update this after every milestone, including the ones
 that do not go well.
 
-Status as of 2026-11-21: **plan approved, no driver code written yet.** The
-protocol work that got us here is uncommitted in the working tree
-(`docs/protocol/RE_NOTES.md`, `docs/WORK_LOG.md`, `tests/test_python_tools.py`,
-`tools/re_probe/pcapng_usb_extract.py`), and `plan.md` and this file are new and
-untracked — commit them before the next session, or this checkpoint is the first
-thing to lose.
+Status as of 2026-11-22: **milestone 1 is done. Milestone 2 is built and
+unit-tested but not yet qualified on hardware. Milestone 3 is half done — the
+offline half.** Everything through `9b422d7` is committed on `main` and the tree
+is clean; the earlier "uncommitted protocol work" note in this file is out of
+date.
+
+The distinction that matters when reading the rest of this file: a tool that
+exists and a milestone that is *qualified* are not the same thing. Milestone 2's
+exit paths are covered by tests run against a fake unit, which is evidence about
+the code and not about the scanner. The bench runs that would qualify it have not
+been done, and as of this writing no Pika is on the bus (`lsusb` shows no
+`2bc5:0c0b`).
+
+| Milestone | State |
+| --- | --- |
+| 1 Evidence and baselines | done |
+| 2 Reliable laser-mode session | tooling done, **bench acceptance not run** |
+| 3 Data and timing model | framing and replay done for both paths; controlled-scene captures not run |
+| 4 Calibration for reconstruction | 4027 access closed; metric scale not validated |
+| 5 Laser depth offline | not started — waiting on milestone 3's bench half |
+| 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
 ## Baselines, recorded before any Pika work
 
@@ -80,11 +95,28 @@ python3 tools/re_probe/pcapng_usb_extract.py captures/pika-laser-startup.pcapng 
       out of `/tmp` into `captures/`, and the fixtures the decoder tests need are
       in `tests/fixtures/pika/`. Cutting them exposed a wrong finding: see
       "Corrections the fixtures forced" below.
-- [ ] **2. Reliable laser-mode session** — mode discovery, select with streams
-      stopped, pattern actually on the sensor, clean shutdown from every exit
-      path including unplug.
-- [ ] **3. Data and timing model** — controlled scenes, which streams and
-      metadata matter, lit/ambient exposure relation, record and replay.
+- [ ] **2. Reliable laser-mode session** — *tooling done, bench acceptance not
+      run.* `tools/pika_session.py` reads the unit's own 4034 list, writes the
+      selected entry to 1043 on the narrowest control wide enough for 66 bytes,
+      settles, reads it back, optionally streams and lights the projector, and
+      restores on every way out — refused write, a read-back that disagrees,
+      Ctrl-C, SIGTERM, ENODEV, a stream that dies with the gates set. 20 tests
+      against a fake unit cover those exits. `tools/pika_state.py` asks the unit
+      itself whether any gate is still lit and whether the mode came back. What
+      is missing is the repeated cold/warm start evidence: see "Milestone 2
+      acceptance" below.
+- [ ] **3. Data and timing model** — *the offline half is done, the bench half
+      is not.* A frame period, cut on the device clock, is the unit; two whole
+      buffers of one period are one observation; the low bit of the state word
+      is the exposure tag (the kind byte orders the pair, it does not label it);
+      and the same 12-byte payload header frames both the bulk-IN stream and the
+      metadata node, so one segmenter reads both paths — `tools/pika_replay.py`
+      and `tools/re_probe/pika_bulk_stream.py` implement it, with fixtures
+      `de-buffer-timing.json`, `laser-bus-framing.json` and
+      `laser-meta-records.json`. Device and host clocks diverge ~1.3%, so
+      neither is a proxy for the other. What is missing is controlled scenes at
+      known distances, the relation between the two exposures and the exposure
+      property, and whether the device produces disparity at all.
 - [ ] **4. Calibration for reconstruction** — the 4027 access question is closed:
       our own transport reads all 152 bytes in one READ by taking the reply off a
       wide-enough XU control (see below). What remains here is `z0 = 0` and
@@ -99,11 +131,70 @@ python3 tools/re_probe/pcapng_usb_extract.py captures/pika-laser-startup.pcapng 
 - [ ] **9. Fusion, meshing, saving, export.**
 - [ ] **10. Qualification, then `2bc5:0c0b` into `DRIVABLE`.**
 
+## Milestone 2 acceptance: the runs still owed
+
+The tooling exists and 35 tests (20 session, 15 state audit) run against a fake
+unit. What has not been done is the bench evidence the milestone asks for. When
+a Pika is back on the bus, this is the whole checklist. Every `pika_state.py`
+call has to exit 0; if one exits 1 it names the gate that was left lit, or the
+mode that did not come back.
+
+```sh
+# 0. what the unit is sitting in before anything is touched
+python3 tools/pika_state.py --expect-mode 'Speckle Scan'; echo "exit=$?"
+
+# 1. warm starts, repeated: switch, light, stream, come back, audit
+for i in 1 2 3 4 5; do
+  python3 tools/pika_session.py --mode laser --capture 24 --lit laser1 \
+      --pgm /tmp/laser-$i.pgm --out /tmp/laser-$i || break
+  python3 tools/pika_state.py --expect-mode 'Speckle Scan' || break
+done
+
+# 2. a cold start: unplug, replug, audit before any write, then the same run
+python3 tools/pika_state.py --expect-mode 'Speckle Scan'
+python3 tools/pika_session.py --mode laser --capture 24 --lit laser1 \
+    --out /tmp/laser-cold
+python3 tools/pika_state.py --expect-mode 'Speckle Scan'
+
+# 3. cancellation mid-stream, then the audit
+python3 tools/pika_session.py --mode laser --capture 300 --lit laser1 &
+sleep 8; kill -INT $!; wait
+python3 tools/pika_state.py --expect-mode 'Speckle Scan'
+
+# 4. the same with SIGTERM, and with SIGKILL. `kill -9` runs no finally at all,
+#    which is exactly why the audit is a separate command and not a line the
+#    session tool prints on its way out.
+python3 tools/pika_session.py --mode laser --capture 300 --lit laser1 &
+sleep 8; kill -TERM $!; wait
+python3 tools/pika_state.py --expect-mode 'Speckle Scan'
+python3 tools/pika_session.py --mode laser --capture 300 --lit laser1 &
+sleep 8; kill -9 $!; wait
+python3 tools/pika_state.py --expect-mode 'Speckle Scan'   # may legitimately
+                                                           # report a lit gate
+# 5. pulled mid-stream, replugged, audited
+python3 tools/pika_session.py --mode laser --capture 300 --lit laser1 &
+sleep 6; <unplug>; wait
+python3 tools/pika_state.py; echo "exit=$?"                # 2: nothing to ask
+python3 tools/pika_state.py --expect-mode 'Speckle Scan'   # after replug
+
+# 6. what the recordings that survived say
+python3 tools/pika_replay.py /tmp/laser-1
+```
+
+Passing means: every audit exits 0 except the deliberate `kill -9` and unplug
+cases, which are recorded rather than excused; every `--capture` reports
+`line-like` or `lit` rather than `dark`; and a 24-buffer recording replays to
+about 11 observations with the two half-periods named as rejects, the way the
+speckle recording did. Anything that fails gets written here as a failure. A
+milestone qualified by deleting its failing check is not qualified.
+
 ## Next action
 
-Milestone 2: a reliable laser-mode session. Mode discovery, select with the
-streams stopped, the pattern actually reaching the sensor, and a clean shutdown
-on every exit path including unplug.
+Milestone 2's bench acceptance, above, then milestone 3's controlled scenes —
+which need the same unit. The offline half of milestone 3 is done, and
+milestone 5 cannot be honestly attempted until a laser-mode recording exists:
+`pika_session.py --out` now writes one, so the first real laser capture goes
+straight into `pika_replay.py`.
 
 ## Things that have already bitten, so they get checked
 
@@ -165,16 +256,22 @@ Also confirmed rather than changed: the mode-write checksums
 content, 50 distinct payloads), and that the speckle session issues opcode 25
 zero times.
 
-The Python tools suite is now **114 run, 0 failed, 2 skipped** (baseline 99) —
-the 15 added are 8 fixture evidence tests and 7 that pin the selector finding
-(4 on `pika_xu_selector_probe.py`, 3 on the wide-reply read path). One of the
-fixture tests compares the capture's decoded 4027/4034 against the same
+The Python tools suite is now **197 run, 0 failed, 2 skipped** (baseline 99).
+The growth is 8 fixture evidence tests and 7 pinning the selector finding
+(milestone 1), then the mode-write, session-exit, replay, bulk-stream framing and
+metadata-record-framing tests, and 15 on the new `tools/pika_state.py` audit. One
+of the fixture tests compares the capture's decoded 4027/4034 against the same
 structures read live off the unit, so the two independent routes to those bytes
 cannot drift apart silently. Everything else in the baseline table is unchanged.
 
 ## Blockers
 
-None. The open questions in `plan.md` ("What is not established") are work, not
+**The unit is not on the bus.** As of 2026-11-22 `lsusb` shows no `2bc5:0c0b` and
+`/sys/bus/usb/devices` has no Orbbec device. That blocks the two things that
+need bench time — milestone 2's acceptance runs and milestone 3's controlled
+scenes — and nothing else. Everything else in the plan is work, not waiting.
+
+The open questions in `plan.md` ("What is not established") are work, not
 blockers — they are answered by captures and experiments, not by waiting.
 
 ## Environment note
