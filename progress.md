@@ -498,57 +498,78 @@ next section.
 The Python tools suite was then **224 run, 0 failed, 2 skipped** (21 of them on
 `pika_scene.py`, including the two defects above as regression tests).
 
-## A controlled target at 200 mm, and the pattern is not lines
+## A controlled target at 200 mm: lines at 192=0, a speckle field at 192=6
 
-Cardboard sheet held vertical 200 mm from the unit, driven with `line-mode-6`
-(`192=6, 3=1`), exposures 400 / 1000 / 2000, 32 buffers each, 0 dropped reads,
-correct exposure read-back on all three. Recordings are
-`captures/m3-target/cardboard-200-exp{400,1000,2000}`, each now carrying a
-`scene.json` measured at the distance it was taken at.
+**The previous section's conclusion was wrong, and the way it went wrong is the
+finding.** It said the projected pattern is not lines. That was measured at
+`192=6` only, and the sweep that decided "only 6 puts light on the scene" used
+the **frame mean** as the light detector. Seven lines two columns wide across
+1280 columns move the frame mean by about 0.05 levels, so a run with lines in it
+printed `no lit/ambient split` and got read as dark. `line-mode-0` - the run
+recorded as "dark, buffer levels 16.09..16.41" - has seven lines in it.
 
-**The first reading of this scene was wrong, and the tool let it look right.** It
-reported about 121 lines per observation, the same number in every one of 16
-observations and holding across a 5x exposure sweep. Stability read as precision.
-It was the same texture measured the same way 16 times.
+Two things had to be fixed before the scene could be seen at all:
 
-The checks that settled it, in the order that settled it:
+- **The mean is the wrong detector for a sparse pattern.** `pika_look.py` writes
+  the buffers out as pictures instead: `ambient.png`, `lit.png`,
+  `difference.png`, `difference-mean.png`, `difference-zoom.png`. It prints the
+  stretch window it used with every picture, and a difference whose real range
+  is under one level is written flat and called flat - auto-stretching a flat
+  field to full contrast draws structure the scene does not have, and a picture
+  persuades in a way a printed range does not.
+- **A closed-gate run still yields lit/ambient pairs, and its difference repeats
+  at r = 0.86.** `pika_replay.observations` labels the two buffers of a period
+  from the device's own exposure tag, and the tag keeps talking when every gate
+  is shut. The subtraction of two buffers of the same dark scene is not zero:
+  the two tagged slots are not the same instrument, and bright scene features
+  differ between them by up to 175 levels, period after period. So repetition
+  proves the difference is not noise and proves nothing about the projector.
+  `pika_look.py --control RUN` subtracts a closed-gate run of the same scene and
+  reports how much of the difference that removes.
 
-- **High-pass filtered autocorrelation of the row profile.** The raw profile
-  correlates with itself at lag 8 at r ~ 0.85, which is exactly what a comb of
-  lines 8 rows apart looks like. Take the smooth part of the profile out first and
-  the same ratio falls to 0.08-0.12; correlating column strips against each other
-  gives 0.08-0.16. There is no periodic comb. The lag-8 signal was the profile's
-  own smoothness.
-- **Connected components of the mean difference image.** 1341 pieces above the
-  threshold, median 12 px spanning 4 x 5, median elongation 1.8, nearest
-  neighbours a median 9.5 px apart, widest piece 13 columns of 1280. Lines
-  crossing a 1280-column frame do not look like that.
-- **Direction to the nearest neighbour.** Spread evenly over all twelve angle
-  bins (largest bin 148 of 1285 pieces, uniform would be 107). Dashes of a broken
-  line point along the line; these point everywhere.
-- **Reproducibility.** The difference image of one period against the next
-  correlates at r = 0.996, and 0.995 eight periods apart. The blob field is real,
-  static structure - not noise, not motion between the two buffers.
+The sweep, redone at exposure 1000 on the same cardboard with a closed-gate
+control of the same scene (`captures/m3-target/lines1000-*`), gate writes read
+back on every run:
 
-That is a speckle field: coherent laser light scattered off a rough surface. It is
-not a set of separated lines, and no line-to-distance correspondence can be built
-out of it. The older desk recordings under `captures/m3-exposure/` are the same
-story at a different scale - 57 pieces, median 347 px, bounding box 30 x 18 -
-flooded patches rather than lines.
+| 192 | gate 3 write | correlates with the closed-gate control | what the picture shows |
+| --- | --- | --- | --- |
+| 0 | taken | r = 0.54 | **seven lines, full frame height**, slightly curved |
+| 1 | refused, reads 0 | r = 0.95 | nothing |
+| 2 | refused, reads 0 | - | stream failed: no frame after 3 waits |
+| 3 | refused, reads 0 | r = 0.99 | nothing |
+| 4 | taken | r = 0.995 | nothing at exposure 1000 |
+| 5 | refused, reads 0 | - | stream failed |
+| 6 | taken | - | dense dot field inside a rectangular footprint (exposure 400) |
 
-**What the pattern selector turns out to be.** Sweeping `192` across every value
-the preset offers, same target, same exposure 400:
+So the old table conflated two different failures: for 192 = 1, 2, 3 and 5
+**gate 3 refuses its own write** (`prop 3 reads 0, not 1`), which is why those
+runs are dark or do not stream at all, whereas 0, 4 and 6 take the gate. And
+`192` is a pattern selector with two observed settings: **0 throws lines, 6
+throws a dot field**. The dot-field analysis taken on
+`cardboard-200-exp400` stands for `192=6` - 1341 pieces, median 4 x 5 px,
+elongation 1.85, widest span fraction 0.013, `line_like: False` - it just does
+not describe the whole device.
 
-| 192 | what the run did |
-| --- | --- |
-| 0 | dark: buffer levels 16.09..16.41, no lit/ambient split |
-| 1 | the unit stopped streaming: no frame from `/dev/video2` after 3 waits, twice |
-| 2, 3, 4, 5 | dark: 16.01..16.42, no split |
-| 6 | lit: ambient 16.0, lit 24.2, pattern mean 8.1 levels |
+**Two axis bugs, both of which had to go before the lines could be counted.**
+The 192=0 pattern runs **top to bottom**, and the tool was built for lines
+running left to right:
 
-`line-mode-N` is not a menu of N patterns. In Laser Lines Scan only 6 puts light
-on the scene at this exposure, and the light it puts there is the blob field
-above.
+- `measure_pattern` profiles rows. On vertical lines that profile is flat, and
+  the peaks it returns are the profile's own texture: the 192=0 scene came back
+  with **107 "lines" and none of the seven real ones**. The same difference
+  image profiles at **580x contrast along columns and 2x along rows**.
+  `line_axis()` now reads which axis carries the structure (margin 1.5, so a
+  speckle field - equal on both axes - stays on the row profile it has always
+  used), and the finder works on the transposed frame. The JSON carries
+  `line_axis` and `line_axis_note`, because when the axis is vertical a line's
+  `center` is a column and its profile runs down rows.
+- `pattern_shape`'s span gate measured the longest piece only against the frame
+  **width**. A line that runs the height of the frame is two columns of a
+  possible 1280, so the gate that exists to reject speckle called the real lines
+  blobs. The gate now takes the longer extent against the frame dimension that
+  goes with it (`widest_span_fraction`, `tallest_height`, `orientation`): the
+  192=0 scene reads `orientation: vertical`, `widest_span_fraction: 0.89`,
+  `line_like: True`, while the speckle runs stay at 0.013 / `False`.
 
 **What the tool says now, instead of a plausible count.**
 
@@ -575,29 +596,74 @@ above.
 still in Laser Lines Scan. The emitters are not left running, including after the
 run where the unit stopped streaming.
 
-**What this does to the plan.** "Move the target to more measured distances" was
-written down as the next step before this was measured. It is not: with nothing in
-the scene identifiable as a projected line, more distances would only add more
-numbers with the same defect. What has to come first is a scene where the pattern
-is resolvable at all - a target coarse enough that the pattern's own structure
-survives on it, or `tools/pika_mode_probe.py --timeline-seconds 10-15` to see what
-the vendor pipeline actually drives the unit with, or accepting that this mode is
-a speckle/phase mode and measuring it as one rather than as stripes.
+**What this does to the plan.** The previous entry said the blocker was "a scene
+whose projected pattern is resolvable at all". It is not: `192=0` resolves, on
+the desk and on cardboard at 200 mm, into seven lines running 87 per cent of the
+frame height. What is left
+is a measurement problem inside a scene that now works:
 
-The suite is now **228 run, 0 failed, 2 skipped** (25 on `pika_scene.py`: the
-shape test passing on a real line, failing on a blob field, the fit naming the
-runs it will not join, and the lit-buffer clip counted).
+1. **The peak finder split each curved line; the tracer settles it.** Profiling
+   the whole frame at once, `192=0` at exposure 1000 returned 16 line centers for
+   the seven the picture shows, in pairs 13-15 columns apart, because a line
+   drifts as it runs and in the transposed frame one line occupies several rows.
+   `pika_look.py --trace` now bands the frame **along** the lines instead - 32
+   rows a band, the strongest level each position reaches inside that band, the
+   peaks joined to whichever open track they are nearest to - and returns seven
+   tracks, which is what the picture shows.
+   Measured on `lines1000-line-mode-0`, control-subtracted, threshold 6.7 levels:
+
+   | line | column at mid-frame | drifts along its run | covers | wide |
+   | ---- | ------------------- | -------------------- | ------ | ---- |
+   | 1 | 324 | 20 px | 0.87 of the frame | 2 px |
+   | 2 | 413 | 17 px | 0.87 | 1 px |
+   | 3 | 500 | 15 px | 0.87 | 2 px |
+   | 4 | 587 | 14 px | 0.87 | 1 px |
+   | 5 | 673 | 13 px | 0.87 | 2 px |
+   | 6 | 762 | 14 px | 0.87 | 1 px |
+   | 7 | 853 | 16 px | 0.87 | 2 px |
+
+   Seven, spaced 88-89 columns apart, one or two columns wide, each running 87
+   per cent of the frame height and sliding 13-20 columns along it. The count
+   holds at thresholds from 4 to 15 levels, and the same seven peaks come back
+   band after band, so it is the pattern and not the knob. The picture is
+   `captures/m3-target/lines1000-line-mode-0/lines-traced.png`: the control-
+   subtracted difference at window 0..60 magnified 2x, each track drawn over it
+   in red and numbered in yellow.
+
+   Two bright things are in that frame and are not lines, and the span filter is
+   what keeps them out of the count: a five-column streak at columns 86-90
+   reaching 12 levels, and a ten-column feature at the right edge, columns
+   1234-1243, reaching 88. Neither sits on the 88-column grid the seven sit on,
+   and neither runs along the frame.
+
+2. **Then the distance fit can be attempted**, at several measured distances,
+   with the closed-gate control run beside every capture.
+3. `tools/pika_mode_probe.py --timeline-seconds 10-15` still has value: it says
+   which of these settings the vendor pipeline actually drives, and whether
+   values 1-5 of `192` are reachable at all (gate 3 refuses them in the current
+   work mode).
+
+The suite is now **240 run, 0 failed, 2 skipped**. Six are new on `pika_look.py`:
+a drifting line stays one track rather than three, the same for lines running the
+other way, a line that fades out over part of the frame is still one line, the
+traced picture marks the lines and leaves every other pixel as the data had it,
+an RGB PNG declares its three channels and stores its rows, and the array form of
+the stretch keeps the flat rule.
+
+Chasing the tracer also exposed a fault in the test file itself: the
+`if __name__ == "__main__"` guard sat in the middle of it, above `PikaLookTests`,
+so running the file directly collected 230 of the 240 tests and every
+`pika_look` test in the file silently never ran. The guard is at the end now. The
+count the previous entry quoted was the count of tests that were not being run.
 
 ## Blockers
 
-**None on the bench.** The unit was off the bus earlier on 2026-11-22; it is
-wired now (`lsusb` shows `2bc5:0c0b`), and `captures/m2-acceptance/` and
-`captures/m3-exposure/` are recordings taken from it. What is left on the bench is
-measurement work rather than waiting - and after the controlled-target section
-above, the first piece of that work is no longer "more distances" but "a scene
-whose projected pattern is resolvable at all". Nothing measured so far, on the
-desk or on cardboard at 200 mm, has shown a piece of pattern that could be a
-line; the detector has been counting texture at both ends, and now says so.
+**None on the bench.** The unit is on the bus (`lsusb` shows `2bc5:0c0b`), left
+clean after every run. The distance model is still unwritten, and the reason is
+narrower than it was: the pattern is resolvable, the axis is read, and the lines
+are tracked one-per-line rather than one-per-peak. What stands between the
+captures and a distance number is the fit itself - several measured target
+distances, each with its closed-gate control beside it - and not the line finder.
 
 The open questions in `plan.md` ("What is not established") are work, not
 blockers — they are answered by captures and experiments, not by waiting.

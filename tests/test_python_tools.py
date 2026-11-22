@@ -3543,6 +3543,42 @@ class PikaSceneTests(unittest.TestCase):
         self.assertFalse(shape["line_like"])
         self.assertIn("WARNING", self.report(result))
 
+    def vertical_lines(self, columns, background=BACKGROUND):
+        """The flat scene with lines running top to bottom instead of across."""
+        pixels = [[background] * self.WIDTH for _ in range(self.HEIGHT)]
+        for column in columns:
+            for row in range(self.HEIGHT):
+                pixels[row][column - 1] += 4
+                pixels[row][column] += 30
+                pixels[row][column + 1] += 4
+        return bytes(min(255, v) for row in pixels for v in row)
+
+    def test_lines_running_top_to_bottom_are_measured_on_their_own_axis(self):
+        # What this projector actually throws at 192=0: seven lines running the
+        # height of the frame, two columns wide. Profiled along rows - what the
+        # finder has always done - that scene is a flat profile plus 107 peaks of
+        # its own texture, and the shape gate called the lines blobs because two
+        # columns of a possible 1280 is not a quarter of the width. Both of those
+        # were measured on the bench on 2026-11-22 before the axis was read.
+        result = self.measure([(self.image([]),
+                                self.vertical_lines([3, 8, 13]))])
+        self.assertEqual(result["line_axis"], "vertical")
+        self.assertEqual(result["shape"]["orientation"], "vertical")
+        self.assertTrue(result["shape"]["line_like"])
+        self.assertEqual(sorted(line["center"] for line in result["lines"]),
+                         [3, 8, 13])
+        self.assertIn("columns", result["line_axis_note"])
+
+    def test_a_blob_field_does_not_choose_an_axis(self):
+        # Both axes of a speckle field look much alike, so the axis test has to
+        # leave it on the row profile it has always used rather than flip on
+        # whichever axis happened to catch more noise.
+        spots = [(2, 1, 30), (2, 6, 30), (2, 11, 30),
+                 (8, 1, 30), (8, 6, 30), (8, 11, 30)]
+        result = self.measure([(self.image([]), self.blob_field(spots))])
+        self.assertEqual(result["line_axis"], "horizontal")
+        self.assertFalse(result["shape"]["line_like"])
+
     def report(self, result):
         buffer = io.StringIO()
         self.scene.format_report(result, log=buffer.write)
@@ -4261,5 +4297,154 @@ class PikaStateAuditTests(unittest.TestCase):
         self.assertEqual(self.run_cli(["--quiet"], busy), 2)
 
 
+class PikaLookTests(unittest.TestCase):
+    """Writing a recording's buffers out as pictures, and the honesty rules.
+
+    A difference image stretched to whatever range it happens to occupy is a
+    picture of the sensor's quantisation with structure drawn into it, and a
+    difference that repeats perfectly is still not proof of light on the scene -
+    a run with every gate closed repeats at r = 0.86 on this bench, because the
+    two tagged buffers of a period are not the same instrument. These tests hold
+    the tool to both of those.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.look = load_module("pika_look", ROOT / "tools" / "pika_look.py")
+        import numpy
+        cls.np = numpy
+
+    def test_a_written_png_is_a_png_of_the_pixels_it_was_given(self):
+        import zlib
+        data = self.look.png_gray(2, 2, bytes([0, 128, 255, 64]))
+        self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+        width, height, depth, color = struct.unpack(">IIBB", data[16:26])
+        self.assertEqual((width, height, depth, color), (2, 2, 8, 0))
+        position = data.index(b"IDAT") - 4
+        length = int.from_bytes(data[position:position + 4], "big")
+        body = zlib.decompress(data[position + 8:position + 8 + length])
+        # One filter byte per row, then the row as it stands.
+        self.assertEqual(body, b"\x00\x00\x80\x00\xff\x40")
+
+    def test_a_flat_difference_is_said_to_be_flat_not_stretched(self):
+        data, _low, _high, flat = self.look.stretch(self.np.full((4, 4), 7.0))
+        self.assertTrue(flat)
+        self.assertEqual(set(data), {7})
+        # Under one level of range there is nothing to show: normalising the
+        # quantisation to full contrast would draw a pattern that is not there.
+        nearly = self.np.array([[10.0, 10.5], [10.2, 10.4]])
+        self.assertTrue(self.look.stretch(nearly)[3])
+        settled = self.np.array([[0.0, 10.0], [20.0, 30.0]])
+        data, low, high, flat = self.look.stretch(settled, 0.0, 30.0)
+        self.assertFalse(flat)
+        self.assertEqual(list(data), [0, 85, 170, 255])
+
+    def test_zoom_duplicates_pixels_rather_than_inventing_ones(self):
+        crop = self.look.zoom(self.np.array([[1.0, 2.0], [3.0, 4.0]]),
+                              0, 2, 0, 2, 2)
+        self.assertEqual(crop.tolist(),
+                         [[1, 1, 2, 2], [1, 1, 2, 2], [3, 3, 4, 4], [3, 3, 4, 4]])
+
+    def test_repetition_separates_a_pattern_from_its_inverse(self):
+        first = self.np.array([[1.0, 2.0], [3.0, 4.0]])
+        self.assertAlmostEqual(
+            self.look.reproducibility([first, first.copy()]), 1.0)
+        self.assertAlmostEqual(self.look.reproducibility([first, -first]), -1.0)
+        self.assertIsNone(self.look.reproducibility([first]))
+
+    def test_a_line_that_drifts_stays_one_line(self):
+        """The reason the tracer exists.
+
+        Three vertical lines, each sliding twenty columns over the height of the
+        frame. Profiled across the whole frame each one occupies several rows of
+        the transposed frame and comes back as two or three peaks - which is
+        exactly what happened on the bench, where seven lines returned sixteen
+        centers. Banded along the lines, they are three.
+        """
+        frame = self.np.zeros((200, 160))
+        for base in (30, 80, 130):
+            for row in range(20, 180):
+                column = base + (row - 20) // 8
+                frame[row, column] = 60.0
+                frame[row, column + 1] = 40.0
+        tracks, axis = self.look.trace_lines(frame, min_signal=10.0)
+        self.assertEqual(axis, 'vertical')
+        self.assertEqual(len(tracks), 3)
+        # A track's mid is its position at the middle band, so it is good to
+        # within the drift across one band - here four columns, not a pixel.
+        for mid, expected in zip([track['mid'] for track in tracks],
+                                 (40, 90, 140)):
+            self.assertLessEqual(abs(mid - expected), 4)
+        for track in tracks:
+            self.assertGreater(track['span'], 0.7)
+            self.assertGreaterEqual(track['drift'], 15.0)
+            self.assertAlmostEqual(track['width'], 2.0)
+
+    def test_lines_running_the_other_way_trace_the_same_way(self):
+        frame = self.np.zeros((160, 200))
+        for base in (30, 80, 130):
+            for column in range(20, 180):
+                row = base + (column - 20) // 8
+                frame[row, column] = 60.0
+                frame[row + 1, column] = 40.0
+        tracks, axis = self.look.trace_lines(frame, min_signal=10.0)
+        self.assertEqual(axis, 'horizontal')
+        self.assertEqual(len(tracks), 3)
+        for mid, expected in zip([track['mid'] for track in tracks],
+                                 (40, 90, 140)):
+            self.assertLessEqual(abs(mid - expected), 4)
+
+    def test_a_line_that_fades_out_is_still_one_line(self):
+        """A line that only reaches part of the frame is not two lines.
+
+        The bench lines are like this: they run about 87 per cent of the frame
+        and drop under the threshold over the rest, so a band there finds
+        nothing. A track is allowed to miss bands, and a stub that appears in
+        one band and not the next is thrown out rather than counted.
+        """
+        frame = self.np.zeros((200, 160))
+        for row in range(0, 120):
+            frame[row, 60] = 60.0
+            frame[row, 61] = 40.0
+        tracks, _axis = self.look.trace_lines(frame, min_signal=10.0)
+        self.assertEqual(len(tracks), 1)
+        self.assertLess(tracks[0]['span'], 0.75)
+
+    def test_the_traced_picture_marks_the_lines_and_leaves_the_rest_alone(self):
+        frame = self.np.full((24, 24), 7.0)
+        tracks = [{'points': [(2, 5), (10, 6), (18, 7)], 'span': 0.8,
+                   'width': 2.0, 'mid': 6.0, 'drift': 2.0}]
+        rgb = self.look.paint_tracks(frame, tracks, 'vertical')
+        self.assertEqual(rgb.shape, (24, 24, 3))
+        # The line's own path is marked, in a colour the grayscale picture
+        # cannot reach, and a pixel the line never touches is exactly what it
+        # was in the data.
+        self.assertEqual(tuple(rgb[10, 6]), (255, 60, 60))
+        self.assertEqual(tuple(rgb[0, 0]), (7, 7, 7))
+        self.assertTrue(any(tuple(pixel) == (255, 235, 0)
+                            for pixel in rgb.reshape(-1, 3)))
+
+    def test_an_rgb_png_declares_three_channels_and_stores_its_rows(self):
+        import zlib
+        data = self.look.png_rgb(1, 2, bytes([255, 0, 0, 0, 255, 0]))
+        width, height, depth, color = struct.unpack('>IIBB', data[16:26])
+        self.assertEqual((width, height, depth, color), (1, 2, 8, 2))
+        position = data.index(b'IDAT') - 4
+        length = int.from_bytes(data[position:position + 4], 'big')
+        body = zlib.decompress(data[position + 8:position + 8 + length])
+        self.assertEqual(body, b"\x00\xff\x00\x00" + b"\x00\x00\xff\x00")
+
+    def test_the_array_form_of_the_stretch_keeps_the_flat_rule(self):
+        array, _low, _high, flat = self.look.stretch_array(
+            self.np.full((3, 3), 9.0))
+        self.assertTrue(flat)
+        self.assertEqual(array.tolist(), [[9, 9, 9], [9, 9, 9], [9, 9, 9]])
+        array, _low, _high, flat = self.look.stretch_array(
+            self.np.array([[0.0, 10.0], [20.0, 30.0]]), 0.0, 30.0)
+        self.assertFalse(flat)
+        self.assertEqual(array.tolist(), [[0, 85], [170, 255]])
+
+
 if __name__ == "__main__":
     unittest.main()
+

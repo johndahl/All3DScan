@@ -142,6 +142,12 @@ MIN_BLOB_AREA = 10
 MIN_LINE_SPAN_FRACTION = 0.25
 MIN_LINE_ELONGATION = 3.0
 
+# How much more structure one axis's profile has to show before the axis is
+# called the one the lines run across. 1.5 keeps a speckle field - which has
+# similar contrast on both axes - on the row profile it has always used, rather
+# than flipping on noise.
+AXIS_CONTRAST_MARGIN = 1.5
+
 # The multiples of the scene level the row profile is measured at, reported
 # alongside the chosen threshold. A line count that holds across this range is a
 # property of the scene; one that runs from 19 to 3 is a property of the knob.
@@ -169,6 +175,31 @@ def row_profile(pattern, min_signal=DEFAULT_MIN_SIGNAL):
     in one column look like part of it.
     """
     return (pattern > min_signal).sum(axis=1)
+
+
+def line_axis(pattern, min_signal=DEFAULT_MIN_SIGNAL,
+              margin=AXIS_CONTRAST_MARGIN):
+    """Which way the pattern's lines run: 'horizontal' or 'vertical'.
+
+    The line finder profiles rows, which is right for lines running left to
+    right and wrong for lines running top to bottom: profiled along the wrong
+    axis, seven frame-height lines give a flat profile and the count that comes
+    back is the profile's own texture. Measured on the bench at 192=0, the same
+    difference image profiles at 580x contrast along columns and 2x along rows.
+
+    The axis is chosen by which profile has structure, not by which has more
+    peaks - a speckle field has much the same contrast on both axes, and there
+    the row profile stays the default so the count keeps the meaning it has
+    always had.
+    """
+    def contrast(profile):
+        # The +1 is the floor a sparse pattern needs: seven vertical lines leave
+        # most columns empty, so the median is 0 and a bare ratio is infinity.
+        return float(profile.max()) / (float(np.median(profile)) + 1.0)
+
+    rows = contrast(row_profile(pattern, min_signal=min_signal))
+    columns = contrast(row_profile(pattern.T, min_signal=min_signal))
+    return 'vertical' if columns > rows * margin else 'horizontal'
 
 
 def _components(mask):
@@ -239,16 +270,28 @@ def pattern_shape(pattern, threshold, width):
         np.fill_diagonal(gaps, np.inf)
         separation = float(np.median(gaps.min(axis=1)))
     widest = float(max(spans))
+    tallest = float(max(heights))
     median_elongation = float(np.median(elongations))
+    # A line is long along whichever axis it runs, so the span gate has to be
+    # measured against the frame dimension that goes with it. Judged only
+    # against the width, a line that runs the height of the frame - which is
+    # what this projector throws at 192=0: seven of them, two columns wide and
+    # the full 960 rows - is two columns of a possible 1280 and gets called a
+    # blob.
+    frame_height = float(pattern.shape[0])
+    span_fraction = max(widest / float(width), tallest / frame_height)
     return {
         'blobs': len(pieces),
         'median_area': float(np.median([len(piece) for piece in pieces])),
         'median_span': float(np.median(spans)),
         'median_height': float(np.median(heights)),
         'widest_span': widest,
+        'tallest_height': tallest,
+        'widest_span_fraction': float(span_fraction),
+        'orientation': 'vertical' if tallest > widest else 'horizontal',
         'median_elongation': median_elongation,
         'median_neighbour_distance': separation,
-        'line_like': (widest >= MIN_LINE_SPAN_FRACTION * width
+        'line_like': (span_fraction >= MIN_LINE_SPAN_FRACTION
                       and median_elongation >= MIN_LINE_ELONGATION),
     }
 
@@ -617,23 +660,37 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
     level = signal_level(patterns, lit_frames, saturated_at=saturated_at)
     threshold = (threshold_from_level(level) if min_signal is None
                  else float(min_signal))
-    measured = [measure_pattern(pattern, lit, min_signal=threshold,
+    mean_pattern = (np.mean(patterns, axis=0) if patterns
+                    else np.zeros((height, width), dtype=float))
+    # Which way the lines run, decided once for the recording and applied to
+    # every observation of it. The finder profiles rows; on a scene whose lines
+    # run top to bottom that profile is flat and the count read off it is the
+    # profile's texture, not the pattern. Measured: the 192=0 scene profiles at
+    # 580x along columns and 2x along rows, and profiling rows reported 107
+    # lines where there are seven.
+    axis = line_axis(mean_pattern, threshold)
+
+    def along(pattern):
+        """The pattern as the row-profiling finder needs to see it."""
+        return pattern.T if axis == 'vertical' else pattern
+
+    measured = [measure_pattern(along(pattern), along(lit), min_signal=threshold,
                                 saturated_at=saturated_at,
                                 min_prominence=min_prominence,
                                 min_separation=min_separation)
                 for pattern, lit in zip(patterns, lit_frames)]
     merged, counts = aggregate(measured)
-    # The shape of the row profile, which is what says whether this scene is a
+    # The shape of the profile, which is what says whether this scene is a
     # set of separated lines at all. A scene whose median row spans a third of
     # the frame has no separated lines to find, and the line count below is then
     # the profile's own texture rather than the pattern.
-    profiles = [row_profile(pattern, min_signal=threshold) for pattern in patterns]
+    profiles = [row_profile(along(pattern), min_signal=threshold)
+                for pattern in patterns]
     profile = (np.mean(profiles, axis=0) if profiles
                else np.zeros(height, dtype=float))
-    mean_pattern = (np.mean(patterns, axis=0) if patterns
-                    else np.zeros((height, width), dtype=float))
     shape = pattern_shape(mean_pattern, threshold, width)
-    sweep = profile_sweep(patterns, level, min_prominence=min_prominence,
+    sweep = profile_sweep([along(pattern) for pattern in patterns], level,
+                          min_prominence=min_prominence,
                           min_separation=min_separation)
     return {
         # A string, not whatever the caller handed `load_recording`: this dict is
@@ -667,6 +724,15 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
         'lit_clipped_pixels': int(sum(int((lit >= saturated_at).sum())
                                       for lit in lit_frames)),
         'shape': shape,
+        # Which axis the line numbers below are stated on. When the lines run
+        # top to bottom the finder worked on the transposed frame, so a line's
+        # `center` is a column and its profile runs down rows - the numbers are
+        # right, the axis they live on is not the one the key names suggest.
+        'line_axis': axis,
+        'line_axis_note': ('line centers are columns and each profile runs down '
+                           'rows' if axis == 'vertical'
+                           else 'line centers are rows and each profile runs '
+                                'across columns'),
         'rows_with_signal': int((profile >= 1).sum()),
         'profile_median': float(np.median(profile)),
         'profile_widest': float(profile.max()),
