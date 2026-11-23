@@ -75,10 +75,13 @@ What does settle it is a lateral measurement, so the calibration now states
 what that measurement would have to come back as. `lateral_prediction` says
 where each fitted laser plane puts its line on a target at a given depth, in
 millimetres, and `--lateral-span-mm` scores a tape read across the outer lines
-of the target against it. The predicted span goes as 1/fx, so the disagreement
-is the focal length's error directly. A calibration whose measured span
-disagrees by more than LATERAL_TOLERANCE_FRACTION keeps its depth - the depth
-was never in question - and loses its clean exit code.
+of the target against it - the widest pair, because line identities are ranks
+across the frame and not the order the lines land in. The predicted span goes
+as 1/f, f being the focal length along the axis the lines are separated across
+(fx for lines running top to bottom, fy for lines running left to right), so
+the disagreement is the focal length's error directly. A calibration whose
+measured span disagrees by more than LATERAL_TOLERANCE_FRACTION keeps its
+depth - the depth was never in question - and loses its clean exit code.
 
 Usage:
 
@@ -145,6 +148,15 @@ MIN_SAMPLES_PER_LINE = 12
 # Without a threshold the most complicated model wins on that noise, and the
 # calibration reports an order it did not need.
 ORDER_TIE_TOLERANCE_COLUMNS = 1e-6
+
+# A fitted shape coefficient this far below the largest one in the same fit is
+# the solver's own noise, not a bend in the line. It decides whether a line is
+# called a plane or a curve locally like one: on an exactly straight scene the
+# second-order term comes back at 1e-16 of the first, and on the bench captures
+# it comes back at a few thousandths of it. Compared relatively because the
+# coefficients are stated against a scaled `along` and their absolute size moves
+# with the frame.
+SHAPE_AFFINE_TOLERANCE = 1e-9
 
 # How much of a held-out target has to come back inside the tolerance for the
 # target to count as reconstructed. The target is one stationary plane, so its
@@ -548,30 +560,63 @@ def shape_slope(fit, along):
         total += power * coefficient * t ** (power - 1)
     return total / fit['along_scale']
 
+def _affine_shape(fit):
+    """Whether a fit's shape term is straight in `along`, plane-wise.
 
-def line_plane(fit, intrinsics, along_min=None, along_max=None, depth_mm=None):
+    A fit is [A, B, c1, c2, ...]. c1 tilts the line and the plane that line
+    implies is still exactly a plane; c2 and above are not. The comparison is
+    against the largest coefficient in the same fit rather than against zero,
+    because a scene that is exactly straight still comes back with c2 at float
+    noise and calling that a bend would report an approximation where the
+    geometry is exact.
+    """
+    coefficients = [float(value) for value in fit['coefficients']]
+    if len(coefficients) <= 3:
+        return True
+    largest = max(abs(value) for value in coefficients)
+    if not _finite(largest) or largest <= 0.0:
+        return False
+    return all(abs(value) <= SHAPE_AFFINE_TOLERANCE * largest
+               for value in coefficients[3:])
+
+
+
+def line_plane(fit, intrinsics, along_min=None, along_max=None, depth_mm=None,
+               axis=None):
     """The laser plane one line's fit implies, in the depth camera's frame.
 
     The fit is `across = shape(along) + B / depth`. Put the pinhole image
-    equations X = (across - cx) * depth / fx and Y = (along - cy) * depth / fy
-    into it and clear the depth, and what is left is one linear equation:
+    equations into it - the separation coordinate P and the along-line
+    coordinate Q, with their own focal lengths and principal points - and clear
+    the depth:
 
-        fx * X - fy * shape'(cy) * Y + (cx - shape(cy)) * Z = B
+        f_p * P - f_q * shape'(c_q) * Q + (c_p - shape(c_q)) * Z = B
 
-    That is a plane: normal (fx, -fy*shape'(cy), cx - shape(cy)), offset
-    B / |normal|. It is the thing this tool is really measuring. The per-line
-    polynomial is only that plane's shadow on the sensor, and stating the
-    result as a plane is what makes the geometry checkable at all: a plane has
+    That is a plane, and it is the thing this tool is really measuring: the
+    per-line polynomial is that plane's shadow on the sensor. Stating the result
+    as a plane is what makes the geometry checkable at all, because a plane has
     an angle, planes have angles *between* them, and a set of planes from one
     rigid projector has to meet.
 
-    The plane is read at the principal row, along = cy, which is not an
-    arbitrary choice: radial lens distortion has zero derivative at the
-    principal point, so it is the one place in the frame where the slope the
-    plane is derived from is not contaminated by the distortion this tool does
-    not model. How far the shape term departs from that plane across the rows
-    the line was traced over is reported as `off_plane_mm`, so the choice is
-    visible rather than assumed.
+    It is exact only when `shape` is affine in `along` - an order-1 fit or
+    lower, where the line is straight in the frame. From order 2 up the shape
+    term is a polynomial in `c_q + f_q*Q/Z`, which is not linear in the
+    coordinates, so what this returns is the **tangent plane at the principal
+    coordinate**: the plane the traced line is tangent to where it crosses the
+    principal row (or column). `off_plane_mm` is then not a detail to be
+    dismissed but the size of the approximation, and it is reported for that
+    reason. A calibration whose traces leave their tangent planes by millimetres
+    has not been given planes; it has been given curves that are locally
+    plane-like.
+
+    Reading at the principal coordinate is a convention that makes the plane
+    unique and independent of the rows a line happened to be traced over. It is
+    not a defence against lens distortion, and the earlier claim here that it
+    was is wrong: for a radial model the displacement vanishes along the
+    principal row, but the *slope* of a traced line there is still scaled by the
+    distortion at that point, and only the principal point itself is untouched.
+    This tool models no distortion at all, so the honest statement is that the
+    plane carries whatever distortion the fit absorbed, not that it escaped it.
     """
     if not intrinsics:
         return None
@@ -579,11 +624,21 @@ def line_plane(fit, intrinsics, along_min=None, along_max=None, depth_mm=None):
     fy = float(intrinsics['fy'])
     cx = float(intrinsics['cx'])
     cy = float(intrinsics['cy'])
-    across0 = shape_at(fit, cy)
-    slope = shape_slope(fit, cy)
+    # `along` is the row for lines running top to bottom and the column for
+    # lines running left to right, so which image axis carries the separation
+    # and which carries the line changes with the axis. Getting this backwards
+    # swaps fx for fy in the plane's angle and reports a plane that is the
+    # mirror of the one the device made.
+    horizontal = axis == 'horizontal'
+    along_principal = cx if horizontal else cy
+    across0 = shape_at(fit, along_principal)
+    slope = shape_slope(fit, along_principal)
     if not _finite(across0, slope):
         return None
-    raw = np.array([fx, -fy * slope, cx - across0], dtype=float)
+    if horizontal:
+        raw = np.array([-fx * slope, fy, cy - across0], dtype=float)
+    else:
+        raw = np.array([fx, -fy * slope, cx - across0], dtype=float)
     norm = float(np.linalg.norm(raw))
     if norm <= 0.0:
         return None
@@ -591,8 +646,17 @@ def line_plane(fit, intrinsics, along_min=None, along_max=None, depth_mm=None):
     plane = {
         'normal': [float(value) for value in normal],
         'offset_mm': float(fit['coefficients'][1]) / norm,
-        'across_at_principal_row': across0,
-        'slope_at_principal_row_columns_per_unit': slope,
+        'axis': 'horizontal' if horizontal else 'vertical',
+        'across_at_principal': across0,
+        'slope_at_principal_columns_per_unit': slope,
+        # The shape term is the polynomial part of the fit, in [A, B, c1, c2..].
+        # A constant or a first-power term keeps the substitution above linear
+        # and the plane is the plane; anything from c2 up is a power of
+        # `c_q + f_q*Q/Z` and is not. Compared against the largest coefficient
+        # in the same fit rather than against zero: a genuinely straight scene
+        # still comes back with a second-order term at float noise, and calling
+        # that a bend would report a tangent plane where there is a plane.
+        'exact': _affine_shape(fit),
         # B is f * x0, so B / fx is where the plane crosses the frame's x axis.
         # Kept under the name the report already uses so the plane block and
         # the older one-line summary cannot drift apart.
@@ -602,14 +666,15 @@ def line_plane(fit, intrinsics, along_min=None, along_max=None, depth_mm=None):
         # would be 90 deg and carry no depth at all.
         'triangulation_deg': math.degrees(math.asin(min(1.0, abs(normal[2])))),
     }
-    if along_min is not None and along_max is not None and depth_mm:
+    if along_min is not None and along_max is not None:
         worst = 0.0
         for step in range(65):
             along = along_min + (along_max - along_min) * step / 64.0
             worst = max(worst, abs(shape_at(fit, along) -
-                                   (across0 + slope * (along - cy))))
+                                   (across0 + slope * (along - along_principal))))
         plane['off_plane_columns'] = worst
-        plane['off_plane_mm'] = worst * float(depth_mm) / fx
+        if _finite(depth_mm) and depth_mm > 0.0:
+            plane['off_plane_mm'] = worst * float(depth_mm) / fx
     return plane
 
 
@@ -623,26 +688,42 @@ def laser_fan(calibration):
     express - seven curves can each fit their own pixels perfectly and still
     describe a projector that does not exist.
 
-    What it does not do, and the report says so rather than leaving it to the
-    reader: it does not test the lateral scale. Scaling fx and fy scales the x
-    and y components of every normal, and the least-squares apex absorbs that
-    into its own x and y, so the residual is the same at any focal length. It
-    tests that the device is one fan; only a lateral measurement on the target
-    says how big that fan is.
+    What the check does not do, and the report says so rather than leaving it
+    to the reader: it does not test the lateral scale. Planes that meet can
+    still be the wrong size - the residual is a consistency check on the fit,
+    not a gauge of the focal length. Only a lateral measurement on the target
+    says how big the fan is.
 
-    The apex is a line, not a point - every plane in the fan contains the
-    projector's aperture axis - so the fit determines where that line sits in
-    two directions and says very little about where along it it is. The
-    per-axis uncertainty is reported because without it the apex coordinate
-    with the largest error bar reads like a measurement.
+    A plane contains a direction exactly when its normal is perpendicular to
+    it, so the direction every plane in a fan contains is the null direction of
+    the stacked normals, and the rank of those normals is a statement about the
+    device:
+
+      rank 2 - all normals perpendicular to one direction. This is the fan a
+        projector with a single baseline makes, and the planes meet in a line.
+        The least-squares answer is the point of that line nearest the origin,
+        and where along the line the apex sits is not determined at all.
+      rank 3 - the planes share no direction. They meet in a point, and no
+        rigid projector with one baseline and one aperture produces that.
+      rank 1 - every plane parallel. Nothing to intersect.
+
+    The rank is therefore reported rather than used to bail out: an earlier
+    version of this function returned None for rank 2, which is precisely the
+    case a real fan is made of.
     """
     intrinsics = calibration.get('intrinsics')
     lines = calibration.get('lines') or []
+    axis = calibration.get('axis')
     if not intrinsics or len(lines) < MIN_PLANES_FOR_CONCURRENCY:
         return None
     planes = []
     for line in lines:
-        plane = line.get('plane') or line_plane(line, intrinsics)
+        # Recomputed from the intrinsics in this calibration, never read back
+        # out of `line['plane']`: a cached plane was built from whatever
+        # intrinsics were in force when it was written, so re-scoring against a
+        # different focal length would silently score the old one and report
+        # the difference as a finding.
+        plane = line_plane(line, intrinsics, axis=axis)
         if plane:
             planes.append((line['identity'], plane))
     if len(planes) < MIN_PLANES_FOR_CONCURRENCY:
@@ -653,23 +734,26 @@ def laser_fan(calibration):
                        dtype=float)
     apex, _residual, rank, _values = np.linalg.lstsq(normals, offsets,
                                                      rcond=None)
-    if rank < 3:
+    if rank < 2:
         return None
+    _left, singular, rotation = np.linalg.svd(normals, full_matrices=0)
+    widest = float(singular[0])
+    # How close the normals come to sharing one direction. Zero means they do
+    # and the fan has a common line; a value near one means the least-weighted
+    # direction reported below is an artefact of the fit, not an axis.
+    degeneracy = float(singular[-1] / widest) if widest > 0.0 else 1.0
     offsets_from_apex = normals.dot(apex) - offsets
-    free = len(planes) - 3
+    free = len(planes) - rank
     sigma = (float(np.sqrt(np.sum(offsets_from_apex ** 2) / free))
              if free > 0 else 0.0)
     uncertainty = None
-    if sigma > 0.0:
+    if sigma > 0.0 and rank == 3:
         try:
             uncertainty = [float(value) * sigma for value in
                            np.sqrt(np.diag(np.linalg.inv(normals.T.dot(
                                normals))))]
         except np.linalg.LinAlgError:
             uncertainty = None
-    # The fan's own axis: the direction every plane contains, which is the
-    # least-squares null direction of the stacked normals.
-    _left, _singular, rotation = np.linalg.svd(normals, full_matrices=0)
     dihedral = []
     for (first, a), (second, b) in zip(planes, planes[1:]):
         cosine = min(1.0, max(-1.0, abs(float(np.dot(a['normal'],
@@ -678,8 +762,16 @@ def laser_fan(calibration):
                          'deg': math.degrees(math.acos(cosine))})
     return {
         'planes': len(planes),
+        'rank': int(rank),
         'apex_mm': [float(value) for value in apex],
         'apex_axis': [float(value) for value in rotation[-1]],
+        # Rank 2 is a fan about a line: the apex below is one point on that
+        # line and where it sits along it is unconstrained. Rank 3 is a point,
+        # and a point is what a projector with one baseline is not. Rank 1 -
+        # every plane parallel - never reaches here; it is refused above.
+        'apex_is_a_line': int(rank) == 2,
+        'normals_share_a_direction': bool(degeneracy <= 1e-6),
+        'normal_degeneracy': degeneracy,
         'apex_uncertainty_mm': uncertainty,
         'non_concurrency_rms_mm': sigma,
         'non_concurrency_max_mm': float(np.max(np.abs(offsets_from_apex))),
@@ -688,24 +780,25 @@ def laser_fan(calibration):
                              in zip(planes, offsets_from_apex)),
         'dihedral_deg': dihedral,
         'offset_spread_mm': float(offsets.max() - offsets.min()),
-        'does_not_test': ('the lateral scale: the residual is invariant to fx '
-                          'and fy because the apex absorbs their scaling, so '
-                          'this says the device is one rigid fan and says '
-                          'nothing about how large it is'),
+        'does_not_test': ('the lateral scale: planes that meet can still be '
+                          'the wrong size, so this says the fit describes one '
+                          'rigid fan and says nothing about how large it is'),
     }
 
 
 def lateral_prediction(calibration, distance_mm=None):
     """Where the fitted laser planes put their lines on a target, in mm.
 
-    This is the quantity a tape measure can reach. Laser plane i crosses the
-    height of the optical axis (Y = 0) at depth Z at
+    This is the quantity a tape measure can reach. A laser plane crosses the
+    height of the optical axis (the axis the lines are separated along, at its
+    principal coordinate) at depth Z at
 
-        X = (B - (cx - shape(cy)) * Z) / fx
+        P = (B - (c_p - shape(c_q)) * Z) / f_p
 
-    so the spacing between adjacent lines on the target is a number in
-    millimetres the fit predicts and a ruler on the card can check. It goes as
-    1/fx, which is exactly why the depth sweep cannot settle it and exactly
+    where P is x for lines running top to bottom and y for lines running left
+    to right. So the spacing between adjacent lines on the target is a number
+    in millimetres the fit predicts and a ruler on the card can check. It goes
+    as 1/f_p, which is exactly why the depth sweep cannot settle it and exactly
     why one lateral measurement can.
     """
     intrinsics = calibration.get('intrinsics')
@@ -717,26 +810,48 @@ def lateral_prediction(calibration, distance_mm=None):
         if not span:
             return None
         distance_mm = 0.5 * (span[0] + span[1])
-    fx = float(intrinsics['fx'])
-    cx = float(intrinsics['cx'])
+    try:
+        distance_mm = float(distance_mm)
+    except (TypeError, ValueError):
+        return None
+    if not _finite(distance_mm) or distance_mm <= 0.0:
+        return None
+    # `along` is the row for vertical lines and the column for horizontal ones,
+    # so the coordinate the shape term is read at and the coordinate the span
+    # is measured along are a swapped pair depending on the axis.
+    horizontal = calibration.get('axis') == 'horizontal'
+    along_principal = float(intrinsics['cx'] if horizontal
+                            else intrinsics['cy'])
+    focal = float(intrinsics['fy'] if horizontal else intrinsics['fx'])
+    principal = float(intrinsics['cy'] if horizontal else intrinsics['cx'])
+    key = 'y_mm' if horizontal else 'x_mm'
     positions = []
     for line in lines:
-        across0 = shape_at(line, float(intrinsics['cy']))
+        across0 = shape_at(line, along_principal)
         positions.append({
             'identity': line['identity'],
-            'x_mm': (float(line['coefficients'][1]) -
-                     (cx - across0) * float(distance_mm)) / fx,
+            key: (float(line['coefficients'][1]) -
+                  (principal - across0) * distance_mm) / focal,
         })
-    if any(not _finite(point['x_mm']) for point in positions):
+    if any(not _finite(point[key]) for point in positions):
         return None
+    # A tape across the card reads the widest separation between any two lines,
+    # not the difference between the first and last identity: identities are
+    # ranks across the frame and the lines are not guaranteed to be numbered in
+    # the order they land on the target. Taking the last minus the first would
+    # score a real measurement against a number that is not the one made.
+    low = min(positions, key=lambda point: point[key])
+    high = max(positions, key=lambda point: point[key])
     return {
-        'distance_mm': float(distance_mm),
+        'distance_mm': distance_mm,
+        'axis': key,
         'lines': positions,
         'spacing_mm': [{'pair': '%s^%s' % (first['identity'],
                                            second['identity']),
-                        'mm': second['x_mm'] - first['x_mm']}
+                        'mm': second[key] - first[key]}
                        for first, second in zip(positions, positions[1:])],
-        'span_mm': positions[-1]['x_mm'] - positions[0]['x_mm'],
+        'span_pair': '%s^%s' % (low['identity'], high['identity']),
+        'span_mm': high[key] - low[key],
     }
 
 
@@ -746,32 +861,80 @@ def check_lateral_scale(calibration, measured_span_mm, distance_mm=None):
     The one measurement that closes the intrinsic caveat, and it needs no
     second instrument: the fit predicts how far apart the outermost traced
     lines sit on a target at a known depth, and a tape across the card says
-    what they really are. Because the predicted span goes as 1/fx, the
+    what they really are. Because the predicted span goes as 1/f, the
     disagreement is the focal length's error directly - a span measured 1%
-    wider than predicted means the factory fx is 1% too large.
+    wider than predicted means the focal length behind it is 1% too large.
+
+    What it settles is the scale along the one axis the span was measured
+    across, at the one depth it was measured at. It does not settle the other
+    image axis, the skew between them, or the behaviour off that depth, and the
+    report says so rather than letting a passing score stand for all three.
     """
     predicted = lateral_prediction(calibration, distance_mm)
     if not predicted:
         return None
-    measured = float(measured_span_mm)
+    try:
+        measured = float(measured_span_mm)
+    except (TypeError, ValueError):
+        return None
     span = predicted['span_mm']
-    if not _finite(measured) or measured <= 0.0 or span <= 0.0:
+    if (not _finite(measured) or measured <= 0.0 or not _finite(span)
+            or span <= 0.0):
         return None
     intrinsics = calibration['intrinsics']
+    # The focal length the span is carried by is the one along the axis the
+    # lines are separated along, which is fy for lines running left to right.
+    focal_key = 'fy' if calibration.get('axis') == 'horizontal' else 'fx'
+    focal = float(intrinsics[focal_key])
     error = measured - span
     fraction = abs(error) / span
     return {
         'distance_mm': predicted['distance_mm'],
+        'axis': predicted['axis'],
         'predicted_span_mm': span,
         'measured_span_mm': measured,
         'error_mm': error,
         'error_fraction': fraction,
         'tolerance_fraction': LATERAL_TOLERANCE_FRACTION,
-        'intrinsics_fx': float(intrinsics['fx']),
-        'implied_fx': float(intrinsics['fx']) * span / measured,
+        'focal_key': focal_key,
+        'intrinsics_focal': focal,
+        'implied_focal': focal * span / measured,
         'status': ('consistent' if fraction <= LATERAL_TOLERANCE_FRACTION
                    else 'inconsistent'),
     }
+
+
+def lateral_score_blocker(calibration, measured_span_mm, distance_mm=None):
+    """Why a lateral span was given and cannot be scored, in one sentence.
+
+    Saying "there is nothing to score it against" without saying which of the
+    four reasons it was pushes the reader back into the report to work out
+    whether they forgot the intrinsics, gave a nonsense distance, or handed
+    over a calibration with one line in it - and the last of those is the one
+    that changes what the measurement would have been worth.
+    """
+    if not calibration.get('intrinsics'):
+        return ('this calibration has no intrinsics, so its lines have no '
+                'millimetres to compare a tape against')
+    if len(calibration.get('lines') or []) < 2:
+        return ('this calibration has fewer than two fitted lines, so there is '
+                'no span between lines to compare a tape against')
+    try:
+        float(measured_span_mm)
+    except (TypeError, ValueError):
+        return 'the span handed over is not a number'
+    if distance_mm is not None:
+        try:
+            distance = float(distance_mm)
+        except (TypeError, ValueError):
+            return 'the distance the span was measured at is not a number'
+        if not _finite(distance) or distance <= 0.0:
+            return ('the distance the span was measured at is %r, and a target '
+                    'has to be a positive finite distance in front of the '
+                    'camera' % (distance_mm,))
+    return ('the lines this calibration fitted all land at the same place on '
+            'the target, so there is no span between them for a tape to have '
+            'measured')
 
 
 def supported_range(calibration):
@@ -1113,11 +1276,13 @@ def build_calibration(summaries, holdout_mm=None, max_error_mm=None,
     for identity in sorted(by_identity):
         samples = by_identity[identity]
         scores = cross_validate(samples)
-        if order:
+        if order is not None:
             # An order the caller fixed is not an order the data chose. The
             # leave-one-capture-out numbers are still reported underneath it, so
             # a reader can see what the fixed order cost rather than being told
-            # the choice was validated.
+            # the choice was validated. `is not None` rather than truthiness:
+            # order 0 - no shape term at all - is the most fixed order there is,
+            # and a bare `if order:` hands the choice back to the data.
             chosen, cross_validated = order, False
         else:
             chosen, cross_validated = choose_order(scores)
@@ -1155,7 +1320,8 @@ def build_calibration(summaries, holdout_mm=None, max_error_mm=None,
             line['plane'] = line_plane(line, intrinsics,
                                        along_min=line['along_min'],
                                        along_max=line['along_max'],
-                                       depth_mm=mid_fitted)
+                                       depth_mm=mid_fitted,
+                                       axis=calibration['axis'])
             line['plane_offset_mm'] = ((line['plane'] or
                                         {}).get('offset_from_viewing_axis_mm'))
     # The planes as one object, and the lateral prediction they make together.
@@ -1171,9 +1337,9 @@ def build_calibration(summaries, holdout_mm=None, max_error_mm=None,
         calibration['lateral_scale'] = score
         if score is None:
             calibration['problems'].append(
-                'a lateral span of %.2f mm was given to score and there is '
-                'nothing to score it against: that check needs intrinsics and '
-                'at least two traced lines' % float(lateral_span_mm))
+                'a lateral span was given to score and there is nothing to '
+                'score it against: %s' % lateral_score_blocker(
+                    calibration, lateral_span_mm, lateral_distance_mm))
         elif score['status'] == 'inconsistent':
             # The depth stays valid - depth does not depend on the focal
             # length at all - but the XYZ does, and a calibration that has
@@ -1182,12 +1348,13 @@ def build_calibration(summaries, holdout_mm=None, max_error_mm=None,
                 'the lateral scale is wrong: %.2f mm was measured across the '
                 'lines at %.1f mm and the calibration puts them %.2f mm apart, '
                 '%.1f%% off, past the %.0f%% the ruler supports. The intrinsics '
-                'say fx %.1f; the measurement implies %.1f.'
+                'say %s %.1f; the measurement implies %.1f.'
                 % (score['measured_span_mm'], score['distance_mm'],
                    score['predicted_span_mm'],
                    100.0 * score['error_fraction'],
                    100.0 * LATERAL_TOLERANCE_FRACTION,
-                   score['intrinsics_fx'], score['implied_fx']))
+                   score['focal_key'], score['intrinsics_focal'],
+                   score['implied_focal']))
     return calibration
 
 
@@ -1322,6 +1489,11 @@ def format_calibration(calibration, log=print):
     for line in calibration.get('refused_lines') or []:
         log('  %s: NOT FITTED - %s' % (line['identity'], line['reason']))
     for line in calibration.get('lines') or []:
+        plane = line.get('plane')
+        # The offset is the tangent plane's unless the shape term is affine, and
+        # the summary line has to say which of the two it is: "laser plane" over
+        # a curve is the overstatement the detail line below goes out of its way
+        # to avoid.
         log('  %s: order %d, %d samples at %s, residual rms %.3f columns '
             '(max %.3f), conditioned %.3g, B = %.1f%s'
             % (line['identity'], line['order'], line['samples'],
@@ -1329,21 +1501,31 @@ def format_calibration(calibration, log=print):
                line['residual_rms_columns'], line['residual_max_columns'],
                line['condition'], line['coefficients'][1],
                '' if line.get('plane_offset_mm') is None else
-               ', laser plane %+.2f mm off the viewing axis'
-               % line['plane_offset_mm']))
+               ', laser %s %+.2f mm off the viewing axis'
+               % ('plane' if (plane or {}).get('exact') else 'tangent plane',
+                  line['plane_offset_mm'])))
         support = line.get('along_support')
         if support:
             log('      %s %d..%d, of which %d..%d every fitted capture traced'
                 % ('rows' if calibration.get('axis') == 'vertical' else 'cols',
                    line['along_min'], line['along_max'],
                    support[0], support[1]))
-        plane = line.get('plane')
         if plane:
-            log('      laser plane: %.2f deg off the viewing direction, %.2f '
-                'mm from the camera origin; the traced trace leaves that plane '
-                'by %.3f mm across the rows it was seen over'
-                % (plane['triangulation_deg'], plane['offset_mm'],
-                   plane.get('off_plane_mm') or 0.0))
+            rows = ('cols' if plane.get('axis') == 'horizontal' else 'rows')
+            named = ('plane' if plane.get('exact')
+                     else 'tangent plane at its %s'
+                     % ('principal column'
+                        if plane.get('axis') == 'horizontal'
+                        else 'principal row'))
+            if plane.get('off_plane_mm') is None:
+                leaves = 'it, unmeasured: no trace range was recorded'
+            else:
+                leaves = ('%.3f mm across the %s it was seen over'
+                          % (plane['off_plane_mm'], rows))
+            log('      laser %s: %.2f deg off the viewing direction, %.2f mm '
+                'from the camera origin; the traced line leaves it by %s'
+                % (named, plane['triangulation_deg'], plane['offset_mm'],
+                   leaves))
     intrinsics = calibration.get('intrinsics')
     if intrinsics:
         log('  intrinsics: fx %.4f fy %.4f cx %.4f cy %.4f at %dx%d, from %s '
@@ -1358,57 +1540,84 @@ def format_calibration(calibration, log=print):
             # measured. It has been measured and it agrees, so printing the
             # caveat alone would understate this calibration as badly as
             # printing it without the measurement would overstate the others.
-            log('  that caveat is closed for this calibration: a lateral span '
+            # What it does settle is narrower than the caveat's absence would
+            # suggest, though: one span, along one image axis, at one depth.
+            log('  that caveat is answered for this calibration: a lateral span '
                 'was measured and agrees to %.2f%%, inside the %.0f%% the ruler '
-                'supports, so XYZ is not provisional - it is measured on both '
-                'axes' % (100.0 * scale['error_fraction'],
-                          100.0 * LATERAL_TOLERANCE_FRACTION))
+                'supports, so the scale along %s at %.1f mm is measured rather '
+                'than assumed. It is one span on one axis at one depth: it does '
+                'not measure the other image axis, the skew between them, or '
+                'the scale at any other depth'
+                % (100.0 * scale['error_fraction'],
+                   100.0 * LATERAL_TOLERANCE_FRACTION, scale['axis'],
+                   scale['distance_mm']))
+        elif scale and scale['status'] == 'inconsistent':
+            log('  that caveat is not closed, it is confirmed: the lateral span '
+                'was measured and disagrees by %.2f%%, so the lateral scale of '
+                'this stream is measured and wrong, not merely unverified'
+                % (100.0 * scale['error_fraction'],))
     else:
         log('  intrinsics: none - depth only, no XYZ')
     fan = calibration.get('fan')
     if fan:
-        log('  the %d laser planes as one fan: they meet at (%s) mm and miss '
-            'one common line by rms %.4f mm (max %.4f), against a %.2f mm '
-            'spread of plane offsets'
-            % (fan['planes'], ', '.join('%.1f' % value
-                                        for value in fan['apex_mm']),
+        log('  the %d laser planes as one fan (normal rank %d): they meet near '
+            '(%s) mm and miss one common %s by rms %.4f mm (max %.4f), against '
+            'a %.2f mm spread of plane offsets'
+            % (fan['planes'], fan['rank'],
+               ', '.join('%.1f' % value for value in fan['apex_mm']),
+               'line' if fan['apex_is_a_line'] else 'point',
                fan['non_concurrency_rms_mm'], fan['non_concurrency_max_mm'],
                fan['offset_spread_mm']))
-        if fan['apex_uncertainty_mm']:
-            log('      the apex is a line the fan rotates about, not a point: '
-                '+/- %s mm on its coordinates, so the axis with the largest '
-                'error bar is not a measurement of anything'
-                % ', '.join('%.1f' % value
-                            for value in fan['apex_uncertainty_mm']))
-            log('      that +/- is a formal error bar under an independent-'
-                'residual assumption; refitting the same bench on different '
-                'distance subsets moves the apex by millimetres while the '
-                'angles below do not move at all, so the angles are the '
-                'measurement and the apex position is not')
+        if fan['apex_is_a_line']:
+            log('      every plane is perpendicular to one direction, which is '
+                'what a projector with a single baseline makes: the fan turns '
+                'about the line through (%s) mm in direction (%s), and where '
+                'the apex sits along that line is not determined at all'
+                % (', '.join('%.1f' % value for value in fan['apex_mm']),
+                   ', '.join('%.2f' % value for value in fan['apex_axis'])))
+        else:
+            log('      these planes share no common direction (smallest over '
+                'largest normal singular value %.3g), so they meet in a point '
+                'rather than a line. One projector with one baseline does not '
+                'do that, so the apex coordinate is a fit artefact to that '
+                'degree and the angles below are the part that means something'
+                % fan['normal_degeneracy'])
+            if fan['apex_uncertainty_mm']:
+                log('      the apex is weakly determined along one direction: '
+                    '+/- %s mm on its coordinates, so the axis with the '
+                    'largest error bar is not a measurement of anything'
+                    % ', '.join('%.1f' % value
+                                for value in fan['apex_uncertainty_mm']))
+                log('      that +/- is a formal error bar under an independent-'
+                    'residual assumption; refitting the same bench on different '
+                    'distance subsets moves the apex by millimetres while the '
+                    'angles below do not move at all, so the angles are the '
+                    'measurement and the apex position is not')
         log('      angle between neighbouring planes, deg: %s'
             % ', '.join('%s=%.3f' % (entry['pair'], entry['deg'])
                         for entry in fan['dihedral_deg']))
         log('      that check does not test %s' % fan['does_not_test'])
     lateral = calibration.get('lateral')
     if lateral:
-        log('  where the planes land on a target at %.1f mm, x in mm: %s'
-            % (lateral['distance_mm'],
-               ', '.join('%s=%+.2f' % (point['identity'], point['x_mm'])
+        log('  where the planes land on a target at %.1f mm, %s in mm: %s'
+            % (lateral['distance_mm'], lateral['axis'],
+               ', '.join('%s=%+.2f' % (point['identity'],
+                                       point[lateral['axis']])
                          for point in lateral['lines'])))
-        log('      spacing %s; %.2f mm from the first line to the last, which '
-            'is a number a tape across the target can check'
+        log('      spacing %s; %.2f mm between the widest-apart pair (%s), '
+            'which is the number a tape across the target can check'
             % (', '.join('%.2f' % entry['mm']
                          for entry in lateral['spacing_mm']),
-               lateral['span_mm']))
+               lateral['span_mm'], lateral['span_pair']))
     scale = calibration.get('lateral_scale')
     if scale:
         log('  lateral scale, measured: %.2f mm across the lines at %.1f mm, '
-            'the fit predicts %.2f mm - %s, %.2f%% off, which implies fx '
+            'the fit predicts %.2f mm - %s, %.2f%% off, which implies %s '
             '%.1f against the %.1f the intrinsics give'
             % (scale['measured_span_mm'], scale['distance_mm'],
                scale['predicted_span_mm'], scale['status'],
-               100.0 * scale['error_fraction'], scale['implied_fx'],
-               scale['intrinsics_fx']))
+               100.0 * scale['error_fraction'], scale['focal_key'],
+               scale['implied_focal'], scale['intrinsics_focal']))
     holdout = calibration.get('holdout') or {}
     for entry in holdout.get('captures') or []:
         log('  holdout %s: %6.1f mm - %s'
