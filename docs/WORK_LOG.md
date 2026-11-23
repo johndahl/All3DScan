@@ -10,6 +10,89 @@ the application around it.
 
 ---
 
+## 2026-11-23 — The Pika depth fit's geometry is written down, and the docs are brought back in line with it
+
+Milestone 4's fit was re-run on the sweep already recorded in `captures/m4` and
+written to a new file rather than over the one the earlier notes were written
+against: `captures/m4/depth_calibration_geometry.json` (sha256 `6bdb67fb…`, its
+report `dd5d7dff…`), with the original `captures/m4/depth_calibration.json`
+(`f62c3e40…`) left untouched as the artifact those notes describe.
+
+The two agree. Same seven lines, same chosen orders, coefficients apart by at most
+1.3e-9 on values of order 4e4 — float noise, not a different fit. The held-out
+answer is unchanged: worst per-line median error at 250 mm is 4.5214 mm
+(`flat-250mm`) and 4.5098 mm (`flat-250mm-r2`), 100% of points inside the 10 mm
+tolerance in both, and the fan check reproduces at 0.019 mm rms non-concurrency
+against a 2.06 mm spread of plane offsets. What the new file adds is the part the
+old one predates — the old one has no `plane` block at all, so there is nothing in
+it to compare the offsets against: a `plane` block per line, a top-level `fan` —
+7 planes, normal rank 3, neighbouring dihedrals 3.35-3.54° — and a `lateral` block
+putting the lines 88.30 mm apart first-to-last at 250 mm, 14.44-15.21 mm between
+neighbours. That last block is what turns the outstanding lateral question into a
+number a tape can score: `pika_depth.py --lateral-span-mm MM
+--lateral-distance-mm MM` compares a reading against the prediction and adds a
+problem — and a non-zero exit — when they disagree by more than the 2% a steel
+rule supports. The depth does not depend on the focal length at all, so a lateral
+failure leaves the depth valid and the XYZ not, and the tool says so rather than
+exiting clean.
+
+That path was rehearsed on 2026-11-23 without a tape, and the rehearsal is not a
+result. Scoring the calibration against its own prediction — 88.30 mm at 250 mm —
+comes back `consistent`, 0.00% off, exit 0. Scoring it against a deliberately
+wrong 80.00 mm comes back `REFUSED: the lateral scale is wrong … 9.4% off, past
+the 2% the ruler supports`, exit 3, with the file saying the caveat is "not
+closed, it is confirmed". So the scoring works and refuses when it should; the
+88.30 mm is still the fit's own number until someone reads it off the bench. The
+new artifact was also checked downstream of itself: reconstructing `flat-250mm`
+from it gives 1,536 points on 7 lines, exit 0, and writes the report, the CSV and
+the PLY.
+
+One thing in that block is not a finding, recorded here so the next reading of
+the file does not re-derive it as one: the fan's apex at (-19.6, -226.7, 6.3) mm
+is a fit artefact. The seven normals share no common direction (smallest over
+largest normal singular value 0.000281), which one projector with one baseline
+does not do; the angles between neighbouring planes are the part that means
+something.
+
+The docs were reconciled against what is actually on disk and in the suites:
+
+- `docs/HARDWARE_SUPPORT.md` no longer says property 4027 answers 54 bytes. It
+  answers 152, whole, in one READ, once the reply is taken off a control wide
+  enough for it — the 54 was our reader asking a 64-byte control for 152 bytes.
+  `docs/protocol/RE_NOTES.md` has carried the corrected reading since 2026-11-21;
+  the hardware table had not caught up.
+- `README.md` and `gui_python/README.md` now record the offline Pika tooling and
+  the window's **File → Open Pika capture…** preview, and say plainly that it is
+  a preview of an analysis result — the scanner stays out of `DRIVABLE`.
+- `captures/README.md` carries the `m4` inventory and hashes, including the
+  `flat-150mm-r2` repeat the fit refuses: six lines traced there against seven
+  everywhere else, an interior line gone at column ≈448.
+- `plan.md`'s C++ test command is now `cmake -S . -B build -DBUILD_TESTS=ON`
+  followed by `ctest --test-dir build`. The `build/` tree on this machine was
+  configured with `BUILD_TESTING=ON` but `BUILD_TESTS=OFF`, so it holds no test
+  binaries and `ctest` there answers "No tests were found!!!" — which reads like
+  a pass and is not one. Trying that reconfigure here on 2026-11-23 fails one
+  step earlier: `tests/CMakeLists.txt` line 1 is `find_package(Catch2 3 REQUIRED)`
+  and Catch2 3 is not installed on this machine. The build tree was put back as it
+  was and `cmake --build build` is clean at 100% again. The C++ suite has never
+  run on this machine, and the plan now says so where it gives the command.
+
+Suites re-run against this tree: 329 Python tool tests, and the GUI's 235 tests
+(4 skipped, no hardware). The GUI failure that earlier notes carried —
+`test_scan_completes_and_reports_points` asking for a real POP 4 — was fixed on
+2026-11-23 in `3670820` ("the suite stops asking lsusb"): the scanner-list tests
+now mock `plugged_in`, so what a test asserts about the bench is what it told the
+app is on the bench, and a second test asserts the Pika is named as
+"cannot scan yet" without taking the selection from the POP 4. The notes that
+still described it as open have been corrected.
+
+What is open is measurement, not code: the lateral span read on the bench, a
+sweep captured end to end by `tools/pika_collect_distance.py`, the 150 mm
+interior-line dropout, and milestone 2's cable-pull case. Milestone 5's
+acceptance is not met, and `2bc5:0c0b` stays out of `DRIVABLE`.
+
+---
+
 ## 2026-11-22 — A session's cleanup is now a question asked of the unit, and its capture is a recording
 
 Two gaps that the milestone list was papering over.

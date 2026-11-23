@@ -6914,5 +6914,257 @@ class PikaDepthTests(unittest.TestCase):
         self.assertIsNone(self.depth.lateral_prediction(calibration, "far"))
 
 
+class PikaBenchLineAxisTests(unittest.TestCase):
+    """Which axis a BENCH-01 reading is taken on, and what a warning is not.
+
+    BENCH-01 lays a rule across the laser lines and scores that span against
+    what the geometry fit predicts at the height the rule was laid at. Both
+    halves of that sentence carry an axis, and the axis the capture stores is
+    not the axis its key names: when the lines run top to bottom the finder
+    worked on a transposed frame, so a track's `mid` is a column and its `rows`
+    pairs run (row, column). Read those the other way round and the mark is
+    placed along the line instead of across it, the prediction is then made at a
+    place nobody measured, and the record still reads like a measurement.
+
+    The second half of what is under test here is where a surprising observation
+    goes. The gap pattern a rule reads is not the pattern the fit predicts about
+    a third of the time, and that says the line identities may be wrong rather
+    than that the span was measured badly. A bench that files the two in the
+    same list fails runs for the wrong reason.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.bench = load_module("pika_bench", ROOT / "tools" / "pika_bench.py")
+        cls.depth = load_module("pika_depth", ROOT / "tools" / "pika_depth.py")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    @staticmethod
+    def vertical_tracks(rows_by_line):
+        """Tracks as `pika_scene.py` leaves them for lines running top to
+        bottom: `mid` is a column, and every `rows` pair is (row, column)."""
+        return [{"id": index,
+                 "mid": positions[len(positions) // 2][1],
+                 "rows": positions}
+                for index, positions in sorted(rows_by_line.items())]
+
+    def test_vertical_tracks_are_positions_across_and_ranges_along(self):
+        summary = {"line_axis": "vertical", "width": 1280, "height": 960,
+                   "tracks": self.vertical_tracks({
+                       0: [[60.0, 300.0], [480.0, 296.0], [900.0, 292.0]],
+                       1: [[60.0, 390.0], [480.0, 388.0], [900.0, 386.0]]})}
+        lines = self.bench.line_positions(summary)
+        self.assertEqual(lines["separation_axis"], "column")
+        self.assertEqual(lines["read_axis"], "row")
+        # The rule is laid along the row, so the mark has to be asked for as a
+        # row, and the range it may sit in is where the lines actually run.
+        self.assertEqual(lines["positions"], [296.0, 388.0])
+        self.assertEqual(lines["gaps"], [92.0])
+        self.assertEqual(lines["read_range"], [60.0, 900.0])
+        self.assertEqual(lines["ids"], ["line-0", "line-1"])
+
+    def test_horizontal_tracks_swap_which_axis_is_which(self):
+        summary = {"line_axis": "horizontal", "width": 1280, "height": 960,
+                   "tracks": [{"id": 0, "mid": 200.0,
+                               "rows": [[40.0, 200.0], [900.0, 202.0]]},
+                              {"id": 1, "mid": 300.5,
+                               "rows": [[30.0, 300.0], [950.0, 301.0]]}]}
+        lines = self.bench.line_positions(summary)
+        self.assertEqual(lines["separation_axis"], "row")
+        self.assertEqual(lines["read_axis"], "column")
+        self.assertEqual(lines["positions"], [200.0, 300.5])
+        self.assertEqual(lines["gaps"], [100.5])
+        self.assertEqual(lines["read_range"], [30.0, 950.0])
+
+    def test_one_line_that_wobbles_is_one_line_not_two(self):
+        """The fit is fitted over tracks, so the fit is scored over tracks.
+
+        `lines` is every peak found in every single observation: seven physical
+        lines across sixteen observations arrive as more than seven entries, and
+        matching those against the fit's ranks invents lines the fit never saw.
+        """
+        summary = {"line_axis": "vertical", "width": 1280, "height": 960,
+                   "tracks": self.vertical_tracks({
+                       index: [[60.0, 300.0 + 90.0 * index],
+                               [480.0, 298.0 + 90.0 * index],
+                               [900.0, 296.0 + 90.0 * index]]
+                       for index in range(7)}),
+                   "lines": [{"center": 300.0 + 4.0 * index,
+                              "first_column": 60, "last_column": 900}
+                             for index in range(16)]}
+        self.assertEqual(self.bench.line_positions(summary)["count"], 7)
+        self.assertEqual(self.bench.line_positions(summary)["ids"],
+                         ["line-%d" % index for index in range(7)])
+        # No tracks at all: the per-observation records still state the run
+        # along the line under the column-named keys, in both orientations.
+        stripped = {key: value for key, value in summary.items()
+                    if key != "tracks"}
+        fallback = self.bench.line_positions(stripped)
+        self.assertEqual(fallback["ids"], [])
+        self.assertEqual(fallback["read_range"], [60.0, 900.0])
+        self.assertEqual(self.bench.line_positions(
+            {"line_axis": "vertical"})["read_range"], None)
+
+
+
+    def calibration(self, axis="vertical"):
+        """A geometry artifact of the shape `pika_depth.py` writes.
+
+        Only what `lateral_prediction` reads: the intrinsics, and per line the
+        identity and the coefficients - the plane's parallax term and the shape
+        term along the axis the lines are separated along. The shape differs per
+        line on purpose: three lines with the same shape would move together,
+        and a span that cannot change cannot show which coordinate moved.
+        """
+        return {
+            "axis": axis,
+            "fitted_range_mm": [200.0, 300.0],
+            "intrinsics": {"fx": 1500.0, "fy": 1500.0,
+                           "cx": 512.0, "cy": 480.0},
+            "lines": [{"identity": "line-%d" % index,
+                       "along_centre": 480.0, "along_scale": 400.0,
+                       "along_min": 60.0, "along_max": 900.0,
+                       "coefficients": [base, -40000.0 + 100.0 * index,
+                                        20.0 + 6.0 * index, 5.0 + 2.0 * index]}
+                      for index, base in enumerate((300.0, 390.0, 480.0))],
+        }
+
+    @staticmethod
+    def positions(prediction, axis):
+        key = "y_mm" if axis == "horizontal" else "x_mm"
+        return [point[key] for point in prediction["lines"]]
+
+    def shifted(self, calibration, key, value):
+        moved = json.loads(json.dumps(calibration))
+        moved["intrinsics"][key] = value
+        return moved
+
+    def test_geometry_block_names_the_axis_the_mark_is_read_on(self):
+        block = self.bench.geometry_block(self.calibration(), "geometry.json")
+        self.assertEqual(block["read_axis"], "row")
+        self.assertEqual(block["separation_axis"], "column")
+        self.assertEqual(block["read_principal"], 480.0)
+        self.assertEqual(block["focal_key"], "fx")
+        block = self.bench.geometry_block(self.calibration(axis="horizontal"),
+                                          "geometry.json")
+        self.assertEqual(block["read_axis"], "column")
+        self.assertEqual(block["separation_axis"], "row")
+        self.assertEqual(block["read_principal"], 512.0)
+        self.assertEqual(block["focal_key"], "fy")
+
+    def test_span_at_height_moves_the_coordinate_the_shape_is_read_at(self):
+        calibration = self.calibration()
+        at_principal = self.bench.span_at_height(calibration, 250.0)
+        self.assertEqual(self.positions(at_principal, "vertical"),
+                         self.positions(self.depth.lateral_prediction(
+                             calibration, 250.0), "vertical"))
+        moved = self.bench.span_at_height(calibration, 250.0, 300.0)
+        self.assertEqual(self.positions(moved, "vertical"),
+                         self.positions(self.depth.lateral_prediction(
+                             self.shifted(calibration, "cy", 300.0),
+                             250.0), "vertical"))
+        self.assertNotAlmostEqual(moved["span_mm"], at_principal["span_mm"],
+                                  places=3)
+        # The other coordinate is the same request read off the wrong axis. It
+        # is not merely a different number: it is a different set of positions,
+        # which is what pinning it here buys - the span alone would let a
+        # swapped axis through, because the principal coordinate cancels.
+        across = self.depth.lateral_prediction(
+            self.shifted(calibration, "cx", 300.0), 250.0)
+        self.assertNotEqual(self.positions(moved, "vertical"),
+                            self.positions(across, "vertical"))
+
+    def test_horizontal_span_at_height_moves_the_column(self):
+        calibration = self.calibration(axis="horizontal")
+        moved = self.bench.span_at_height(calibration, 250.0, 300.0)
+        self.assertEqual(self.positions(moved, "horizontal"),
+                         self.positions(self.depth.lateral_prediction(
+                             self.shifted(calibration, "cx", 300.0),
+                             250.0), "horizontal"))
+        across = self.depth.lateral_prediction(
+            self.shifted(calibration, "cy", 300.0), 250.0)
+        self.assertNotEqual(self.positions(moved, "horizontal"),
+                            self.positions(across, "horizontal"))
+
+
+
+    def test_gap_pattern_reports_only_the_extremes_that_disagree(self):
+        predicted = [14.847, 14.552, 14.439, 14.493, 14.758, 15.21]
+        pairs = self.bench.gap_pairs({"spacing_mm": [
+            {"pair": "line-%d^line-%d" % (index, index + 1)}
+            for index in range(6)]})
+        self.assertEqual(self.bench.gaps_of({"spacing_mm": [
+            {"pair": "line-0^line-1", "mm": 14.847}]}), [14.847])
+        verdict = self.bench.gap_verdict(predicted,
+                                         [15.0, 14.0, 14.5, 14.6, 14.7, 15.3],
+                                         pairs)
+        self.assertFalse(verdict["matched"])
+        # The widest gap fell where the fit puts it, so it is not reported as
+        # part of the problem; the pair that moved is named as a pair, because
+        # rank across the frame is not left to right on the card.
+        self.assertIn("line-1^line-2", verdict["reason"])
+        self.assertNotIn("widest", verdict["reason"])
+        self.assertEqual(verdict["widest_gap_pair"], "line-5^line-6")
+        matched = self.bench.gap_verdict(predicted,
+                                         [14.9, 14.6, 14.4, 14.5, 14.8, 15.3],
+                                         pairs)
+        self.assertTrue(matched["matched"])
+        self.assertEqual(matched["reason"], "")
+        unnamed = self.bench.gap_verdict([1.0, 2.0, 3.0], [3.0, 2.0, 1.0])
+        self.assertIn("position 0", unnamed["reason"])
+        short = self.bench.gap_verdict(predicted, [15.0, 14.0], pairs)
+        self.assertIn("not the lines the fit traced", short["reason"])
+
+    def test_a_warning_does_not_make_the_run_fail(self):
+        class QuietBench:
+            """Just enough of a `Bench` for `decide` to read and write."""
+
+            def __init__(self, record):
+                self.record = record
+
+            def save(self):
+                pass
+
+            def log(self, line=""):
+                pass
+
+        record = {
+            "checks": [{"name": "7 line(s) traced", "ok": True, "detail": ""}],
+            "warnings": [{"name": "the gap pattern read is not the shape the "
+                                  "fit predicts",
+                          "detail": "the narrowest gap moved"}],
+            "tolerances": {"max_spread_mm": 1.0},
+            "span_spread_mm": 0.1,
+            "scoring": {"exit_code": 0,
+                        "lateral_scale": {"status": "consistent",
+                                          "measured_span_mm": 88.35,
+                                          "predicted_span_mm": 88.30,
+                                          "error_fraction": 0.0006}},
+            "closing_audit": {"clean": True},
+        }
+        self.assertEqual(self.bench.decide(QuietBench(record)), 0)
+        self.assertEqual(record["decision"]["status"], "pass")
+        self.assertEqual(record["decision"]["reasons"], [])
+        record["checks"][0]["ok"] = False
+        self.assertEqual(self.bench.decide(QuietBench(record)), 3)
+
+    def test_warn_lands_apart_from_the_preconditions(self):
+        args = argparse.Namespace(answers=None, session=self.tmp.name,
+                                  dry_run=True)
+        bench = self.bench.Bench(args, log=lambda line: None)
+        bench.record = {"checks": [], "warnings": []}
+        bench.warn("the gap pattern read is not the shape the fit predicts",
+                   "the narrowest read line-1^line-2")
+        self.assertEqual(bench.record["checks"], [])
+        self.assertEqual(len(bench.record["warnings"]), 1)
+        with open(os.path.join(self.tmp.name, "bench.json")) as handle:
+            saved = json.load(handle)
+        self.assertEqual(saved["checks"], [])
+        self.assertEqual(len(saved["warnings"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

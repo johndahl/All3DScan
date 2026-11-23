@@ -32,6 +32,63 @@ up under "Milestone 2 acceptance" in `progress.md`, which is the durable record;
 these directories are the evidence behind it and are expected to be regenerated
 rather than kept.
 
+## The milestone 4 depth sweep (`m4/`)
+
+`m4/` is the distance sweep the depth fit was validated on, taken 2026-11-22
+between 21:30 and 21:36 by `tools/pika_collect_distance.py`: four placements —
+150, 200, 250 and 300 mm off the tape — each with a back-to-back repeat, and each
+placement recorded twice, once with the projector lit and once dark beside it.
+Sixteen directories of `frames.raw` + `manifest.json`, 39.3 MB of frames each
+(37.5 MiB), 606 MB for the sweep; the `-control` ones are the dark pairs the
+tracer subtracts, and every lit one also holds the `scene.json` the tracer wrote
+over it at 22:05.
+
+`collect.json` is the bench record of that run: the distances, the holdout
+(250 mm) and the tolerance (10 mm) fixed **before** the sweep started, the preset
+(`line-mode-0`) and exposure (1000), and one entry per placement with the
+distance actually measured, the deviation from what was asked for, its role, and
+the reason it was refused. Every placement measured within 0.00 mm of what was
+asked for, and every one traced 7 lines — except one:
+
+| Placement | Tape mm | Role | Status | Lines |
+| --- | --- | --- | --- | --- |
+| `flat-150mm` | 150.0 | train | done | 7 |
+| `flat-150mm-r2` | 150.0 | train | **rejected** | 6 |
+| `flat-200mm` | 200.0 | train | done | 7 |
+| `flat-200mm-r2` | 200.0 | train | done | 7 |
+| `flat-250mm` | 250.0 | holdout | done | 7 |
+| `flat-250mm-r2` | 250.0 | holdout | done | 7 |
+| `flat-300mm` | 300.0 | train | done | 7 |
+| `flat-300mm-r2` | 300.0 | train | done | 7 |
+
+`flat-150mm-r2` is refused, not quietly dropped: it traced six lines where every
+other capture traced seven — an interior line gone at column ≈448. A traced
+identity is a rank across the frame, so when one line drops out every line after
+it moves up a number and `line-1` in that run is not `line-1` in the others; a fit
+over the lot would average two different physical laser planes into one curve and
+report no problem doing it. So the 150 mm placements are not in the fitted set,
+and the fit's range is 200-300 mm. Whether the projector or the geometry caused
+that dropout is still open, and these captures cannot answer it — that needs the
+unit in hand.
+
+Two numbers in this directory are not the same measurement, and reading one as
+the other overstates the result:
+
+- `collect.json`'s `fit` block is `pika_scene.py --fit`'s own summary, taken at
+  the end of the sweep: status `validated`, worst held-out **point** 4.81 mm.
+- `depth_calibration*.json` are `pika_depth.py`'s fits over the same captures:
+  worst held-out **line median** 4.52 mm (4.5214 `flat-250mm`, 4.5098
+  `flat-250mm-r2`), worst single reconstructed point 8.25 / 8.36 mm, 100% of
+  points inside the 10 mm.
+
+Both are inside the tolerance. Neither says anything about the millimetres
+*across* the target, which have never been measured — that is the one reading
+still outstanding, and `--lateral-span-mm` is what scores it.
+
+`flat-250mm/depth/` is a reconstruction output, not evidence: `depth_report.json`,
+`sparse_depth.csv` and `sparse_depth.ply` from one `pika_depth.py --reconstruct`
+run against the calibration beside it.
+
 ## What is here
 
 | File | Bytes | SHA-256 |
@@ -47,6 +104,74 @@ them is what most of the laser-mode findings rest on.
 
 Check them with `sha256sum captures/*.pcapng` before trusting any analysis run
 against them.
+
+### The `m4/` artifacts
+
+| File | Bytes | SHA-256 |
+| --- | --- | --- |
+| `m4/collect.json` | 8,018 | `f25e63ef0a2c421a27755a91b27b156e3b03997a88b5853d8aaf839b53ef7bbd` |
+| `m4/depth_calibration.json` | 18,497 | `f62c3e4011a0399019b1ce02f04e9a28e97b6e34bb4984a0656e0309be826bc4` |
+| `m4/depth_calibration_report.txt` | 5,263 | `150eff264026e3eedcfa9d5f9a6636a2dd770e032309dc5fab5f6440ba710fc2` |
+| `m4/depth_calibration_geometry.json` | 25,403 | `6bdb67fb482352a998c1204a63fef36528f6f1abce30ca409513dbf05b38fdce` |
+| `m4/depth_calibration_geometry_report.txt` | 8,371 | `dd5d7dffdeee65b8fba9e69445a8cfc97b1ae9b0d5f319c22e3273745c87810c` |
+
+`depth_calibration.json` is the artifact the notes in `progress.md` were written
+against. It predates the tool's geometry blocks, so it carries no `fan` and no
+per-line `plane`. `depth_calibration_geometry.json` is the same sweep refitted on
+2026-11-23 by the current tool: same seven lines, same chosen orders, coefficients
+apart by at most 1.3e-9 on values of order 4e4, the same 4.52 mm held-out answer —
+plus the seven planes, the fan check, and the lateral prediction. The original is
+kept unmodified so the older notes still point at something real.
+
+The intrinsics those files quote come from `calibration/20261121-222346/`, the
+factory calibration read off the unit by `tools/pika_calibration.py`:
+`manifest.json` sha256 `4c5f0bc88736eef48ab21ad224db7fd8956cd9288958afb8bbf2fb39e443bca2`,
+and `prop_4027.bin`, the camera parameter, is 152 bytes whole.
+
+Reproduce the fit from what is in this directory:
+
+```sh
+python3 tools/pika_depth.py --calibrate \
+    captures/m4/flat-200mm captures/m4/flat-200mm-r2 \
+    captures/m4/flat-300mm captures/m4/flat-300mm-r2 \
+    captures/m4/flat-250mm captures/m4/flat-250mm-r2 \
+    --holdout-mm 250 --max-error-mm 10 \
+    --intrinsics calibration/20261121-222346/manifest.json \
+    --write captures/m4/depth_calibration_geometry.json
+```
+
+Without `--intrinsics` the depth still validates and `fan`/`lateral` come back
+null, which is the honest answer: a pixel position has no angle and no
+millimetres.
+
+### The `m4/` recordings
+
+Check them before trusting any fit run against them:
+`sha256sum captures/m4/*/frames.raw captures/m4/*/scene.json`.
+
+| Placement | `frames.raw` | `scene.json` |
+| --- | --- | --- |
+| `flat-150mm` | `ed73d4cdfb38583079a1f13277c704345a4aa1d748bd13ded6812fdf2edcc0e7` | `5f0049e57e4f2933c3877a19879cc941e22791ef1875bf4b51bfc664ee35884e` |
+| `flat-150mm-r2` | `ac1e3b27bf6b3928632f0761da03b25a0454fe19ca2a661657216b285b94ad1f` | `d20465636611eb8ca870545756a711ed332f551015a19e9873319fcd2043b151` |
+| `flat-200mm` | `f28722670d02c12f5f7e9cb4717cea367ee3c0472f5a4ba8287b0f3d6ed3246a` | `2f2dc9618255a65b20b3498eeccaacae7004f5f05c52c077dbf11f805ce7fba3` |
+| `flat-200mm-r2` | `4719e90d9be838690b9cb86b7da2f68f5d7adfedf70ec0dd36e6519eb3cc9c53` | `80e207f104356b227fb131b46a475fbcef7d1b4683fd48463773620ef174f804` |
+| `flat-250mm` | `230df0d55a135919c91c5aa573831023a127a63a81d24a65ab8ad17fa7e816f4` | `dfd46548445ab303021faf9138759e45f4bbeedd53a0f0bc5c222567f1c34b03` |
+| `flat-250mm-r2` | `27e28229ea40454e661b10877a505f77c72565c4b685093557e49ac790c787e6` | `61be888d773f2e5d3947d4af06c934226354ad695eef68454b8c961c629748f0` |
+| `flat-300mm` | `dd6510f3af3280ab4bd5638eb50f9049d4552af95a0355f682b6785f6a21cb96` | `9c60ac73ec95bd4e022d4703776528c4546002ef4e847318eea181085895e803` |
+| `flat-300mm-r2` | `864e99f3db49c3e4a8943b56128d5e3dbf4d4cc8e47cfc9887291c8d4cbbaff4` | `9c3413ec12a5290545e823d5509e24b1649af71adec97bd8a879dc3f14c10eb3` |
+
+The dark pairs beside them, same sweep, same order:
+
+| Control | `frames.raw` |
+| --- | --- |
+| `flat-150mm-control` | `0f49394cc04252fa9e8b57d5aac1881d41b4ee05665a0930a3c9c5bb81ea335b` |
+| `flat-150mm-r2-control` | `d4fafb46b6b92a3fd43314942cfcefbbfe7b0a6bcf5e8524f3b5259de513f404` |
+| `flat-200mm-control` | `c0a393be0a1bf1253eea03915c529a7b236917b7535375b470d8b1e5c3473792` |
+| `flat-200mm-r2-control` | `c0105d2e301a84cebbc9803a52bebae8f65244463bbffed085251a8967105e9c` |
+| `flat-250mm-control` | `ee775f4522a75a6d70d894df608f28be9f1dd44bdbd35c01b4bd7715d1d4028f` |
+| `flat-250mm-r2-control` | `00102214d4e56d0251cc98f717f027fb466df2c16526796a023d6e7b69ad14c7` |
+| `flat-300mm-control` | `cc6442462fc087fd6a756f408536cdd87bf5091353ad2ebf87dc8f966a1bba20` |
+| `flat-300mm-r2-control` | `df7547f8bb361f2e97bff08d829274ffa7d53ac8e4698dbcf5992d6f0ed8e6a9` |
 
 ## Reading them
 

@@ -15,10 +15,24 @@ used to carry. The window can open one of these recordings and show it, warning
 and all. What is left of milestone 4's metric half is one measurement and one
 run: a rule read across the lines on the target — the calibration says what to
 expect, 88.30 mm at 250 mm — and a sweep taken by the tool itself rather than
-measured again from frames already on disk.** The unit is on the bus
+measured again from frames already on disk.** Both are now written out as bench
+procedures — `docs/PIKA_BENCH_PROTOCOL.md` says how they are measured,
+`docs/PIKA_BENCH_RESULTS_TEMPLATE.md` is the sheet that gets filled in — and
+neither has been run. The unit is on the bus
 at port `2-1` (`2bc5:0c0b`, bus 002 device 011) and was left in
 `Laser Lines Scan` with every emitter gate at 0 and exposure at the device
 default.
+
+The geometry claim now has a file behind it. The sweep was refitted with the
+current tool into `captures/m4/depth_calibration_geometry.json`, which carries the
+per-line `plane` blocks, the `fan` check and the `lateral` prediction, and
+reproduces the recorded answer exactly — coefficients apart by about 1e-9, 4.52 mm
+worst, both held-out captures 100% inside the 10 mm. Its plane offsets match the
+read-only `/tmp` re-fit of the same sweep to 8e-13 mm; the original file has no
+`plane` block at all, which is what writing this one was for.
+`captures/m4/depth_calibration.json` was left unmodified, so the notes written
+against it still point at the file they were written against. `captures/README.md`
+carries the hashes of both and of every recording in the sweep.
 
 The one distance claim in this file is `captures/m4`: a flat target at 150, 200,
 250 and 300 mm, the 250 mm held out of the fit and recovered to **4.52 mm** worst
@@ -55,8 +69,8 @@ written up under "Milestone 2 acceptance" below.
 | 1 Evidence and baselines | done |
 | 2 Reliable laser-mode session | **run on the bench 2026-11-22**; unplug case not run |
 | 3 Data and timing model | offline half done — framing, replay, axis, tracer, control subtraction, distance-fit code; **bench half run 2026-11-22 at 150/200/250/300 mm (`captures/m4`); all four distances have a back-to-back repeat on disk, each replaying to 16 whole observations; `flat-150mm-r2` traces six lines where the sweep traces seven, and the fit refuses it** |
-| 4 Calibration for reconstruction | 4027 access closed; the fit tool exists, runs on the captures and reports its own validity; **m4 came back validated at 4.52 mm worst (per-line median) against a 10 mm tolerance, 100% of both held-out captures' points inside it, with repeat-to-repeat bars of 0.045-0.245 mm. The 3.17 mm this row carried is withdrawn: that fit merged two different physical laser lines into one curve, and the tool refuses that sweep now** |
-| 5 Laser depth offline | not started — waiting on milestone 3's bench half |
+| 4 Calibration for reconstruction | 4027 access closed; the fit tool exists, runs on the captures and reports its own validity; **m4 came back validated at 4.52 mm worst (per-line median) against a 10 mm tolerance, 100% of both held-out captures' points inside it, with repeat-to-repeat bars of 0.045-0.245 mm. The 3.17 mm this row carried is withdrawn: that fit merged two different physical laser lines into one curve, and the tool refuses that sweep now. The artifact on disk now carries the geometry the report describes — `captures/m4/depth_calibration_geometry.json`, refitted 2026-11-23, original left in place** |
+| 5 Laser depth offline | **the tool exists and has been run on real captures** — `pika_depth.py` reconstructs a distance the fit never saw and validates it, and the window previews one recorded capture. **Not qualified**: no stepped or curved target has been reconstructed, no observation has been rejected on purpose to see what happens, the lateral scale has never been measured so XYZ is provisional where depth is right, and the float-millimetre audit has not been done |
 | 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
 ## Baselines, recorded before any Pika work
@@ -71,9 +85,9 @@ from something that was already broken.
 | `cargo test --release` in `engine_rust` — `unittests src/lib.rs` | 92 passed, 0 failed, 1 ignored |
 | `cargo test --release` in `engine_rust` — `tests/other_tools.rs` | 4 passed, 0 failed |
 | `cargo test --release` in `engine_rust` — doc tests | 0 tests |
-| `.venv/bin/python -m unittest discover -s gui_python/tests` | 216 run, **1 failure**, 4 skipped — the failure predates this plan, see below |
-| `ctest` in the existing `build/` | **no tests configured** — that tree was built without `BUILD_TESTS`; re-run with `-DBUILD_TESTS=ON` before relying on it |
-| `.venv/bin/python gui_python/app.py --smoke-test` | not run yet |
+| `.venv/bin/python -m unittest discover -s gui_python/tests` | 216 run, **1 failure**, 4 skipped — the failure predates this plan, see below. **Resolved 2026-11-23**; re-run the same day: 235 run, 0 failed, 4 skipped |
+| `ctest` in `build/` | **2/2 passed on 2026-11-23.** Catch2 3 is now installed, so `build/` was reconfigured with `-DBUILD_TESTS=ON` and `ctest --output-on-failure -j4` leaves `unit_tests` (4.86 s) and `python_tools` (1.77 s) both passing. Run directly, `build/tests/unit_tests` reports **6621 assertions in 65 test cases, all passed**, exit 0. The row that said the C++ suite had never run here is withdrawn |
+| `.venv/bin/python gui_python/app.py --smoke-test` | not run at baseline. **Run 2026-11-23** with `QT_QPA_PLATFORM=offscreen`: exit 0, 30 frames streamed, previews filled, 503,616 points in the 3D view, plane and cylinder fitted and read back out of the STEP it wrote, longest GUI pause 19.7 ms. It needs the venv — system `python3` has no PyQt6 |
 
 The GUI suite takes ~112 s, so run it in the background and read the log rather
 than expecting a synchronous shell call to survive it.
@@ -92,6 +106,17 @@ It is left failing, not edited. It is the test that will have to be rewritten
 deliberately at milestone 10, when the Pika either joins `DRIVABLE` or is
 deliberately hidden — and a green suite that quietly deleted it would hide that
 decision.
+
+**Resolved 2026-11-23, in `3670820` ("the suite stops asking lsusb"), and the
+decision it was protecting has been made explicitly rather than by accident.**
+The scanner-list tests now mock `scanners.plugged_in`, so each one asserts about
+the bench what it told the app is on the bench instead of asking the real USB
+bus, and a second test —
+`test_a_pika_on_the_bus_is_named_but_not_offered_as_a_scanner` — asserts the
+Pika is listed as "Creality Pika — cannot scan yet", stays non-`drivable`, and
+does not take the selection away from the POP 4. So the decision the old test
+was guarding is now stated in a test rather than inferred from a failure. The
+suite as of 2026-11-23: 235 run, 0 failed, 4 skipped.
 
 The one ignored Rust test is the opt-in POP 4 hardware test at
 `engine_rust/src/hw.rs:618`, `#[ignore = "needs a POP 4 plugged in"]`, run with
@@ -373,8 +398,25 @@ read, and the audit says so instead of saying clean.
 
 ## Next action
 
-*(Superseded 2026-11-22 — the protocol this entry was pointing at is written out
-under "Step 2: the capture protocol for the distance sweep" below.)*
+**Current, as of 2026-11-23, in order:**
+
+1. Read the span across the laser lines on the target with a steel rule at a
+   measured distance and score it — `pika_depth.py --lateral-span-mm MM
+   --lateral-distance-mm MM`. This is the one measurement that decides whether
+   the XYZ can be trusted. The depth already has been scored; no further distance
+   sweep, at any number of distances, substitutes for it.
+2. Run a sweep end to end with `tools/pika_collect_distance.py`, so the capture
+   half — state check, control run, lit run — has run on a real bench and not only
+   inside a test.
+3. With the unit in hand, settle why an interior line drops out at 150 mm
+   (column ≈448) and why a different one drops between repeats.
+4. Operator-assisted: pull the cable mid-stream and reconnect, to close
+   milestone 2's last case.
+5. Then milestone 5's acceptance — a stepped target, a curved one, an observation
+   rejected on purpose, the float-millimetre audit — before any of milestone 6.
+
+*(The entry below is left as it was written. The protocol it was pointing at is
+now written out under "Step 2: the capture protocol for the distance sweep".)*
 
 Milestone 2 is qualified except for the unplug case, which needs a hand on the
 cable. Milestone 3's bench half is next: controlled scenes at known distances,
@@ -1278,7 +1320,7 @@ running backwards.
 `captures/m4/depth_calibration.json` comes back the same to about 1e-11. One
 thing does not come back, because it was never written: the file on disk predates
 the fan block, so it carries no `fan`/`plane` geometry — no seven planes, no
-3.35-3.53° dihedrals, no 0.019 mm non-concurrency. The depth is the same; the
+3.35-3.54° dihedrals, no 0.019 mm non-concurrency. The depth is the same; the
 geometry the current tool insists on stating is absent from the artifact on disk.
 Nothing was written into `captures/` during this re-check; the re-fit went to
 `/tmp`.
@@ -1354,6 +1396,98 @@ belongs to the model (`ScanModel.empty_note`) rather than to whoever added it.
 failure this file recorded earlier today is gone. `tests.test_python_tools`:
 **329 tests, OK (2 skipped)**.
 
+## The artifact on disk carries the geometry now, and the notes were reconciled with it (2026-11-23)
+
+The earlier re-check refitted the sweep into `/tmp` and left `captures/` alone,
+which was the right call for a read-only check and left the gap open: the file a
+later run would load still had no `fan` and no `plane`. This time the refit was
+written into `captures/` under a new name, so both files exist and neither
+supersedes the other silently:
+
+```sh
+python3 tools/pika_depth.py --calibrate captures/m4/flat-200mm captures/m4/flat-200mm-r2 \
+    captures/m4/flat-300mm captures/m4/flat-300mm-r2 \
+    captures/m4/flat-250mm captures/m4/flat-250mm-r2 \
+    --holdout-mm 250 --max-error-mm 10 \
+    --intrinsics calibration/20261121-222346/manifest.json \
+    --write captures/m4/depth_calibration_geometry.json
+```
+
+Exit 0 — `validated`. Against the original, line for line:
+
+| | `depth_calibration.json` | `depth_calibration_geometry.json` |
+| --- | --- | --- |
+| lines, chosen orders | 7; 5,4,5,5,5,5,5 | same |
+| coefficients | — | max difference 1.3e-9 on values of order 4e4 |
+| plane offsets from the viewing axis, mm | absent — the file has no `plane` block | −27.176 … −29.235, identical to the `/tmp` re-fit of 2026-11-23 |
+| worst held-out line median, mm | 4.5214 / 4.5098 | 4.5214 / 4.5098 |
+| within 10 mm | 100% of 1536 / 1539 | same |
+| `fan`, `lateral`, per-line `plane` | absent | present |
+
+So the geometry the report has described since 2026-11-22 is now in the file a
+later run loads: seven planes, normal rank 3, neighbouring dihedrals 3.35-3.54°,
+planes missing a common point by 0.019 mm rms against a 2.06 mm spread of
+offsets, and the lines landing 88.30 mm apart first-to-last at 250 mm
+(14.44-15.21 mm between neighbours). The fan's apex is a fit artefact — the
+normals share no direction, smallest over largest singular value 0.000281 — and
+the file says so itself, in `apex_is_a_line: false` and
+`normals_share_a_direction: false`, so nobody has to infer it from a coordinate.
+
+**The scoring path was rehearsed, not measured.** Feeding the calibration its own
+prediction — 88.30 mm at 250 mm — scores `consistent`, 0.00% off, exit 0. Feeding
+it a deliberately wrong 80.00 mm scores `REFUSED`, 9.4% off against the 2% a steel
+rule supports, exit 3, and the file records the caveat as "not closed, it is
+confirmed". The new artifact also loads downstream: reconstructing `flat-250mm`
+from it gives 1,536 points on 7 lines, exit 0, with the report, CSV and PLY
+written. None of that is a lateral measurement. The 88.30 mm is still the fit's
+own number until a rule says otherwise.
+
+**Tests re-run against this tree.** `tests.test_python_tools`: **329 tests, OK
+(2 skipped)**. `gui_python/tests`: **235, OK (4 skipped)**. The GUI smoke test
+(`.venv/bin/python gui_python/app.py --smoke-test`, offscreen) exits 0 — 30 frames
+streamed, 503,616 points in the view, plane and cylinder fitted and read back out
+of the STEP it wrote, longest GUI pause 19.7 ms; it needs the venv, because system
+`python3` has no PyQt6. The C++ suite still cannot be configured: Catch2 3 is not
+installed, so `cmake -S . -B build -DBUILD_TESTS=ON` fails at configure and
+`ctest --test-dir build` reports `Unable to determine timezone` because that tree
+has no tests in it.
+
+**Two numbers in `captures/m4` are different measurements, and reading one as the
+other overstates the result.** `collect.json`'s `fit` block is `pika_scene.py
+--fit`'s summary taken at the end of the sweep: worst held-out **point** 4.81 mm.
+`pika_depth.py`'s is worst held-out **line median** 4.52 mm, with worst single
+reconstructed point 8.25 / 8.36 mm. Both are inside the 10 mm; neither is the
+other. `captures/README.md` now says which is which.
+
+**The C++ suite has still never run on this machine, and the reason is not the
+cache.** `plan.md` told anyone wanting it to reconfigure with `-DBUILD_TESTS=ON`;
+doing that on 2026-11-23 fails at configure, because `tests/CMakeLists.txt` line
+1 is `find_package(Catch2 3 REQUIRED)` and Catch2 3 is not installed here. The
+`build/` tree was put back exactly as it was (`BUILD_TESTS=OFF`) and
+`cmake --build build` is clean at 100% again. That is a missing dependency, not a
+code failure — and it is why the C++ baseline row above still reads "never run
+here" rather than "no tests configured".
+
+Docs reconciled with what is on disk: `docs/HARDWARE_SUPPORT.md` (property 4027's
+54-byte claim corrected to the whole 152-byte read, and the offline
+reconstruction recorded as offline rather than as support), `README.md` and
+`gui_python/README.md` (the Pika tooling and the labelled preview, without
+calling it scanning), `captures/README.md` (the `m4` inventory, hashes, the
+refused repeat, and the command that reproduces the fit), and `plan.md` (the
+ctest command, the standing limitations, and the next move).
+
+**What milestone 5's remaining gates can and cannot be closed from disk.** The
+sub-millimetre question can, for the offline path: the reconstruction keeps it —
+`sparse_depth.csv` carries `depth_mm 245.7737`, the PLY properties are `float`,
+the report carries full doubles. So the whole-millimetre truncation this file has
+warned about is confined to the engine's `u16` depth buffers in the live path,
+which is where it still has to be audited; it is not being introduced by the
+offline tools. The stepped and curved targets cannot: there is no such capture on
+this bench. Everything recorded here is flat — `m3-target` is one flat target at
+200 mm, `m4` is flat placements at four distances, `m2-acceptance` is the bench
+itself. Milestone 5's shape gates need new captures of shaped targets, not a
+replay of what is on disk.
+
 ## Blockers
 
 **None on the bench.** The unit is on the bus (`lsusb` shows `2bc5:0c0b`), left
@@ -1381,16 +1515,130 @@ milestone 4 is measurements, not code:
   carries 8-58 ambiguous points against 0-1 at 200 and 250 mm. Whether the
   projector genuinely loses an emitter at close range or the exposure at 150 mm
   is simply too low to follow it needs the unit in hand.
-* **The calibration artifact on disk predates the geometry the tool now
-  states.** `captures/m4/depth_calibration.json` has no `fan`/`plane` block, so
-  the seven-plane check its own report describes is not in the file a later run
-  would load. Re-fitting in place would add it; that was deliberately not done
-  during a read-only re-check.
+* **Closed 2026-11-23 — the artifact on disk now carries the geometry.** The
+  sweep was refitted with the current tool into
+  `captures/m4/depth_calibration_geometry.json`: per-line `plane` blocks, the
+  `fan` check, the `lateral` prediction, and the same numbers the original
+  reports (coefficients apart by about 1e-9, 4.52 mm worst, both held-out captures
+  100% inside). Its plane offsets match the `/tmp` re-fit to 8e-13 mm; the
+  original has no `plane` block to compare them against. `depth_calibration.json`
+  was left unmodified rather than rewritten in place, so the notes written against
+  it still describe a file that exists.
 
 The open questions in `plan.md` ("What is not established") are work, not
 blockers — they are answered by captures and experiments, not by waiting.
 
+## The bench work is written down before it is done: protocols and a results sheet (2026-11-23)
+
+What was asked for was not "go and measure" but "write down how it will be
+measured, before anyone stands at the bench". Two files:
+
+- `docs/PIKA_BENCH_PROTOCOL.md` — five experiments: BENCH-01 lateral scale,
+  BENCH-02 the sweep taken by the collector itself, BENCH-03 the 150 mm dropout,
+  BENCH-04/05 the shaped targets. Each carries purpose, equipment, preconditions,
+  the geometry being measured, a numbered procedure, what to record, the decision
+  criterion fixed before the reading, what to do if it fails, and how the unit is
+  left.
+- `docs/PIKA_BENCH_RESULTS_TEMPLATE.md` — the sheet copied per session: unit
+  audit, instrument register, raw readings and calculated values in **separate**
+  tables, commands with exit codes, artifacts written, decision, unit state left
+  behind, and a mandatory "what the protocol did not predict".
+
+**Writing BENCH-01 properly turned something up.** The lateral span is not a
+number that can be read at just any height on the card. `lateral_prediction`
+evaluates each line where it crosses the principal row (`cy` = 487.488 for this
+fit), and the separation of the outermost lines moves with the height it is read
+at: 88.299 mm at the principal row, 88.858 at row 350, 90.910 at row 159, 92.248
+at row 956. The 2% band is 1.77 mm wide, so a reading taken at the wrong end of
+the lines sits outside the band on geometry alone, before the scanner has done
+anything wrong. The protocol therefore fixes a ±100-row window around the
+principal height — under 0.6 mm of predicted change at 250 mm — says how to put
+the mark there from the capture, and asks for two further readings ±50 mm as a
+squareness check rather than as the result.
+
+The line identities are settled the same way, without trusting the projector's
+numbering: the six gaps are 14.847, 14.552, 14.439, 14.493, 14.758 and 15.210 mm
+— an asymmetric pattern, smallest between the two central lines and largest at
+the `line-6` end — so matching the pattern on the card names `line-0`.
+
+**The command was run before it was published.** BENCH-01's scoring line was
+executed with a placeholder span, writing to `/tmp/bench01_check/` and not into
+`captures/`: exit 0, and the report said "lateral scale, measured: 88.00 mm
+across the lines at 250.0 mm, the fit predicts 88.30 mm - consistent, 0.34% off,
+which implies fx 1502.6 against the 1497.5 the intrinsics give". Every path in
+the protocol exists, and the fields the results sheet asks for are the fields the
+tool prints.
+
+**Nothing on disk moved.** `captures/m4/depth_calibration_geometry.json` is still
+`6bdb67fb…38fdce` and `depth_calibration.json` still `f62c3e40…826bc4`, both
+matching `captures/README.md`.
+
+**The C++ suite has now run here.** Catch2 3 is installed, `build/` is configured
+with `BUILD_TESTS=ON`, `ctest --output-on-failure -j4` passes 2/2 (`unit_tests`,
+`python_tools`), and `build/tests/unit_tests` reports 6621 assertions in 65 test
+cases, all passed.
+
+**Still blocked, and it is not software.** Every measurement in the protocol
+needs hands, a rule and a card. BENCH-04 and BENCH-05 additionally need targets
+that do not exist yet; the protocol states which four things have to be written
+down before those captures are taken rather than after.
+
+
 ## Environment note
 
-The `build-test-repair` skill is not installed here, so its workflow could not be
-loaded; its discipline (increment, build, test, fix the cause) is applied by hand.
+The `build-test-repair` skill is not installed in this repository — `.github/`
+holds only the issue templates and the CI workflow. A copy of it exists outside
+the repo at
+`~/Documents/llama-multi-agent-v0.6/.github/skills/build-test-repair/SKILL.md`,
+and it was read and followed on 2026-11-23: narrowest validation first, smallest
+coherent edit, re-run the same validation immediately, and distinguish a code
+failure from a missing dependency.
+
+Catch2 3 was missing on this machine until 2026-11-23: `tests/CMakeLists.txt`
+line 1 is `find_package(Catch2 3 REQUIRED)`, so configuring with
+`-DBUILD_TESTS=ON` used to stop there and the C++ suite could not be built or
+run at all. It is installed now, `build/` is configured with the tests on, and
+the suite runs — 6621 assertions in 65 test cases, all passing. Nothing written
+
+
+## BENCH-01 reads the axis off the capture, not off the key names (2026-11-23)
+
+`tools/pika_bench.py` asked for "the mark row" and scored the span against a
+prediction made at the principal row, which is right for lines running top to
+bottom and wrong in a way that does not announce itself for lines running left
+to right. The capture already says which way the lines run — `line_axis` — and
+says with it that the numbers are stated in the transposed frame: for vertical
+lines a track's `mid` is a column and its `rows` pairs run (row, column). The
+tool now carries that through everywhere it speaks or writes: `separation_axis`
+is the axis the rule lies across, `read_axis` the axis the mark sits on, and
+`span_at_height` shifts the intrinsic principal point along whichever of `cx`
+and `cy` the shape term is actually read at.
+
+Two things came out of reading `captures/m4/flat-250mm/scene.json` against the
+code rather than against the key names:
+
+- **The tracing has to use `tracks`, not `lines`.** That capture has 7 tracked
+  lines and 16 entries under `lines`, because `lines` is every peak found in
+  every one of the 16 observations. The fit is fitted over tracks and names its
+  lines by track rank, so scoring against `lines` would have matched a
+  seventeen-gap pattern against a six-gap prediction and called the card wrong.
+- **The gap pattern is a warning, not a gate.** The fit's own six gaps differ
+  from one another by 5%, which no steel rule ranks reliably. A read pattern
+  that disagrees now lands in a `warnings` list — printed in its own section of
+  the sheet, logged as `[warn]`, and absent from the reasons `decide()` weighs —
+  because "which line is which may be wrong" is a different claim from "this
+  measurement failed", and filing them together fails runs for the wrong thing.
+
+Validated: `python3 -m py_compile` clean; `tests/test_python_tools.py` gained a
+`PikaBenchLineAxisTests` class — 9 tests over the transposed-frame pair order in
+both orientations, tracks-vs-lines, which intrinsic coordinate `span_at_height`
+moves for each axis, gap-pattern wording naming the pair rather than the
+position, and a warning not reaching the decision. The suite is 338 tests, OK
+(skipped=2), and `ctest -R python_tools` passes. A full BENCH-01 rehearsal
+(`--dry-run --answers`, with `captures/m4/flat-250mm/scene.json` standing in for
+the capture) runs end to end: 7 lines traced as columns, the mark asked for as a
+row within rows 59–959, the mismatched gap pattern recorded as a warning, and
+the decision's reasons free of it. `captures/m4/depth_calibration_geometry.json`
+is untouched.
+
+before that date should be read as though the C++ baselines had been run here.

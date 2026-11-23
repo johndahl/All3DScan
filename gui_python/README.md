@@ -141,6 +141,29 @@ frame the cloud again. Completing a scan prints its last point cloud's array
 shape to the console; the capture window prints one per capture.
 `install_desktop_entry.py --remove` takes the launcher entry out again.
 
+## The Creality Pika
+
+The Pika (`2bc5:0c0b`) cannot be scanned with. It is deliberately left out of the
+scanner list because nothing drives it live. What the window does offer is
+**File → Open Pika capture…**, which shows what one recorded capture reconstructs
+to, and nothing more:
+
+- The frames were recorded by `tools/pika_capture.py` (or
+  `tools/pika_session.py` / `tools/pika_collect_distance.py`) into a directory of
+  `frames.raw` + `manifest.json`, and the reconstruction is `tools/pika_depth.py`'s,
+  reached through `gui_python/pika_preview.py`. Nothing in this path opens the
+  scanner, and no Pika appears in the scanner list because of it.
+- The cloud carries its warning on screen for exactly as long as it is the model
+  being looked at. The depth of a distance the fit never saw has been measured —
+  4.52 mm worst per line at 250 mm against a 10 mm tolerance fixed before the
+  sweep — the lateral scale has not, so the millimetres across the target are
+  provisional even where the depth is right.
+- A capture whose lines were never traced shows "nothing reconstructed" over the
+  3D view rather than a blank one, so a reconstruction that came to nothing is not
+  mistaken for an empty scan.
+
+It is a preview of an analysis result and labelled as one, not scanning support.
+
 ## Fusion
 
 **Fusion** in the ribbon, on by default, builds one model out of a scan's

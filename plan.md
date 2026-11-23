@@ -37,6 +37,44 @@ disk. **No distance on this bench has ever been recovered from a fit that did no
 see it** other than that held-out 250 mm, so nothing here is a validated metric
 depth yet, and the tool refuses to be read as if it were.
 
+The geometry is on disk now. `captures/m4/depth_calibration.json` predates the
+plane blocks and carries no `fan`, so the sweep was refitted into a second file —
+`captures/m4/depth_calibration_geometry.json` — with the original left where it
+is, unmodified, as the artifact the notes above were written against. The refit
+reproduces the recorded answer: same seven lines, same chosen orders, coefficients
+apart by at most 1.3e-9 on values of order 4e4 (float noise, not a different fit),
+worst held-out line median 4.52 mm, both held-out captures 100% inside the 10 mm.
+Its seven plane offsets — −27.176 to −29.235 mm from the viewing axis — match the
+read-only `/tmp` re-fit of the same sweep exactly; the original file has no plane
+block to compare them against, which is the point of writing this one. What it
+adds is the geometry stated as one object — seven laser planes, meeting to 0.019 mm
+rms against a 2.06 mm spread of offsets, neighbouring dihedrals 3.35-3.54° — and
+the lateral prediction those planes make: 88.30 mm first-line-to-last at 250 mm,
+14.44-15.21 mm between neighbours. `pika_depth.py --lateral-span-mm` scores a tape
+reading against that and refuses the calibration — exit 3 — if it disagrees by more
+than the 2% a steel rule supports, so the outstanding lateral question is now a
+measurement with a number attached, not a caveat.
+
+**The next move is measurement, not code**, and in this order:
+
+1. Read the span across the lines on the target with a steel rule at a measured
+   distance, and score it. Until that is done the depth is validated and the XYZ
+   is not, and no further depth sweep — however many distances it holds — closes
+   it.
+2. Run a sweep that `pika_collect_distance.py` captures itself, end to end,
+   rather than one measured from frames already on disk.
+3. Settle the 150 mm interior-line dropout at column ≈448 with the unit in hand;
+   the offline captures cannot tell whether the projector or the geometry caused
+   it.
+4. Milestone 5's acceptance — stepped and curved targets, rejected observations,
+   the float-millimetre audit — before any native backend (milestone 6) starts.
+
+The first three of those have written procedures in
+`docs/PIKA_BENCH_PROTOCOL.md` — BENCH-01 lateral scale, BENCH-02 the sweep taken
+by the collector, BENCH-03 the dropout matrix — and the sheet to fill in while
+doing them is `docs/PIKA_BENCH_RESULTS_TEMPLATE.md`. The measurements themselves
+have not been taken: they need hands, a rule and a card.
+
 ## Scope
 
 - **In:** the current PyQt6 desktop app, laser-line mode only, uncoloured
@@ -301,8 +339,15 @@ python3 -m unittest discover -s tests -p 'test_python_tools.py'
 # The hardware test stays opt-in: it is #[ignore]d, so it runs only on request
 (cd engine_rust && cargo test --release -- --ignored pop4)
 
-# C++ app and its tests (BUILD_TESTS follows BUILD_TESTING)
-cmake -S . -B build -DBUILD_TESTS=ON && cmake --build build && ctest --output-on-failure
+# C++ app and its tests. BUILD_TESTS follows BUILD_TESTING, and a build tree
+# configured without it holds no test binaries at all — the `build/` on this
+# machine was configured that way, so `ctest` there answers "No tests were
+# found!!!" and proves nothing either way. This needs Catch2 3 as well:
+# `tests/CMakeLists.txt` line 1 is `find_package(Catch2 3 REQUIRED)`, and Catch2
+# is not installed on this machine, so as of 2026-11-23 the configure below stops
+# there and the C++ suite has never run here. Install Catch2 first.
+cmake -S . -B build -DBUILD_TESTS=ON && cmake --build build
+ctest --test-dir build --output-on-failure
 
 # GUI end to end, against the mock sensor
 .venv/bin/python gui_python/app.py --smoke-test
@@ -316,14 +361,23 @@ run it against.
 
 ## Standing limitations
 
-- Everything measured so far is one unit, in two 120 s captures from 2026-11-21.
+- Everything measured so far is one unit (`2bc5:0c0b`, serial `FBP42325100027`):
+  the two 120 s captures from 2026-11-21, the milestone-2 acceptance captures from
+  2026-11-22, and the eighteen `captures/m4` recordings from 2026-11-22/23.
   Nothing here is a claim about another Pika.
-- The captures live in `captures/` at the repository root and are gitignored
-  (`*.pcapng`), so they survive a reboot but not a lost disk. `captures/README.md`
-  is tracked and carries the inventory and the hashes. Milestone 1 exists because
-  of that.
-- The `build-test-repair` skill is not installed in this environment, so its
-  workflow could not be loaded; the discipline it prescribes is applied by hand.
+- The captures live in `captures/` at the repository root and are gitignored —
+  `captures/*/` and `*.pcapng`, so only `captures/README.md` is in git. They
+  survive a reboot but not a lost disk. `captures/README.md` is tracked and
+  carries the inventory and the hashes; Milestone 1 exists because of that. A
+  copy of the `m4` sweep was put on an external drive on 2026-11-23 with its
+  sha256sums beside it; that drive is not mounted on this machine now, so the
+  copy could not be re-verified while writing this. It is a copy of one sweep,
+  not a backup policy.
+- The `build-test-repair` skill is not installed in this repository — `.github/`
+  holds only the issue templates and the CI workflow. A copy of it exists outside
+  the repo at
+  `~/Documents/llama-multi-agent-v0.6/.github/skills/build-test-repair/SKILL.md`;
+  it was read and followed on 2026-11-23.
 
 
 

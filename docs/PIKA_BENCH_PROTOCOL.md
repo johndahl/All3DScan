@@ -1,0 +1,456 @@
+# Pika bench protocol
+
+Every measurement this project has not made yet is a measurement a person has to
+go and take with a rule, a clamp and a card. This file is how those measurements
+are set up before anyone stands at the bench: what to put where, in what order,
+what to write down, and what the answer has to look like before it counts.
+
+It exists because a bench session without a written protocol produces a number
+and nothing else, and a number with no reference plane, no instrument
+resolution, no capture it belongs to and no criterion fixed in advance cannot be
+checked by anyone who was not standing there - including the person who took it,
+a week later.
+
+The results go in `docs/PIKA_BENCH_RESULTS_TEMPLATE.md`. Copy that file per
+session; do not write readings into this one.
+
+## Rules that apply to every experiment here
+
+1. **Nothing is measured before its section has been read end to end**, including
+   the decision criteria. A criterion looked at after the reading is not a
+   criterion.
+2. **Raw readings are recorded as read**, with the instrument and its resolution.
+   A steel rule read between two marks is written as `88.4`, not as `88.30`
+   because that is what the calibration predicted.
+3. **The reference plane is the one the rig already uses.** `pika_collect_distance.py`
+   says it in its own checklist: "the rig measures from one reference plane every
+   time". Every distance in `captures/m4` is that plane to the card. A lateral
+   reading taken at a distance measured from somewhere else is a different
+   experiment and has to be labelled as one.
+4. **Failed and ambiguous attempts are recorded too.** A reading thrown out
+   because a line was faint is evidence about the rig; a reading silently
+   discarded is a reading that never happened.
+5. **Tolerances are not loosened to make a result pass.** They are written in the
+   tools before the numbers are seen (`LATERAL_TOLERANCE_FRACTION = 0.02` in
+   `tools/pika_depth.py`, `ACCEPT_FRACTION = 0.9`, `--max-error-mm 10` for the
+   sweep). A disagreement is a finding, and the finding is what gets written up.
+6. **Existing artifacts are never overwritten.** Every new run writes to a new
+   directory. `captures/m4/` and `captures/m4/depth_calibration_geometry.json`
+   are the record the notes are written against; they stay byte-identical.
+7. **The unit is audited before it is driven** (`tools/pika_state.py`). A gate
+   left lit by an earlier run sits in both the control and the lit capture, and
+   the subtraction then removes the projector along with the scene.
+
+## How to run one experiment
+
+| Step | What happens |
+| --- | --- |
+| 1 | Read the experiment's section. Note the equipment and the criterion. |
+| 2 | Copy the results template to `docs/results/<date>-<experiment>.md`. |
+| 3 | Audit the unit, set up the rig, fill in the setup fields before capturing. |
+| 4 | Work the numbered procedure. Record each raw reading as it is taken. |
+| 5 | Run the listed commands, writing to a **new** output directory. |
+| 6 | Record the exit code and the report lines verbatim. |
+| 7 | Apply the criterion. Pass, fail, or inconclusive - and say which. |
+| 8 | Leave the unit dark, in the mode it was found in, and note that you did. |
+
+---
+
+## BENCH-01 - lateral scale at one distance
+
+**Status: ready to run. This is the one measurement standing between the current
+calibration and any claim about X and Y.**
+
+### Purpose
+
+The depth sweep answers one question and cannot answer a second. Scaling `fx`
+and `fy` scales every lateral coordinate and leaves every depth exactly as it
+was, so no target distance measured along the viewing direction can test the
+lateral scale at all. The calibration says this about itself, in the caveat
+carried inside `captures/m4/depth_calibration_geometry.json`.
+
+What does settle it is a rule laid across the card. The fitted laser planes say
+where their lines land on a target at a known depth, in millimetres, and that
+prediction goes as `1/f` - so a span measured wider than predicted means the
+focal length behind it is that much too large, and the disagreement *is* the
+focal length's error.
+
+**What a pass settles:** the scale along the one axis the span was measured
+across, at the one depth it was measured at, and the `fx` the XYZ output is
+carried by.
+
+**What a pass does not settle:** the other image axis (`fy`), the skew between
+the axes, and how the scale behaves away from the depth it was measured at. The
+report says so in those words; do not summarise a pass as "the calibration is
+right".
+
+### The quantity being measured, exactly
+
+From `captures/m4/depth_calibration_geometry.json`, refitted 2026-11-23:
+
+- the lines run **vertical**, so the separation is along the card's horizontal
+  direction and the focal length in play is `fx`;
+- intrinsics: `cx = 518.157`, `cy = 487.488`, `fx = fy = 1497.512`, frame
+  1280x960, from `calibration/20261121-222346/manifest.json`;
+- the span is evaluated **where the lines cross the principal row, `cy`** - the
+  height at which the optical axis meets the card - and it is the widest
+  separation between any two lines, which for this fit is `line-0` to `line-6`.
+
+Predicted positions at 250 mm, in millimetres from the optical axis:
+
+| Line | Position (mm) | Gap to next (mm) |
+| --- | --- | --- |
+| line-0 | -36.540 | 14.847 |
+| line-1 | -21.693 | 14.552 |
+| line-2 | -7.141 | 14.439 |
+| line-3 | +7.298 | 14.493 |
+| line-4 | +21.791 | 14.758 |
+| line-5 | +36.549 | 15.210 |
+| line-6 | +51.759 | - |
+
+**Predicted span, line-0 to line-6 at 250 mm: 88.299 mm.**
+The 2% band is **86.533 to 90.065 mm**.
+
+The gap pattern is what identifies the lines on the card. The smallest gap
+(14.44 mm) sits between the two central lines, `line-2` and `line-3`; the
+largest (15.21 mm) is the last one before the `line-6` end. The pattern is not
+symmetric, so reading it left to right and matching it against the table says
+which physical line is `line-0` without trusting the projector's numbering. The
+optical axis itself falls between `line-2` and `line-3`, 7.14 mm from one and
+7.30 mm from the other.
+
+### The height the span has to be read at
+
+The span is **not** the same number at every height on the card. The lines fan
+out, so the outer-line separation at 250 mm changes with the row it is read at:
+
+| Read at row | Predicted span (mm) | Off the principal row by |
+| --- | --- | --- |
+| 159 (top of traced region) | 90.910 | +2.611 |
+| 350 | 88.858 | +0.559 |
+| **487.49 (principal row)** | **88.299** | 0 |
+| 600 | 88.489 | +0.190 |
+| 956 (bottom of traced region) | 92.248 | +3.949 |
+
+At 250 mm one pixel row is 0.16694 mm of card height, and the traced lines cover
+rows 131-959 - about 138 mm of card. The principal row sits 59.5 mm below the
+top of that region and 78.7 mm above the bottom.
+
+So: **read the span within about 100 rows (17 mm of card height) of the
+principal height.** Inside that window the predicted span moves by less than
+0.6 mm, well inside the 1.77 mm band. Read at the ends of the lines instead and
+the height alone moves the expectation by 2.6-3.9 mm - outside the band, and a
+failure that would be the protocol's fault rather than the scanner's.
+
+### Equipment
+
+- The bench rig: unit clamped, target clamped, the reference plane the sweep
+  already used.
+- A flat matte card, square to the unit - the same card as `captures/m4` if it
+  is still clamped where it was.
+- A steel rule with 0.5 mm graduations. The tolerance was set on the assumption
+  of a rule reading to about half a millimetre across a span of eighty-odd;
+  anything coarser has to be said so in the record.
+- Fine marker (pencil), matte tape for the height marker.
+- A unit on the bus: `2bc5:0c0b`, last seen bus 002 device 011 at port `2-1`.
+
+### Preconditions
+
+Record each of these before capturing anything. Any "no" stops the run.
+
+| # | Check | How |
+| --- | --- | --- |
+| P1 | Unit is dark, every gate at 0 | `python3 tools/pika_state.py` |
+| P2 | Unit is in `Laser Lines Scan` | same audit |
+| P3 | Card is clamped, square, unobstructed | eye, and the ambient frame |
+| P4 | All seven lines visible on the card | eye, then the capture |
+| P5 | Card distance read from the rig's reference plane | steel rule |
+| P6 | Nothing but the card has moved since `captures/m4` | the clamp and the unit's feet |
+
+If P6 cannot be answered, the card distance is a new placement and BENCH-02's
+capture procedure is what supplies it - do not borrow `captures/m4`'s distance.
+
+### Procedure
+
+Work top to bottom. Record as you go; do not remember.
+
+1. Audit the unit: `python3 tools/pika_state.py`. Note the gates and exposure.
+2. Read the card distance off the rig's reference plane. Write it down as read.
+   This is the number the span will be scored at - not 250, unless the rule says
+   250.
+3. Capture a lit run and its control at that placement, same exposure as the
+   sweep (1000), preset `line-mode-0`, into a **new** directory:
+
+   ```sh
+   python3 tools/pika_session.py --mode laser --capture 32 --skip 10 --fps 30 \
+       --lit line-mode-0 --exposure 1000 --out captures/m5-lateral/flat-lit
+   python3 tools/pika_session.py --mode laser --capture 32 --skip 10 --fps 30 \
+       --lit off --exposure 1000 --out captures/m5-lateral/flat-control
+   ```
+
+   `--lit off` is the same control the collector takes: gates shut, exposure
+   left where the lit run left it, so the subtraction removes the projector and
+   nothing else. Each session puts the gates back to dark on the way out.
+4. Measure the scene against that control, and see the lines numbered:
+
+   ```sh
+   python3 tools/pika_scene.py captures/m5-lateral/flat-lit \
+       --control captures/m5-lateral/flat-control \
+       --distance-mm <MEASURED_DISTANCE> --label flat-lateral \
+       --write --json
+   python3 tools/pika_look.py captures/m5-lateral/flat-lit \
+       --control captures/m5-lateral/flat-control --trace
+   ```
+
+   `lines-traced.png` is at pixel scale and numbers the lines. If fewer than
+   seven are traced, stop and run BENCH-03 - a span across six lines is not the
+   span the prediction makes, and a dropped line renumbers every line after it.
+5. Mark the height. Open `ambient.png` in a viewer that reports pixel
+   coordinates, find row 487, and put a thin strip of matte tape across the card
+   where that row crosses it. Recapture step 3 and check the tape edge is within
+   100 rows of 487; move it if it is not. Then draw a fine pencil line on the
+   card at the tape edge.
+6. Read the span. With the rule square to the card, read the distance between
+   the **centre** of the outermost line at each end, along the marked height.
+   Line centres, not edges: the lines have width, and edge-to-edge is a
+   different number.
+7. Take **three** readings without moving anything - reposition the rule between
+   them, not the rig. Record all three and their spread.
+8. Take one reading about 50 mm above the mark and one about 50 mm below,
+   without moving the card. These are the squareness check, not the result.
+9. Measure the six neighbour gaps along the marked height. Match the pattern
+   against the table above and write down which physical line is `line-0`. If
+   the pattern does not match, the reading is inconclusive - see below.
+10. Score it, writing a **new** artifact:
+
+    ```sh
+    python3 tools/pika_depth.py --calibrate \
+        captures/m4/flat-200mm captures/m4/flat-200mm-r2 \
+        captures/m4/flat-300mm captures/m4/flat-300mm-r2 \
+        captures/m4/flat-250mm captures/m4/flat-250mm-r2 \
+        --holdout-mm 250 --max-error-mm 10 \
+        --intrinsics calibration/20261121-222346/manifest.json \
+        --lateral-span-mm <MEASURED_SPAN> \
+        --lateral-distance-mm <MEASURED_DISTANCE> \
+        --write captures/m5-lateral/depth_calibration_geometry.json
+    ```
+
+    The scoring only happens on a `--calibrate` run: reconstruction never scores
+    a span. That is why this step refits the sweep rather than reading the
+    existing artifact, and why the output path is new.
+11. Record the exit code and the `lateral` / `lateral_scale` lines of the report
+    verbatim.
+
+### Decision, fixed before the reading
+
+| Exit | `lateral_scale.status` | Meaning | What to do |
+| --- | --- | --- | --- |
+| 0 | `consistent` | span within 2% of prediction | lateral scale confirmed for that axis at that depth; the XYZ caveat is answered for this calibration |
+| 3 | `inconsistent` | span outside 2% | the focal length is wrong by the reported fraction; `implied_focal` is the correction |
+| 3 | - | depth did not validate | the sweep, not the span, is the problem |
+| 1 | - | input refused | read the `REFUSED` line; usually a missing `--intrinsics` |
+| 2 | - | nothing fitted | the captures are the problem |
+
+A `--lateral-span-mm` that cannot be scored is a hard failure, not a warning:
+the tool refuses rather than writing out a calibration with a span attached to
+nothing.
+
+**The measurement's own resolution is part of the answer.** The band is 1.77 mm
+wide and a steel rule reads to about 0.5 mm, so a pass is a pass at roughly half
+a percent of instrument noise plus whatever the three-reading spread shows. If
+that spread exceeds 1 mm the result is **inconclusive until the spread is
+explained** - rule, card squareness, or line-centre judgement - and not a pass
+just because the tool exited 0.
+
+### If it fails
+
+- **Wide of the band, readings repeatable:** the focal length is wrong. Record
+  `implied_focal` against `intrinsics_focal` and stop. Do not re-tape and
+  re-read until the arithmetic has been written down.
+- **Wide of the band, readings not repeatable:** the measurement, not the
+  scanner. Record the spread, the line widths and whether the card was square
+  (step 8), and re-run only once the cause has a name.
+- **Gap pattern does not match:** the lines being measured are not the lines the
+  fit traced. Check for a dropped or merged line before touching the rule again.
+- **Reading taken far from the principal height:** it is recorded as a
+  squareness observation, and the height-marked reading is taken again.
+
+### Leaving the unit
+
+Confirm with `python3 tools/pika_state.py` and record the gates, the exposure
+and the mode in the results sheet. The unit goes back dark, in the mode it was
+found in.
+
+---
+
+## BENCH-02 - the distance sweep taken by the tool
+
+**Status: ready to run.**
+
+### Purpose
+
+`captures/m4` was assembled by hand: the distances were re-measured from frames
+already on disk. `tools/pika_collect_distance.py` walks the sweep instead, asks
+for each distance off the tape before it captures, and records what was asked
+for beside what was measured. That is the half of milestone 4 the bench has not
+done, and it is what puts an error bar on the sweep rather than leaving the
+holdout error as one draw.
+
+### Equipment
+
+The same rig and rule as BENCH-01. The tool's own checklist is printed before
+the first placement and is not optional:
+
+- the target is a flat matte card, clamped to the rig, square to the unit;
+- the rig measures from one reference plane every time, and the tape reads
+  millimetres to at least half a millimetre;
+- nothing else moves between placements: not the unit, not the lamp, not the
+  clamp - only the target's distance.
+
+### Procedure
+
+1. See the placements without opening the unit:
+
+   ```sh
+   python3 tools/pika_collect_distance.py --session captures/m5-sweep --plan-only
+   ```
+
+2. See the commands each placement will run:
+
+   ```sh
+   python3 tools/pika_collect_distance.py --session captures/m5-sweep --dry-run
+   ```
+
+3. Run it, into a **new** session directory. Defaults are the placements the
+   plan asks for - 150, 175, 200, 250, 300 mm, 250 held out, 10 mm tolerance
+   fixed before the sweep, one repeat per placement:
+
+   ```sh
+   python3 tools/pika_collect_distance.py --session captures/m5-sweep
+   ```
+
+4. Answer each tape prompt with the reading, not the requested number. The tool
+   asks again if the reading sits more than 15 mm from the placement
+   (`--tape-tolerance-mm`); when it does, move the target to the placement
+   rather than talking your way past the check.
+5. For a repeat, do not unclamp, re-aim or re-tape anything. The gap between a
+   placement and its repeat is the error bar every distance in the sweep
+   inherits.
+6. If the run is interrupted, start the same command again: every finished
+   placement is in `<session>/collect.json` and is not captured again unless
+   `--overwrite` is typed deliberately.
+7. Record the exit code and the summary line for each placement.
+
+### Decision
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | every placement captured and the fit came back `validated` |
+| 1 | a capture or measurement failed, or the sweep was stopped partway |
+| 2 | no unit to ask, or the arguments are not a sweep |
+| 3 | the sweep is complete and the fit was not validated |
+
+The fit refuses a sweep in which a line drops out at any placement: a traced
+identity is a rank across the frame, so when one line goes every line after it
+moves up a number. That is exactly how `flat-150mm-r2` was rejected on
+2026-11-22 and it is why BENCH-03 exists. If the sweep is refused for that
+reason, run BENCH-03 and come back - do not drop the placement that failed.
+
+### What to record
+
+Per placement: requested mm, measured mm, deviation, tracks traced,
+observations, pattern mean, control mean, control correlation, and the
+illumination read-back. The tool compares each run's read-back against the first
+placement's, and a sweep whose runs sit at different settings is a sweep the fit
+refuses.
+
+---
+
+## BENCH-03 - why a line drops at 150 mm
+
+**Status: ready to run. Blocks the 150 mm placement of BENCH-02.**
+
+### Purpose
+
+`flat-150mm` traced seven lines at 150 mm; its repeat traced six and the fit
+rejected it. Nothing on the bench says which of the things that could have
+changed did. This experiment changes one thing at a time and records what each
+change does to line presence.
+
+### Procedure
+
+Every cell is its own lit capture plus control, in a new directory, and every
+cell is recorded whether or not it helps.
+
+| Cell | What changes | Held fixed |
+| --- | --- | --- |
+| A | nothing - repeat the baseline at 150 mm | exposure 1000, `line-mode-0` |
+| B | exposure only | distance, preset, card, lamp |
+| C | card height by a few mm, same tape reading | exposure, preset |
+| D | card angle, deliberately tilted a little | exposure, preset |
+| E | room lamp blocked or not | everything else |
+| F | settle time before streaming | everything else |
+
+For each cell record: the tape reading, how many lines were traced, which
+identities are present, whether the missing line is absent from the frame or
+present and too faint, and the picture:
+
+```sh
+python3 tools/pika_look.py CAPTURE --control CONTROL --trace
+```
+
+### Decision
+
+The dropout is explained when two back-to-back captures at 150 mm both trace
+seven lines with one named change, and putting that one change back brings the
+dropout back. Anything else is a finding to write up, not a fix.
+
+---
+
+## BENCH-04 and BENCH-05 - shaped targets
+
+**Status: not ready. The targets do not exist yet, and that is the blocker - not
+the software.**
+
+Milestone 5's acceptance asks for a stepped target and a curved target to be
+reconstructed, and for an observation to be rejected on purpose to see what the
+rejection looks like. No such capture is on disk, so no offline run can stand in
+for them.
+
+Before either is captured, all four of the following have to be written down,
+because after the capture they cannot be:
+
+1. **The target's own dimensions, measured independently** - step heights and
+   separations for BENCH-04, radius for BENCH-05 - with the instrument used and
+   its resolution. A target whose geometry is assumed is a target that cannot
+   check anything.
+2. **The acceptance metric**: what deviation from the known step height counts as
+   a pass, and what fraction of samples have to sit inside it. Fixed before the
+   capture, the way `--max-error-mm 10` and `ACCEPT_FRACTION = 0.9` were.
+3. **The rejection test**: what will be fed in to force a rejection - a saturated
+   patch, an ambiguous match, a depth outside the fitted range - and what refusal
+   is expected back.
+4. **Separation of roles**: qualification captures go in their own directory and
+   are never mixed into the calibration inputs, which are the `captures/m4`
+   sweep.
+
+Draft the section here, have it read, then run it. A shaped-target session
+without those four written down produces a plausible surface and no evidence.
+
+---
+
+## Order to run these in
+
+| Order | Experiment | Why it is where it is |
+| --- | --- | --- |
+| 1 | BENCH-01 | needs only the card that is already clamped, and it is the measurement every XYZ claim is waiting on |
+| 2 | BENCH-03 | the dropout is the known defect in the sweep the next step re-takes |
+| 3 | BENCH-02 | the sweep taken by the tool, with 150 mm traceable |
+| 4 | BENCH-04, BENCH-05 | need targets that have to be made and measured first |
+
+BENCH-01 and BENCH-02 are independent of each other, but BENCH-01 first means
+the sweep's artifact can be scored for lateral scale in the same session.
+
+
+
+
