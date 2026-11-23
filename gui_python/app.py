@@ -1431,7 +1431,7 @@ class MainWindow(QMainWindow):
             return  # the live scan has the 3D view
         if model is not None and model is not self._shown_model:
             if model.points is None:
-                self.viewport.clear_cloud(f"{model.name}: no frames captured")
+                self.viewport.clear_cloud(f"{model.name}: {model.empty_note}")
             else:
                 self.viewport.show_cloud(model.points, model.colors, model.normals,
                                          frame=True)
@@ -1730,17 +1730,17 @@ class MainWindow(QMainWindow):
         name = directory.name or f"Capture {self._scans:02d}"
         model = ScanModel(name, preview["properties"], points, colors, normals,
                           preview=(preview["difference"], preview["overlay"]),
-                          warning=preview["warning"])
+                          warning=preview["warning"],
+                          # This capture recorded frames in plenty; it is the
+                          # reconstruction that came to nothing, and the line
+                          # over the empty 3D view has to say which of the two
+                          # it is looking at — now, and every time this model
+                          # is chosen again after another one was looked at.
+                          empty_note="nothing reconstructed")
         self._shown_model = None
         self.left.setCurrentWidget(self.model_panel)
         self.viewport.set_stage(scanning=False)
         self.model_panel.add_model(model)
-        if model.points is None:
-            # add_model() selected it, and the message that comes with a model
-            # without points is about a scan that captured nothing. This
-            # capture recorded plenty; the reconstruction is what came to
-            # nothing, and the warning over the viewport says why.
-            self.viewport.clear_cloud(f"{name}: nothing reconstructed")
         print(f"{name}: Pika preview of {directory} — {preview['status']}"
               + (f", {len(model.points):,} points" if model.points is not None else "")
               + (f", {len(preview['problems'])} problem(s)" if preview["problems"] else ""),

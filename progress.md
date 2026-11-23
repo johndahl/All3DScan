@@ -3,29 +3,36 @@
 Companion to `plan.md`. Update this after every milestone, including the ones
 that do not go well.
 
-Status as of 2026-11-22: **milestone 1 is done. Milestone 2 has been run on the
+Status as of 2026-11-23: **milestone 1 is done. Milestone 2 has been run on the
 bench and is qualified except for one case (pulling the cable mid-stream), which
 needs a hand on the cable. Milestone 3's offline half is done — framing, replay,
 the axis, the tracer, control subtraction, and a distance fit that now reports
 its own validity, and that fit has been run on a real sweep: `captures/m4`, four
-measured distances, the held-out 250 mm recovered to 4.4 mm worst against a 10 mm
+measured distances, the held-out 250 mm recovered to 4.5 mm worst against a 10 mm
 tolerance — and the fit now enforces the identity rule it has documented since
 it was written and never applied, which is what withdrew the 3.17 mm this file
-used to carry. What is left of milestone 4's metric half is the error bar under
-that number — two repeats never captured, and a sweep taken by the tool itself
-rather than measured again from frames already on disk.** The unit is on the bus
+used to carry. The window can open one of these recordings and show it, warning
+and all. What is left of milestone 4's metric half is one measurement and one
+run: a rule read across the lines on the target — the calibration says what to
+expect, 88.30 mm at 250 mm — and a sweep taken by the tool itself rather than
+measured again from frames already on disk.** The unit is on the bus
 at port `2-1` (`2bc5:0c0b`, bus 002 device 011) and was left in
 `Laser Lines Scan` with every emitter gate at 0 and exposure at the device
 default.
 
 The one distance claim in this file is `captures/m4`: a flat target at 150, 200,
-250 and 298 mm, the 250 mm held out of the fit and recovered to **4.44 mm** worst
-with the 150 mm placement in the fit, **4.52 mm** without it, against a tolerance
-of 10 mm fixed before the sweep started. It carries an error bar of 1.0 mm at 150
-and 200 mm — the widest gap between a placement and its back-to-back repeat — and
-no bar at all at 250 and 300 mm, whose repeats were never captured. Every other
-capture on this bench is at one distance, 200 mm, and the fit says so instead of
-printing slopes and exiting 0.
+250 and 300 mm, the 250 mm held out of the fit and recovered to **4.52 mm** worst
+against a tolerance of 10 mm fixed before the sweep started — 4.46 mm with the
+150 mm placement in the fit, which is the 4.44 mm this file used to headline, and
+which costs 0.9 mm on the worst single point (9.22 mm against 8.36 mm). All four
+distances have back-to-back repeats on disk, and the widest gap between a
+placement and its repeat — per-line median reconstructed depth, the depth fit —
+is **0.054 mm at 200 mm, 0.045 mm at 250 mm, 0.245 mm at 300 mm**. The 1.0 mm bar
+this file carries at 150 and 200 mm is a different measurement from a different
+fit (`pika_scene.py`'s repeatability block, over the placements that fit saw at
+the time), so it is not comparable with these and is not the bar on this claim.
+Every other capture on this bench is at one distance, 200 mm, and the fit says so
+instead of printing slopes and exiting 0.
 
 **The 3.17 mm this file carried until 2026-11-22 is withdrawn.** It came from a
 fit that was handed `flat-150mm-r2`, which traces six lines where every other
@@ -47,8 +54,8 @@ written up under "Milestone 2 acceptance" below.
 | --- | --- |
 | 1 Evidence and baselines | done |
 | 2 Reliable laser-mode session | **run on the bench 2026-11-22**; unplug case not run |
-| 3 Data and timing model | offline half done — framing, replay, axis, tracer, control subtraction, distance-fit code; **bench half run 2026-11-22 at 150/200/250/300 mm (`captures/m4`); repeats captured at 150 and 200 mm, missing at 250 and 300** |
-| 4 Calibration for reconstruction | 4027 access closed; the fit tool exists, runs on the captures and reports its own validity; **m4 came back validated at 4.44 mm worst against a 10 mm tolerance, with a 1.0 mm repeatability bar at 150 and 200 mm. The 3.17 mm this row carried is withdrawn: that fit merged two different physical laser lines into one curve, and the tool refuses that sweep now** |
+| 3 Data and timing model | offline half done — framing, replay, axis, tracer, control subtraction, distance-fit code; **bench half run 2026-11-22 at 150/200/250/300 mm (`captures/m4`); all four distances have a back-to-back repeat on disk, each replaying to 16 whole observations; `flat-150mm-r2` traces six lines where the sweep traces seven, and the fit refuses it** |
+| 4 Calibration for reconstruction | 4027 access closed; the fit tool exists, runs on the captures and reports its own validity; **m4 came back validated at 4.52 mm worst (per-line median) against a 10 mm tolerance, 100% of both held-out captures' points inside it, with repeat-to-repeat bars of 0.045-0.245 mm. The 3.17 mm this row carried is withdrawn: that fit merged two different physical laser lines into one curve, and the tool refuses that sweep now** |
 | 5 Laser depth offline | not started — waiting on milestone 3's bench half |
 | 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
@@ -1087,6 +1094,11 @@ those two distances still have no error bar. And the capture half of the sweep �
 the state check, the control run, the lit run — has still never run outside a
 test: every placement in this run already had its frames.
 
+*(Corrected 2026-11-23: those two repeats are on disk and whole, and both
+distances have error bars — see "The two repeats the notes called missing are on
+disk" below. What is still true here is that the capture half of the sweep has
+never run outside a test.)*
+
 **Tests.** Four more: a line that reports two peaks in one band is still one
 line; a placement the measurement refused is measured again from the frames on
 disk and not taken again; a placement on disk with no reading in the record is
@@ -1240,29 +1252,140 @@ asserts the POP 4 is the only scanner in the list, and a real Pika is on the bus
 right now, so it fails identically at `HEAD` (216 tests there, same single
 failure). `tests.test_python_tools`: **329 tests, OK (2 skipped)**.
 
+## The two repeats the notes called missing are on disk: replaying `captures/m4` (2026-11-23)
+
+This file said `flat-250mm-r2` and `flat-300mm-r2` had no frames, and that the
+two distances carrying the depth claim therefore had no error bar. They have
+frames, and `captures/m4/collect.json` already said so — both are recorded there
+as `done`, 7 tracks, 16 observations. Replaying what is on disk, with every
+threshold left exactly where it was:
+
+```sh
+python3 tools/pika_replay.py captures/m4/flat-250mm-r2      # and -300mm-r2, -200mm-r2, -150mm-r2
+
+python3 tools/pika_depth.py --calibrate captures/m4/flat-200mm*/scene.json \
+    captures/m4/flat-300mm*/scene.json captures/m4/flat-250mm*/scene.json \
+    --holdout-mm 250 --max-error-mm 10 \
+    --intrinsics calibration/20261121-222346/manifest.json \
+    --write /tmp/m4-recheck/depth_calibration.json
+```
+
+**The recordings are whole.** All four repeats replay to `32 buffers -> 16
+observations, 0 rejected`: nothing dropped, nothing truncated, no timestamp
+running backwards.
+
+**The recorded fit reproduces.** Every number in
+`captures/m4/depth_calibration.json` comes back the same to about 1e-11. One
+thing does not come back, because it was never written: the file on disk predates
+the fan block, so it carries no `fan`/`plane` geometry — no seven planes, no
+3.35-3.53° dihedrals, no 0.019 mm non-concurrency. The depth is the same; the
+geometry the current tool insists on stating is absent from the artifact on disk.
+Nothing was written into `captures/` during this re-check; the re-fit went to
+`/tmp`.
+
+**Each held-out 250 mm capture, scored separately:**
+
+| capture | rms | worst line median error | worst single point | within 10 mm |
+| --- | --- | --- | --- | --- |
+| `flat-250mm` | 2.915 mm | 4.52 mm (line-0) | 8.26 mm | 100% of 1536 |
+| `flat-250mm-r2` | 2.917 mm | 4.51 mm (line-0) | 8.36 mm | 100% of 1539 |
+
+The line-by-line errors run from −4.5 mm at line-0 to +0.6 mm at line-6. That
+ramp is the target, not the fit: the plane through each capture's points is 3.46°
+off perpendicular, so depth varies 15.5 mm across those points while the tape
+measures one point of it. Over the rows every fitted capture traced, the plane
+fit is 0.497 mm and 0.496 mm rms.
+
+**Repeat-to-repeat, per-line median reconstructed depth:**
+
+| distance | widest gap | mean gap |
+| --- | --- | --- |
+| 200 mm | 0.054 mm | 0.027 mm |
+| 250 mm | 0.045 mm | 0.016 mm |
+| 300 mm | 0.245 mm | 0.108 mm |
+
+So the distances the claim rests on do have error bars, and they are one to two
+orders of magnitude smaller than the holdout error — which says the holdout error
+is something systematic the fit or the target carries, not the bench being noisy.
+150 mm has no such bar, for two different reasons below.
+
+**The 150 mm pair is a fact about the device, not a capture to discard.** The
+refusal names the pair; the frames say which line goes and where:
+
+* Each tracked line's column at row 500, `flat-150mm` against `flat-150mm-r2`:
+  190.6/190.9, 277.8/278.8, 363.5/363.6, then a **169.5-column** gap where every
+  other capture has ~85, then 533.1/533.1, 618.8/618.8, 708.2/708.1. The six
+  lines the repeat does trace land within about a pixel of the first capture's,
+  and the absent one is at column ≈448 — the fourth of seven, interior. Not
+  framing, and not the target angled: the rest of the pattern is in the same
+  place in both.
+* Tracing at 150 mm is marginal on the left of the pattern. Ambiguous points per
+  line: 54, 54, 29, 35 for the four left lines against 15, 13, 10 for the three
+  right. At 200 and 250 mm the same counts are 0-1. In `flat-150mm` the line at
+  column 363 is traced over rows 12-828 while its neighbours reach 952-956; in
+  the repeat it is the line at 448 that is gone instead. Which line drops is not
+  the same between repeats; that one drops is.
+* Under the recorded calibration the two fail differently, and both refusals are
+  honest: `flat-150mm` → `no-points` (150 mm is outside the fitted 200-300 and
+  the supported 180-320 range), `flat-150mm-r2` → `refused` ("not the same set of
+  ranks").
+* `flat-150mm` alone can still join the fit, and that fit validates: worst line
+  median error 4.46 mm — the 4.44 mm this file used to headline — but the worst
+  single point moves from 8.36 mm to 9.22 mm, a quarter of the way to the
+  tolerance. Reported, not tuned: the recorded calibration keeps the captures it
+  was fitted on, and no threshold was touched.
+
+**What this changes downstream.** The next bench session does not need to record
+repeats at 250 and 300 mm. It needs the rule read across the lines, and it needs
+the 150 mm question answered with the unit in hand — an interior line dropping at
+close range is now something to look for rather than something to wonder about.
+
+**Tests.** Two more in `test_app.py`, and the suite no longer asks the machine
+what is plugged in. `ShippedTests` pins `scanners.plugged_in` to the bus each
+test describes, so the POP 4-only assertion holds whether or not a Pika is
+attached, and a new test asserts that an attached Pika is named
+(`Creality Pika — cannot scan yet`) without taking the selection away from the
+scanner that can be driven. The second new test covers the empty-viewport message
+surviving a model round trip: a capture that recorded frames and reconstructed
+nothing says `nothing reconstructed`, and looking at a scan that captured no
+frames and coming back does not rewrite it as `no frames captured` — the note now
+belongs to the model (`ScanModel.empty_note`) rather than to whoever added it.
+`unittest discover -s gui_python/tests`: **235 tests, OK (4 skipped)** — the one
+failure this file recorded earlier today is gone. `tests.test_python_tools`:
+**329 tests, OK (2 skipped)**.
+
 ## Blockers
 
 **None on the bench.** The unit is on the bus (`lsusb` shows `2bc5:0c0b`), left
 clean after every run. The distance model is written and has been run: the fit
 exists, runs on `captures/m4`, refuses what it cannot defend, and recovered the
-held-out 250 mm to 4.44 mm against the 10 mm fixed before the sweep. What stands
-between that and a *qualified* milestone 4 is measurements, not code:
+held-out 250 mm to 4.52 mm worst against the 10 mm fixed before the sweep, with
+both held-out captures 100% inside it. What stands between that and a *qualified*
+milestone 4 is measurements, not code:
 
-* **The repeats.** `flat-250mm-r2` and `flat-300mm-r2` have no frames on disk, so
-  the two distances that carry the claim have no error bar, and the sweep has
-  still never been taken by `pika_collect_distance.py` itself — every placement
-  in the run on record had its frames already.
+* **The sweep has still never been taken by the tool itself.** The capture half —
+  the state check, the control run, the lit run — has only ever run inside a
+  test; every placement in the run on record already had its frames. The repeats
+  are not the gap this file reported them to be: all four are on disk, whole, and
+  scored (see the entry above).
 * **The lateral scale, which is now a number to read rather than a caveat to
   carry.** The calibration says what it expects: 14.4-15.2 mm between
   neighbouring lines and 88.30 mm from the first line to the last at 250 mm.
   Read that across the target with a steel rule and pass it to
   `--lateral-span-mm`; the disagreement is the focal length's error directly.
   Until then XYZ is provisional and the depth is not.
-* **The 150 mm placement is one of two candidates for the same physical
-  placement**, and `flat-150mm-r2` traces six lines where the rest of the sweep
-  traces seven. Whether that is the target angled, a line out of frame, or the
-  projector genuinely losing an emitter at 150 mm is not established, and it is
-  the difference between a capture to discard and a fact about the device.
+* **The 150 mm line dropout is measured but not explained.** It is not framing
+  and not the target angled: the six lines the repeat traces sit within about a
+  pixel of the first capture's, and the absent one is interior, at column ≈448 of
+  seven. Which line drops differs between repeats, and every line at 150 mm
+  carries 8-58 ambiguous points against 0-1 at 200 and 250 mm. Whether the
+  projector genuinely loses an emitter at close range or the exposure at 150 mm
+  is simply too low to follow it needs the unit in hand.
+* **The calibration artifact on disk predates the geometry the tool now
+  states.** `captures/m4/depth_calibration.json` has no `fan`/`plane` block, so
+  the seven-plane check its own report describes is not in the file a later run
+  would load. Re-fitting in place would add it; that was deliberately not done
+  during a read-only re-check.
 
 The open questions in `plan.md` ("What is not established") are work, not
 blockers — they are answered by captures and experiments, not by waiting.

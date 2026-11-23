@@ -9,7 +9,7 @@ worked end to end.
 
 This plan takes it from there, one verifiable step at a time.
 
-**Where this stands** (2026-11-22; `progress.md` carries the evidence):
+**Where this stands** (2026-11-23; `progress.md` carries the evidence):
 milestones 1 and 2 are done, 2 qualified on the bench except the cable-pull case.
 Milestone 3's offline half is done — framing, replay, the axis the lines run on, a
 tracer that keeps a drifting line one thing, control subtraction, and a distance
@@ -17,20 +17,25 @@ fit that reports its own validity — and refuses it: a fit whose runs disagree 
 which lines they traced, or were taken at different device settings, is refused
 rather than warned over, and a holdout only counts as validated against a
 tolerance fixed before the run. Milestone 4's code half is that fit, and it has
-now been run on a real sweep: `captures/m4` validates at **4.44 mm** worst on the
-held-out 250 mm against a 10 mm tolerance fixed before the sweep. The 3.17 mm this
-plan and `progress.md` carried is withdrawn — that fit merged two different
-physical laser lines into one curve, and the tool refuses that sweep now. The fit
-also states its own geometry now: each line is carried as a laser plane, the
-planes are checked as one fan, and on the bench they meet to 0.019 mm, which says
-the projector is one rigid device and is a check no per-line residual can make.
-What is left of milestone 4's metric half, and of milestone 3, is one bench
-session: the two missing repeats, and a tape read across the lines on the target —
-which the calibration now says what to expect (88.30 mm from the first line to the
-last at 250 mm) so the reading can be scored instead of described. **No distance
-on this bench has ever been recovered from a fit that did not see it** other than
-that held-out 250 mm, so nothing here is a validated metric depth yet, and the
-tool refuses to be read as if it were.
+now been run on a real sweep: `captures/m4` validates at **4.52 mm** worst on the
+held-out 250 mm against a 10 mm tolerance fixed before the sweep, both held-out
+captures 100% inside it. The 3.17 mm this plan and `progress.md` carried is
+withdrawn — that fit merged two different physical laser lines into one curve,
+and the tool refuses that sweep now. The fit also states its own geometry now:
+each line is carried as a laser plane, the planes are checked as one fan, and on
+the bench they meet to 0.019 mm, which says the projector is one rigid device and
+is a check no per-line residual can make. Replaying the sweep's own recordings
+corrected two things in the notes: all four distances have a whole back-to-back
+repeat on disk, so the claim now carries repeat-to-repeat bars of 0.045-0.245 mm,
+and the 150 mm dropout is an interior line at column ≈448 rather than a framing
+difference. What is left of milestone 4's metric half is one measurement and one
+run: a tape read across the lines on the target — which the calibration now says
+what to expect (88.30 mm from the first line to the last at 250 mm) so the
+reading can be scored instead of described — and a sweep taken by
+`pika_collect_distance.py` itself rather than measured from frames already on
+disk. **No distance on this bench has ever been recovered from a fit that did not
+see it** other than that held-out 250 mm, so nothing here is a validated metric
+depth yet, and the tool refuses to be read as if it were.
 
 ## Scope
 

@@ -1913,11 +1913,20 @@ class ShippedTests(unittest.TestCase):
     """The window as the launcher starts it: the POP 4 and nothing else.
 
     A scan of the stand-in camera is a scan of nothing, so it is not offered
-    unless the app is started with --mock."""
+    unless the app is started with --mock.
 
-    def open_window(self, present=True) -> app.MainWindow:
+    What is on the USB bus of the machine running these is not part of the app
+    under test, so each test says what is on that bus instead of asking the
+    kernel: otherwise a scanner sitting on the bench decides whether the POP 4
+    is the only scanner listed, and the answer changes between runs."""
+
+    def open_window(self, present=True, on_bus=()) -> app.MainWindow:
         self.pop4 = FakePop4()
         self.present = present
+        looking = mock.patch.object(scanners, "plugged_in",
+                                    lambda *args, **kwargs: list(on_bus))
+        looking.start()
+        self.addCleanup(looking.stop)
         window = app.MainWindow(open_pop4=lambda: self.pop4,
                                 pop4_present=lambda: self.present)
         self.addCleanup(window.close)
@@ -1925,10 +1934,30 @@ class ShippedTests(unittest.TestCase):
         QTest.qWait(20)
         return window
 
+    def pika(self) -> scanners.Scanner:
+        """The bench unit as `plugged_in` reports it: recognised, not drivable."""
+        return scanners.Scanner("2bc5", "0c0b", "Creality",
+                                "Creality Pika (Orbbec module, lsusb 2bc5:0c0b)",
+                                "Creality Pika")
+
     def test_the_pop4_is_the_only_scanner_listed(self):
         window = self.open_window()
         self.assertEqual(items(window.scan_panel.device), ["Revopoint POP 4 (USB)"])
         self.assertTrue(window.scan_panel.pop4)
+
+    def test_a_pika_on_the_bus_is_named_but_not_offered_as_a_scanner(self):
+        # The unit is on the bus while these run. The app should say what it
+        # is, and say plainly that it cannot scan from it — naming it is what
+        # turns "not supported yet" into something the user can see rather
+        # than a silence — without the unsupported scanner taking the
+        # selection away from the one scanner that can be driven.
+        window = self.open_window(on_bus=[self.pika()])
+        listed = items(window.scan_panel.device)
+        self.assertIn("Revopoint POP 4 (USB)", listed)
+        self.assertIn("Creality Pika — cannot scan yet", listed)
+        self.assertTrue(window.scan_panel.pop4,
+                        "a scanner this cannot drive took the selection")
+        self.assertFalse(self.pika().drivable)
 
     def test_with_no_scanner_it_says_so_and_will_not_scan(self):
         window = self.open_window(present=False)
@@ -2427,6 +2456,24 @@ class PikaCapturePreviewTests(WindowTestCase):
         self.assertIn("not-a-capture", window.viewport.toast.text())
         self.assertIn("not a directory written by pika_capture.py",
                       window.viewport.warning.text())
+
+    def test_a_capture_that_reconstructed_nothing_says_which_failure_it_is(self):
+        # A scan that captured no frames and a capture whose reconstruction
+        # came to nothing both leave the 3D view empty. Choosing a model again
+        # goes by the same route that opened it, so the capture must not end up
+        # wearing the scan's message about frames it actually recorded.
+        window = self.open_window()
+        placement = pika_fixture.write_capture(self.session(), calibration=False)
+        model = window.open_pika_capture(placement)
+        self.assertIn("nothing reconstructed", window.viewport.message.text())
+        empty = app.ScanModel("Empty", {"Model name": "Empty"})
+        window.model_panel.add_model(empty)
+        self.assertIn("no frames captured", window.viewport.message.text())
+        window.model_panel.models.setCurrentRow(0)  # back to the capture
+        self.assertIs(window.model_panel.current_model(), model)
+        self.assertIn("nothing reconstructed", window.viewport.message.text())
+        self.assertNotIn("no frames captured", window.viewport.message.text(),
+                        "re-selecting the capture called it an empty scan")
 
     def test_the_menu_item_waits_for_no_scan_to_be_running(self):
         # The File menu refreshes its items as it opens, so this asks what it

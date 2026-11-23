@@ -230,6 +230,12 @@ class ScanModel:
     # a scan taken here, whose numbers the app measured itself; a preview of
     # someone else's reconstruction carries the warning that goes with it.
     warning: str = ""
+    # What the viewport says when this model has no cloud to show. A scan that
+    # captured no frames and a recording whose reconstruction came to nothing
+    # both leave the 3D view empty, and they are different failures; choosing a
+    # model again goes by the same route that opened it, so the wording has to
+    # live with the model rather than with whoever added it.
+    empty_note: str = "no frames captured"
     session: rea.ReaSession | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
