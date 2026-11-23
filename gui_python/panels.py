@@ -221,6 +221,15 @@ class ScanModel:
     # The cloud as it was before isolation, so it can be put back. None
     # while the model is whole.
     whole: tuple | None = None
+    # A recorded Pika capture's own pictures, in the order ModelPanel shows
+    # its feeds: the difference image, then the traced lines over it. Either
+    # may be None when the capture's frames could not be read. Empty for a
+    # scan taken here, which has live feeds instead.
+    preview: tuple = ()
+    # What the viewport says over this model while it is on screen. Empty for
+    # a scan taken here, whose numbers the app measured itself; a preview of
+    # someone else's reconstruction carries the warning that goes with it.
+    warning: str = ""
     session: rea.ReaSession | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
@@ -304,6 +313,21 @@ class ModelPanel(QWidget):
         layout.addWidget(self.models, 1)
         layout.addWidget(section_title("Properties"))
         layout.addLayout(properties)
+        # A recorded Pika capture comes with pictures of its own: what the
+        # projector put on the target, and where the tracer says its lines
+        # are. Nothing else has them, so they take no room until they do.
+        self.preview_difference = VideoPreview("Difference (lit − ambient)")
+        self.preview_difference.setToolTip(
+            "The projector's contribution alone: the same scene with the pattern "
+            "on, minus the same scene with it off.")
+        self.preview_lines = VideoPreview("Traced lines over it")
+        self.preview_lines.setToolTip(
+            "Where the offline tracer says each laser line is, numbered by the "
+            "identity the reconstruction was fitted on.")
+        for feed in (self.preview_difference, self.preview_lines):
+            feed.image.setMinimumHeight(84)
+            layout.addWidget(feed)
+            feed.hide()
         layout.addWidget(section_title("Fitted primitives"))
         layout.addWidget(self.primitives, 1)
         layout.addWidget(self.primitive_details)
@@ -358,8 +382,29 @@ class ModelPanel(QWidget):
         properties = model.properties if model else {}
         for field, value in self._values.items():
             value.setText(properties.get(field, "—"))
+        self._show_preview(model)
         self.refresh_primitives()
         self.model_changed.emit(model)
+
+    def _show_preview(self, model: ScanModel | None) -> None:
+        """The pictures a recorded capture came with, if it came with any.
+
+        They belong to the model, not to the panel: choosing another model
+        takes them down again, so a scan taken here never looks like a
+        reconstruction of someone else's frames.
+        """
+        images = model.preview if model is not None else ()
+        feeds = (self.preview_difference, self.preview_lines)
+        for feed, pixels in zip(feeds, images):
+            if pixels is None or not len(pixels):
+                feed.clear()
+                feed.hide()
+            else:
+                feed.show_image(pixels)
+                feed.show()
+        for feed in feeds[len(images):]:
+            feed.clear()
+            feed.hide()
 
     def _show_primitive(self, item: QListWidgetItem | None, _previous=None) -> None:
         primitive = item.data(Qt.ItemDataRole.UserRole) if item else None

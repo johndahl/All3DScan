@@ -629,6 +629,11 @@ class MainWindow(QMainWindow):
         self._tracked = 0  # frames the fusion placed on the model
         self._offered = 0  # frames it was given
         self._shown_model: ScanModel | None = None  # the model in the 3D view
+        # The warning this put over the model on screen, so changing model
+        # takes that one down and only that one. The viewport's warning label
+        # is also where a scanner it cannot drive says so, and a model change
+        # has no business erasing that.
+        self._model_note = ""
         # The camera a scan is being taken with, for building its surface.
         self._intrinsics: tuple = tuple(getattr(self.sensor, "intrinsics", ()))
         self._rea_thread = QThread(self)
@@ -826,8 +831,14 @@ class MainWindow(QMainWindow):
                               tip="A scan from any scanner: PLY, OBJ, STL, PCD, ASC, XYZ, PTS")
         self.save_item = item("&Save scan as…", self.save_scan, "Ctrl+S",
                               tip="Save this model where another tool can open it")
+        self.open_capture_item = item(
+            "Open Pika &capture…", self.open_pika_capture,
+            tip="A Pika capture recorded by tools/pika_capture.py, reconstructed "
+                "by the offline tools and shown here. Experimental: the scale of "
+                "what it shows has not been measured on the bench.")
         file_menu.addAction(self.open_item)
         file_menu.addAction(self.save_item)
+        file_menu.addAction(self.open_capture_item)
         file_menu.addSeparator()
         file_menu.addAction(self.export_step_action)
         file_menu.addAction(self.export_action)
@@ -936,6 +947,7 @@ class MainWindow(QMainWindow):
         model = self.model_panel.current_model()
         self.save_item.setEnabled(model is not None and model.points is not None)
         self.open_item.setEnabled(idle)  # not in the middle of a scan
+        self.open_capture_item.setEnabled(idle)
 
     def _show_shortcuts(self) -> None:
         QMessageBox.information(self, "Shortcuts", (
@@ -1425,6 +1437,17 @@ class MainWindow(QMainWindow):
                                          frame=True)
                 self._points.setText(f"Points: {len(model.points):,}")
             self._shown_model = model
+        # A recorded capture carries its own warning, and it belongs to the
+        # model: looking at another model takes it down. Only the text this put
+        # up is taken down — the same label also carries a scanner's own
+        # "I cannot drive this device", which a model change has no business
+        # erasing.
+        note = model.warning if model is not None else ""
+        if note:
+            self.viewport.show_warning(note)
+        elif self.viewport.warning.text() == self._model_note:
+            self.viewport.show_warning("")
+        self._model_note = note
         self._show_fits()
         self._update_rea_tools()
 
@@ -1659,6 +1682,70 @@ class MainWindow(QMainWindow):
               + (f" and {len(triangles):,} triangles" if triangles is not None else "")
               + f" from {path}", flush=True)
         self.viewport.show_toast(f"Opened {len(points):,} points from {path.name}", 5000)
+        return model
+
+    def open_pika_capture(self, directory: str | Path | None = None) -> ScanModel | None:
+        """Shows what a recorded Pika capture reconstructs to.
+
+        This is a preview of the offline tools' answer, not scanning support:
+        the frames were recorded by `tools/pika_capture.py` and the
+        reconstruction is `tools/pika_depth.py`'s. It is here because the
+        question they leave unanswered is what the traced lines look like as
+        one object in three dimensions, and a CSV of depths cannot answer it.
+
+        The warning that comes back with the cloud is part of the result, not
+        decoration: the lateral scale has never been measured on the bench, so
+        the millimetres across the target are provisional even when its depth
+        is right. The model carries that warning, so it is on screen exactly
+        as long as that model is what is being looked at.
+        """
+        if directory is None:
+            directory = QFileDialog.getExistingDirectory(
+                self, "Open Pika capture", str(Path.home()))
+            if not directory:
+                return None
+        directory = Path(directory)
+        self.setCursor(Qt.CursorShape.WaitCursor)
+        try:
+            # Imported here rather than at the top of the file: these are the
+            # offline analysis tools, and the window should start, and be
+            # usable, without them.
+            import pika_preview
+
+            preview = pika_preview.preview_for_directory(directory)
+        except (OSError, ValueError, ImportError) as exc:
+            print(f"previewing {directory} failed: {describe(exc)}",
+                  file=sys.stderr, flush=True)
+            QMessageBox.warning(self, "Could not preview that capture", str(exc))
+            return None
+        finally:
+            self.unsetCursor()
+
+        cloud = preview["cloud"]
+        if cloud is None:
+            points = colors = normals = None
+        else:
+            points, colors, normals, _fit = cloud
+        self._scans += 1
+        name = directory.name or f"Capture {self._scans:02d}"
+        model = ScanModel(name, preview["properties"], points, colors, normals,
+                          preview=(preview["difference"], preview["overlay"]),
+                          warning=preview["warning"])
+        self._shown_model = None
+        self.left.setCurrentWidget(self.model_panel)
+        self.viewport.set_stage(scanning=False)
+        self.model_panel.add_model(model)
+        if model.points is None:
+            # add_model() selected it, and the message that comes with a model
+            # without points is about a scan that captured nothing. This
+            # capture recorded plenty; the reconstruction is what came to
+            # nothing, and the warning over the viewport says why.
+            self.viewport.clear_cloud(f"{name}: nothing reconstructed")
+        print(f"{name}: Pika preview of {directory} — {preview['status']}"
+              + (f", {len(model.points):,} points" if model.points is not None else "")
+              + (f", {len(preview['problems'])} problem(s)" if preview["problems"] else ""),
+              flush=True)
+        self.viewport.show_toast(f"Previewed {name}: {preview['status']}", 5000)
         return model
 
     def _as_millimetres(self, path: Path, points, extent) -> np.ndarray:

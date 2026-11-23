@@ -1177,6 +1177,69 @@ predicts; a measured span scores the focal length and moves the exit code; the
 focal-length invariance holds. `python3 -m unittest tests.test_python_tools`:
 **321 tests, OK (2 skipped, device-dependent)**.
 
+## The window can open a recorded capture, and says what it is not (2026-11-23)
+
+The offline reconstruction has been answering questions in CSVs. The one thing a
+CSV cannot answer is what the traced lines look like as one object in three
+dimensions, so the GUI now has **File → Open Pika capture…**: it takes a
+placement written by `tools/pika_capture.py`, runs `tools/pika_depth.py`'s fit
+over it, and shows the result in the viewport beside the scan models.
+
+What was added, and what it refuses:
+
+* `gui_python/pika_preview.py` — the bridge. It reads the placement's
+  `scene.json`, finds the session's `depth_calibration.json`, builds the cloud,
+  and returns `status`, `problems`, `cloud`, `overlay`, `difference`, `warning`
+  and `properties`. Nothing raises for a directory that is not a capture, or for
+  a capture that cannot be reconstructed: each comes back as a status the window
+  says out loud and goes on after.
+* The calibration search is bounded, at three levels above the placement, and
+  that bound is a correction. The first version climbed to the filesystem root,
+  so a `depth_calibration.json` left in `/tmp` by an earlier sweep reconstructed
+  a target standing three levels below it — at a distance that target was never
+  standing at. Three is the bench layout (the calibration beside the placements,
+  one further up if the session is filed under a date) plus one. The
+  calibration's **whole path** goes into the model's properties, because which
+  session's calibration was used is the first thing to check when the distances
+  look wrong.
+* The warning is part of the result, not decoration. A cloud that was built
+  carries `Experimental Pika preview — metric scale unverified.` plus the
+  calibration's status and its intrinsics' own caveat. A cloud that was **not**
+  built carries the reason it was not: a warning about the scale of nothing is
+  not a warning anyone can act on.
+* Depth without a lateral scale stays a report. A calibration with no
+  `intrinsics` gives depths but no focal length, `reconstruct` returns no
+  points, and the preview says `0 reconstructed (N depth-only)` rather than
+  inventing a focal length to make a cloud out of it.
+* The capture comes with its own pictures — the difference image (lit − ambient)
+  and the traced lines over it — in two feeds that take no room until a model
+  has them. They belong to the model, so choosing a scan taken here takes them
+  down again.
+* So does the warning, and only that warning is taken down. The viewport's
+  warning label is also where a scanner the app cannot drive says so;
+  `_model_note` remembers what this put there, so switching models clears the
+  preview's note and leaves the scanner's alone.
+
+**Tests.** Ten in `gui_python/tests/test_pika_preview.py` — no Qt, because what
+is under test is the judgement: the search stops at its bound, the cloud lands at
+the tape distance the placement was standing at, one colour per traced line, the
+overlay paints a line, a capture with no calibration says so, a directory that
+is not a capture is reported rather than raised, a calibration without intrinsics
+gives depth but no cloud. Seven in `test_app.py`'s `PikaCapturePreviewTests` —
+the model and the viewport, the warning coming and going with the model, the
+scanner's own warning surviving a model change, the pictures not following the
+selection onto a scan taken here, the menu item greyed mid-scan. Both are driven
+by `gui_python/tests/pika_fixture.py`, which writes a capture of known geometry —
+three lines whose column at any row and distance the test computes exactly, cubic
+in the row so a low-order fit cannot represent it — plus a real
+`frames.raw`/`manifest.json` pair at the cadence `pika_replay.py` pairs by.
+
+`unittest discover -s gui_python/tests`: **233 tests, 4 skipped, one failure** —
+and that failure is not this work. `ShippedTests.test_the_pop4_is_the_only_scanner_listed`
+asserts the POP 4 is the only scanner in the list, and a real Pika is on the bus
+right now, so it fails identically at `HEAD` (216 tests there, same single
+failure). `tests.test_python_tools`: **329 tests, OK (2 skipped)**.
+
 ## Blockers
 
 **None on the bench.** The unit is on the bus (`lsusb` shows `2bc5:0c0b`), left

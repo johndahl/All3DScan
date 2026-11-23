@@ -26,6 +26,8 @@ from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import QApplication
 
 GUI_DIR = Path(__file__).resolve().parents[1]
+TESTS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(TESTS_DIR))
 sys.path.insert(0, str(GUI_DIR))
 
 from common import apply_dark_theme, configure_opengl  # noqa: E402
@@ -44,6 +46,11 @@ import widgets  # noqa: E402
 from panels import ScanState  # noqa: E402
 from presets import load_presets  # noqa: E402
 from widgets import DistanceGauge, center_distance_mm, zone_for  # noqa: E402
+
+# The offline Pika tools, and the capture this window can preview. Imported
+# here rather than in the tests that use them so the path work happens once.
+import pika_preview  # noqa: E402
+import pika_fixture  # noqa: E402
 
 qt_app = QApplication.instance() or QApplication([])
 apply_dark_theme(qt_app)
@@ -2310,6 +2317,132 @@ class SmokeTestModeTests(unittest.TestCase):
         self.assertIn("model listed: True", result.stdout)
         self.assertRegex(result.stdout, r"fitted Plane 1: \d+ × \d+ mm; Cylinder 1: ⌀ 79\.\d mm")
         self.assertIn("STEP bodies read back: ['Cylinder 1', 'Plane 1']", result.stdout)
+
+
+class PikaCapturePreviewTests(WindowTestCase):
+    """Opening a capture recorded by the offline Pika tools.
+
+    The window is showing another tool's answer here, not one it measured, so
+    most of what these tests check is honesty: the warning that goes with an
+    unverified scale belongs to that model and comes down when another model
+    is looked at, and the capture's own pictures do not follow the selection
+    onto a scan taken here.
+    """
+
+    def session(self) -> Path:
+        """A session directory, deep enough that no stray calibration reaches it.
+
+        `find_calibration` climbs, and a `depth_calibration.json` left in /tmp
+        by an earlier sweep is three levels above anything `mkdtemp` makes.
+        """
+        root = Path(tempfile.mkdtemp(prefix="all3dscan-capture-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        return root / "sessions" / "m1"
+
+    def test_a_capture_comes_in_as_a_model_with_a_cloud(self):
+        window = self.open_window()
+        placement = pika_fixture.write_capture(self.session())
+        model = window.open_pika_capture(placement)
+        self.assertIsNotNone(model)
+        self.assertIs(window.model_panel.current_model(), model)
+        self.assertIs(window.left.currentWidget(), window.model_panel)
+        # One point per traced row of each line, at the tape distance the
+        # placement was standing at.
+        self.assertEqual(len(model.points),
+                         len(pika_fixture.ROWS) * len(pika_fixture.BASE))
+        np.testing.assert_allclose(model.points[:, 2], 250.0, atol=1e-6)
+        self.assertIn("preview", window.viewport.toast.text())
+
+    def test_the_warning_stays_with_the_model_it_was_measured_for(self):
+        window = self.open_window()
+        model = window.open_pika_capture(pika_fixture.write_capture(self.session()))
+        self.assertIn("unverified", window.viewport.warning.text())
+        self.assertIn("unverified", model.warning)
+        # A scan taken here has numbers the app measured itself, so it carries
+        # no such warning, and looking at it takes the preview's down.
+        self.scan(window, frames=3)
+        window.scan_panel.complete()
+        taken = window.model_panel.current_model()
+        self.assertIsNot(taken, model)
+        self.assertEqual(window.viewport.warning.text(), "")
+        window.model_panel.models.setCurrentRow(0)  # back to the capture
+        self.assertIs(window.model_panel.current_model(), model)
+        self.assertIn("unverified", window.viewport.warning.text())
+
+    def test_a_model_change_leaves_a_warning_the_scanner_raised_alone(self):
+        # The preview's note and a scanner's "I cannot drive this device" share
+        # one label, so taking the note down has to mean taking down the note.
+        window = self.open_window()
+        model = window.open_pika_capture(pika_fixture.write_capture(self.session()))
+        self.assertIn("unverified", window.viewport.warning.text())
+        window.viewport.show_warning("Creality Pika — cannot scan yet")
+        plain = app.ScanModel("Plain", {"Model name": "Plain"},
+                              np.zeros((4, 3), np.float32),
+                              np.zeros((4, 3), np.uint8),
+                              np.zeros((4, 3), np.float32))
+        window.model_panel.add_model(plain)
+        self.assertIs(window.model_panel.current_model(), plain)
+        self.assertIn("cannot scan yet", window.viewport.warning.text(),
+                      "choosing another model erased what the scanner reported")
+        window.model_panel.models.setCurrentRow(0)  # back to the capture
+        self.assertIs(window.model_panel.current_model(), model)
+        self.assertIn("unverified", window.viewport.warning.text())
+
+    def test_the_capture_pictures_are_the_capture_s_and_no_one_elses(self):
+        window = self.open_window()
+        model = window.open_pika_capture(pika_fixture.write_capture(self.session()))
+        feeds = (window.model_panel.preview_difference, window.model_panel.preview_lines)
+        for feed in feeds:
+            self.assertFalse(feed.isHidden(), "the capture's own pictures are not shown")
+        self.scan(window, frames=3)
+        window.scan_panel.complete()
+        for feed in feeds:
+            self.assertTrue(feed.isHidden(),
+                            "a scan taken here is wearing a recording's frames")
+        window.model_panel.models.setCurrentRow(0)  # back to the capture
+        self.assertIs(window.model_panel.current_model(), model)
+        for feed in feeds:
+            self.assertFalse(feed.isHidden(), "the pictures did not come back with the capture")
+
+    def test_a_capture_without_its_calibration_is_said_not_guessed(self):
+        window = self.open_window()
+        placement = pika_fixture.write_capture(self.session(), calibration=False)
+        model = window.open_pika_capture(placement)
+        self.assertIsNotNone(model, "the capture should still be listed")
+        self.assertIsNone(model.points)
+        self.assertIn("Nothing reconstructed", model.warning)
+        self.assertIn(pika_preview.CALIBRATION_NAME, model.warning)
+        self.assertIn("nothing reconstructed", window.viewport.message.text())
+        self.assertIn("no depth_calibration.json", window.viewport.warning.text())
+        self.assertIn("no-preview", window.viewport.toast.text())
+
+    def test_a_directory_that_is_not_a_capture_is_said_not_guessed(self):
+        window = self.open_window()
+        directory = self.session()
+        directory.mkdir(parents=True)
+        (directory / "notes.txt").write_text("not a capture")
+        model = window.open_pika_capture(directory)
+        self.assertIsNotNone(model)
+        self.assertIsNone(model.points)
+        self.assertIn("not-a-capture", window.viewport.toast.text())
+        self.assertIn("not a directory written by pika_capture.py",
+                      window.viewport.warning.text())
+
+    def test_the_menu_item_waits_for_no_scan_to_be_running(self):
+        # The File menu refreshes its items as it opens, so this asks what it
+        # would show rather than what the action happens to be doing.
+        window = self.open_window()
+        window._update_menus()
+        self.assertTrue(window.open_capture_item.isEnabled())
+        window.scan_panel.new_scan()
+        wait_until(lambda: window.frames >= 2)
+        window._update_menus()
+        self.assertFalse(window.open_capture_item.isEnabled(),
+                         "opening a capture mid-scan would steal the viewport")
+        window.scan_panel.complete()
+        wait_until(lambda: window.scan_panel.state is ScanState.IDLE)
+        window._update_menus()
+        self.assertTrue(window.open_capture_item.isEnabled())
 
 
 if __name__ == "__main__":
