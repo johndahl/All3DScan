@@ -10,6 +10,55 @@ the application around it.
 
 ---
 
+## 2026-11-23 — Simplify thins a cloud on its own thread, and copying the cloud is what the window waits for
+
+The point cloud tab's **Simplify** button was a placeholder. It now thins the
+selected model to one point per cube — the engine's existing voxel downsample —
+on its own `QThread`, as the fits do, and puts the cloud back when pressed
+again. Two engine calls back it: `simplify_cloud(points, colors, normals,
+voxel_mm)`, which answers with points, colours and normals together, one row of
+each per surviving point, because `voxel_downsample` answers with points alone
+and leaves a caller to guess what happened to the rest of the cloud; and
+`typical_spacing(points)`, which gives the dialog something to offer that suits
+the scan in front of it rather than one fixed number.
+
+Measured on this machine — a Lenovo Yoga Slim 7x (Snapdragon X, aarch64,
+Ubuntu 26.04, this build without libturbojpeg or CUDA), not the POP 4 bench the
+head of this log names. A million and a half points 0.2 mm apart, thinned to
+2 mm cubes (14,400 kept): one call 28–55 ms, and the longest stretch the GUI
+thread cannot run through 2–19 ms. That stretch is the copy of the three arrays
+into Rust, held with the GIL on purpose: another Python thread could resize the
+cloud the moment the engine let go, which is the same reason `capture` and
+`fit_plane` copy before detaching. The thinning itself runs detached.
+
+The copy was also made cheaper on the way. `triples` and `colour_rows` walked
+their arrays a row at a time — a bounds check per coordinate, over the millions
+of points a scan has — and now take the flat slice in one chunk when the array
+lies contiguously, which every cloud this module hands out does. The same
+1.44 M-point thinning, measured the same way, held the GIL for 25 ms of a
+33 ms call before that change and 2–19 ms of a 28–55 ms call after it. The
+window's own test asks only that the freeze is shorter than a whole thinning,
+which is what a missing `detach` would no longer pass.
+
+Tested by nine new engine API tests (`engine_rust/tests/test_python_api.py`:
+centroids, averaged colours and normals, an empty cloud, a cloud already one to
+a cube, refused sizes, rows that do not match the points, the detached-work
+check, and three for the spacing probe) and ten new window tests
+(`gui_python/tests/test_app.py`: apply and undo, the other tools disabled while
+a thinning runs, a second press refused, a failure leaving the cloud alone, a
+cancelled dialog, nothing-to-take-out, the cube the dialog offers, stale fits
+and surfaces dropped, undo taking an isolation with it, and a thinning that
+comes back under another model). Full suites on this machine: 26 engine API
+tests OK, the whole `gui_python/tests` suite — 245 tests — OK (4 skipped), and
+96 Rust tests OK. Running `test_app.py` on its own while the machine was busy
+did once fail the pre-existing `FusionTests.test_completing_takes_the_stray_points_out`,
+which asks that speckle removal leave 99% of a fused cloud alone at a fixed
+3 mm radius: how many frames the mock sensor had fused by then depends on how
+busy the machine is, so that test is load-sensitive. It passes on its own and in
+the full suite; nothing in the thinning path touches it.
+
+---
+
 ## 2026-11-23 — The Pika depth fit's geometry is written down, and the docs are brought back in line with it
 
 Milestone 4's fit was re-run on the sweep already recorded in `captures/m4` and

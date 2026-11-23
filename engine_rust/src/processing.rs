@@ -491,7 +491,11 @@ fn take(cloud: &Cloud, which: &[u32]) -> Cloud {
 /// Roughly how far apart neighbouring points are, from how many share a
 /// cube: a surface spaced s apart crossing a cube of edge c puts about
 /// (c / s)^2 points in it.
-fn typical_spacing(points: &[Point3<f32>]) -> Result<f32, ProcessingError> {
+///
+/// Public because a caller choosing a voxel size to thin a cloud to, or a
+/// distance at which two points still count as joined, works from the cloud's
+/// own spacing rather than from a number that only suits one scan.
+pub fn typical_spacing(points: &[Point3<f32>]) -> Result<f32, ProcessingError> {
     const PROBE_MM: f32 = 10.0;
     let keyed = voxel_keys(points, PROBE_MM)?;
     let cubes = keyed.chunk_by(|a, b| a.0 == b.0).count().max(1);

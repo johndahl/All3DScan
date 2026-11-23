@@ -91,8 +91,10 @@ Einstar scanners both use.
   picture through the factory calibration. Where it sits off the object, the
   scan is off too.
 - **After a scan:** **Isolation** removes the surface the object stands on and
-  the room around it. **Mesh** builds one closed surface. **Fit plane** and
-  **Fit cylinder** feed **Export STEP**, which writes exact CAD geometry.
+  the room around it. **Simplify** thins the cloud to one point per cube,
+  keeping a colour and a normal with every point that survives. **Mesh** builds
+  one closed surface. **Fit plane** and **Fit cylinder** feed **Export STEP**,
+  which writes exact CAD geometry.
 - **Scan modes:** Infrared (the one that scans), Blue laser (visible), and
   Infrared speckle. Leaving blue laser or speckle restarts the scanner, about
   45 s.
@@ -108,7 +110,7 @@ Einstar scanners both use.
   give very little.
 - **Blue-laser mode projects, but cannot scan.** It needs its own line-laser
   decoder, and by Revopoint's own FAQ, markers.
-- **Overlap, Smooth, Simplify and Fill holes** are placeholders.
+- **Overlap, Smooth and Fill holes** are placeholders.
 
 Every measurement behind this is logged in [`docs/WORK_LOG.md`](docs/WORK_LOG.md)
 (the app) and [`docs/protocol/RE_NOTES.md`](docs/protocol/RE_NOTES.md) (the

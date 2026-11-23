@@ -44,6 +44,7 @@ from PyQt6.QtWidgets import (
     QApplication,
     QDialog,
     QFileDialog,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -356,6 +357,45 @@ class ReaWorker(QObject):
         self.fitted.emit(job, found, time.perf_counter() - start)
 
 
+@dataclass(frozen=True, eq=False)
+class SimplifyJob:
+    """One thinning for the cloud worker: a model's cloud as it was when the
+    thinning was asked for, and the cube edge to thin it to."""
+
+    model: ScanModel
+    voxel_mm: float
+
+    def run(self):
+        return engine.simplify_cloud(self.model.points, self.model.colors,
+                                     self.model.normals, self.voxel_mm)
+
+
+class SimplifyWorker(QObject):
+    """Thins a cloud on the thread it is moved to.
+
+    Thinning is not quick: a completed scan is several million points, and
+    sorting them into cubes is what meshing and the fusion already pay to
+    hold a model together. The engine releases the GIL while it works, so the
+    window keeps responding and the points stay where they are until the
+    answer comes back."""
+
+    # The job, and the thinned cloud's points, colours and normals, and how
+    # long it took.
+    thinned = pyqtSignal(object, object, object, object, float)
+    failed = pyqtSignal(object, str)  # SimplifyJob, what went wrong
+
+    @pyqtSlot(object)
+    def simplify(self, job: SimplifyJob) -> None:
+        start = time.perf_counter()
+        try:
+            found = job.run()
+        except BaseException as exc:  # as in ScanWorker.capture()
+            self.failed.emit(job, f"{type(exc).__name__}: {exc}")
+            return
+        self.thinned.emit(job, found["points"], found["colors"], found["normals"],
+                          time.perf_counter() - start)
+
+
 class FusionWorker(QObject):
     """Builds one cloud out of a scan's frames, on the thread it is moved to.
 
@@ -453,6 +493,7 @@ class MainWindow(QMainWindow):
     mock_requested = pyqtSignal()
     control_requested = pyqtSignal(str, tuple)  # a POP 4 method and its arguments
     fit_requested = pyqtSignal(object)  # FitJob
+    simplify_requested = pyqtSignal(object)  # SimplifyJob
     TARGET_FPS = 30
     # Between scans the cameras stay live, so the scanner can be aimed and
     # the distance gauge read before a scan is started. Slower than scanning:
@@ -623,6 +664,7 @@ class MainWindow(QMainWindow):
         self._fitting = False
         self._fusing = False  # a frame is with the fusion worker
         self._meshing = False  # ...and a surface is being built
+        self._simplifying = False  # ...and a cloud is being thinned
         self._last_live_mesh = 0.0  # when the last live surface was asked for
         self._tuning = False  # the scanner is busy trying exposures
         self._fused: tuple | None = None  # the model built from this scan
@@ -644,6 +686,18 @@ class MainWindow(QMainWindow):
         self._rea_worker.fitted.connect(self._on_fitted)
         self._rea_worker.failed.connect(self._on_fit_failed)
         self._rea_thread.start()
+
+        # Thinning a completed scan is the other thing that costs real time
+        # over millions of points, and it goes to its own thread for the same
+        # reason the fits do: the window must keep drawing while it runs.
+        self._simplify_thread = QThread(self)
+        self._simplify_worker = SimplifyWorker()
+        self._simplify_worker.moveToThread(self._simplify_thread)
+        self._simplify_thread.finished.connect(self._simplify_worker.deleteLater)
+        self.simplify_requested.connect(self._simplify_worker.simplify)
+        self._simplify_worker.thinned.connect(self._on_simplified)
+        self._simplify_worker.failed.connect(self._on_simplify_failed)
+        self._simplify_thread.start()
 
         self._fusion_thread = QThread(self)
         self._fusion_worker = FusionWorker()
@@ -738,12 +792,18 @@ class MainWindow(QMainWindow):
             "Keep the object and drop the room: the surface it stands on, and "
             "everything not joined to it.\nPress again to put it back.", enabled=False)
         self.isolate_action.triggered.connect(self.isolate_object)
+        self.simplify_action = action(
+            "Simplify", "transform-scale",
+            "Keep one point per cube instead of one per pixel: the shape stays, "
+            "the points and the work come down.\nPress again to put the points back.",
+            enabled=False)
+        self.simplify_action.triggered.connect(self.simplify_model)
         point_cloud = [
             self.fusion_action,
             self.isolate_action,
             action("Overlap", "edit-select-all", later, enabled=False),
             action("Smooth", "smooth", later, enabled=False),
-            action("Simplify", "transform-scale", later, enabled=False),
+            self.simplify_action,
         ]
         self.mesh_action = action(
             "Mesh", "draw-cuboid",
@@ -1460,13 +1520,20 @@ class MainWindow(QMainWindow):
 
     def _update_rea_tools(self) -> None:
         model = self.model_panel.current_model()
-        ready = (self._state is ScanState.IDLE and not self._fitting and model is not None
+        ready = (self._state is ScanState.IDLE and not self._fitting
+                 and not self._simplifying and model is not None
                  and model.session is not None)
         self.fit_plane_action.setEnabled(ready)
         self.fit_cylinder_action.setEnabled(ready)
         self.isolate_action.setEnabled(ready)
         self.isolate_action.setText("Isolation" if model is None or model.whole is None
                                     else "Undo isolation")
+        # Thinning needs points rather than a fit, and works on an isolated
+        # cloud just as on a whole one.
+        self.simplify_action.setEnabled(ready and model is not None
+                                        and model.points is not None)
+        self.simplify_action.setText("Undo simplify" if model is not None
+                                     and model.unthinned is not None else "Simplify")
         # Saving wants points, not a fit: a model with no primitives in it
         # is still worth keeping.
         self.export_action.setEnabled(self._state is ScanState.IDLE and model is not None
@@ -1481,7 +1548,7 @@ class MainWindow(QMainWindow):
             "Fits one surface through the points. A scan taken here is built from its "
             "own depth views instead, which keeps the holes the scanner never saw into.")
         self.export_step_action.setEnabled(ready and bool(model.session.primitives))
-        self.model_panel.set_busy(self._fitting)
+        self.model_panel.set_busy(self._fitting or self._simplifying)
 
     def fit(self, kind: str) -> None:
         """Fits a "plane" or a "cylinder" to the selected model's free points."""
@@ -1596,6 +1663,123 @@ class MainWindow(QMainWindow):
               f"({share:.0%}); removed {said}{found['pieces'] - 1} loose piece(s)", flush=True)
         self._after_cloud_changed(
             model, f"Kept {len(kept):,} of {len(whole[0]):,} points ({share:.0%})")
+
+    #: The cube edge to offer, as a multiple of the cloud's own spacing:
+    #: enough to take a dense scan down to size, and little enough that what
+    #: the scanner itself resolved survives the thinning.
+    SIMPLIFY_SPACING_MULTIPLE = 3.0
+    #: What the dialog will accept, in millimetres. Below a tenth of one there
+    #: is nothing to take out of a scan; above a hundred the object goes too.
+    SIMPLIFY_MIN_MM = 0.1
+    SIMPLIFY_MAX_MM = 100.0
+
+    def simplify_model(self) -> None:
+        """Thins the model to one point per cube, or puts the points back.
+
+        A scan holds a point for every pixel the scanner saw, which is far
+        more than the surface it describes needs: a POP 4 frame at a metre is
+        a quarter of a million points for a wall flat to half a millimetre.
+        One point per cube a few times the cloud's own spacing keeps
+        everything that spacing could resolve, and makes meshing, fitting and
+        saving the scan that much quicker. What was taken out is kept, so
+        this undoes."""
+        model = self.model_panel.current_model()
+        # A model's points, colours and normals are set together — from a
+        # frame, from the fusion, or from a file, which is given plain colours
+        # and built normals when it carries neither — so having points is
+        # enough to have all three.
+        if model is None or model.points is None:
+            return
+        if self._simplifying:
+            # One thinning is with the worker. A second would be measured
+            # against points that are already on their way out.
+            self.viewport.show_toast("Still thinning the last cloud — try again "
+                                     "in a moment", 4000)
+            return
+        if model.unthinned is not None:  # put it back
+            model.points, model.colors, model.normals = model.unthinned
+            model.unthinned = None
+            said = "simplification undone"
+            if model.whole is not None:
+                # The isolated cloud was picked out of the thinned one, so
+                # putting the full cloud back takes that edit with it.
+                model.whole = None
+                said += ", isolation undone as well"
+            model.properties["Points"] = f"{len(model.points):,} ({said})"
+            print(f"{model.name}: put back {len(model.points):,} points", flush=True)
+            self._after_cloud_changed(model, f"Put back {len(model.points):,} points")
+            return
+        edge, ok = QInputDialog.getDouble(
+            self, "Simplify",
+            f"Keep one point per cube of this edge (mm), thinning "
+            f"{len(model.points):,} points:",
+            self._simplify_voxel_mm(model), self.SIMPLIFY_MIN_MM, self.SIMPLIFY_MAX_MM, 2)
+        if not ok:
+            return  # nothing asked for, nothing changed
+        self._simplifying = True
+        self._update_rea_tools()
+        self.viewport.show_toast(f"Thinning {len(model.points):,} points to "
+                                 f"{edge:g} mm cubes…", 120_000)
+        self.simplify_requested.emit(SimplifyJob(model, float(edge)))
+
+    def _simplify_voxel_mm(self, model) -> float:
+        """The cube edge to offer: a few times the cloud's own spacing, so
+        that pressing return thins a scan without taking out anything its own
+        spacing could resolve."""
+        try:
+            spacing = engine.typical_spacing(model.points)
+        except (ValueError, OSError) as exc:
+            print(f"the spacing of {model.name} could not be measured: "
+                  f"{describe(exc)}", file=sys.stderr, flush=True)
+            spacing = 0.0
+        span = float(np.ptp(model.points, axis=0).max()) if len(model.points) else 0.0
+        if not math.isfinite(spacing) or spacing <= 0.0:
+            # Too few points to share a cube for the probe to judge. Take the
+            # spacing from how wide the cloud is, and how many points it
+            # spreads over: a surface, so the square root.
+            spacing = span / max(math.sqrt(len(model.points)), 1.0)
+        # A cloud whose points never share a cube answers with the probe's own
+        # ten millimetres, which on a small object would take the object
+        # itself. Never offer a cube that big a share of what was scanned.
+        ceiling = min(self.SIMPLIFY_MAX_MM, span / 20.0) if span > 0.0 else self.SIMPLIFY_MAX_MM
+        return float(np.clip(spacing * self.SIMPLIFY_SPACING_MULTIPLE,
+                             self.SIMPLIFY_MIN_MM, ceiling))
+
+    def _on_simplified(self, job: SimplifyJob, points, colors, normals,
+                       seconds: float) -> None:
+        self._simplifying = False
+        self._update_rea_tools()
+        model = job.model
+        before = len(model.points)
+        if len(points) == before:
+            # Nothing to take out: the points already sit further apart than
+            # the cubes asked for. The cloud is left exactly as it was.
+            self.viewport.show_toast(
+                f"Nothing to take out: at {job.voxel_mm:g} mm these points are "
+                "already one to a cube", 6000)
+            return
+        model.unthinned = (model.points, model.colors, model.normals)
+        model.points, model.colors, model.normals = points, colors, normals
+        share = len(points) / max(before, 1)
+        model.properties["Points"] = (f"{len(points):,} of {before:,} points "
+                                      f"({share:.0%}) at {job.voxel_mm:g} mm cubes")
+        print(f"{model.name}: thinned {before:,} points to {len(points):,} "
+              f"({share:.0%}) at {job.voxel_mm:g} mm cubes in {seconds:.2f}s", flush=True)
+        if self.model_panel.current_model() is model:
+            self._after_cloud_changed(
+                model, f"Kept {len(points):,} of {before:,} points ({share:.0%})")
+        else:
+            # Another model was chosen while this one was being thinned. It
+            # will be drawn as it now is when it is chosen again; say what
+            # happened rather than leave the window silent about it.
+            self.viewport.show_toast(f"{model.name}: thinned to {len(points):,} points",
+                                     5000)
+
+    def _on_simplify_failed(self, job: SimplifyJob, message: str) -> None:
+        self._simplifying = False
+        self._update_rea_tools()
+        print(f"simplify failed: {message}", file=sys.stderr, flush=True)
+        self.viewport.show_toast(f"Simplify failed: {message}", 6000)
 
     def _after_cloud_changed(self, model, said: str) -> None:
         """Puts the view and the fits back in step with a cloud that has
@@ -2100,7 +2284,8 @@ class MainWindow(QMainWindow):
         # destroyed while it is still running.
         self._streaming = False
         self._presence.stop()
-        for thread in (self._thread, self._rea_thread, self._fusion_thread):
+        for thread in (self._thread, self._rea_thread, self._fusion_thread,
+                       self._simplify_thread):
             if thread.isRunning():
                 thread.quit()
                 thread.wait()

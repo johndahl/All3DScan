@@ -221,6 +221,9 @@ class ScanModel:
     # The cloud as it was before isolation, so it can be put back. None
     # while the model is whole.
     whole: tuple | None = None
+    # The cloud as it was before it was thinned, so simplifying can be put
+    # back the same way. None while the model is at full density.
+    unthinned: tuple | None = None
     # A recorded Pika capture's own pictures, in the order ModelPanel shows
     # its feeds: the difference image, then the traced lines over it. Either
     # may be None when the capture's frames could not be read. Empty for a

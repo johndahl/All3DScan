@@ -184,6 +184,29 @@ class MockDepthSensor:
 def voxel_downsample(points: npt.ArrayLike, voxel_mm: float) -> npt.NDArray[np.float32]:
     """Thins an (N, 3) array to one point per cube of edge voxel_mm (their centroid)."""
 
+class ThinnedCloud(TypedDict):
+    points: npt.NDArray[np.float32]
+    colors: npt.NDArray[np.uint8]
+    normals: npt.NDArray[np.float32]
+
+def simplify_cloud(
+    points: npt.ArrayLike,
+    colors: npt.ArrayLike,
+    normals: npt.ArrayLike,
+    voxel_mm: float,
+) -> ThinnedCloud:
+    """Thins a cloud to one point per cube of edge voxel_mm, keeping each
+    point's colour and normal with it: "points" (N, 3) float32, "colors"
+    (N, 3) uint8 and "normals" (N, 3) float32, one row of each per surviving
+    point. A cube's centroid takes the average colour of the points inside it
+    and their summed normal, renormalised."""
+
+def typical_spacing(points: npt.ArrayLike) -> float:
+    """Roughly how far apart neighbouring points are, in millimetres, judged
+    from how many of them share a 10 mm cube. A caller choosing a voxel size
+    to thin to, or a distance at which two points still count as joined, works
+    from this rather than from a number that only suits one scan."""
+
 class PlaneFit(TypedDict):
     normal: npt.NDArray[np.float32]
     """(3,) unit normal, facing the sensor."""

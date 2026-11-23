@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1205,6 +1206,204 @@ class IsolationTests(WindowTestCase):
     def test_it_waits_for_a_model_like_the_other_tools(self):
         window = self.open_window()
         self.assertFalse(window.isolate_action.isEnabled())
+
+
+class SimplifyTests(WindowTestCase):
+    """Thinning a cloud to one point per cube — the point cloud tab's
+    Simplify. It runs on its own thread, and what it takes out is kept."""
+
+    def model_of(self, window, points, name: str = "Test") -> app.ScanModel:
+        """Puts a cloud in front of the window as a model."""
+        colors = np.full((len(points), 3), 200, np.uint8)
+        normals = engine.estimate_normals(points)
+        model = app.ScanModel(name, {"Model name": name, "Points": f"{len(points):,}"},
+                              points, colors, normals)
+        window.model_panel.add_model(model)
+        return model
+
+    @staticmethod
+    def grid(step: float, side: int = 100) -> np.ndarray:
+        """A flat square of points `step` millimetres apart."""
+        line = np.arange(side, dtype=np.float32) * step
+        x, y = np.meshgrid(line, line)
+        return np.stack([x.ravel(), y.ravel(), np.zeros(side * side)], axis=1)
+
+    def asked(self, edge: float, ok: bool = True):
+        """Stands in for the cube-size dialog: it answers `edge` millimetres,
+        or cancels."""
+        return mock.patch.object(app.QInputDialog, "getDouble", return_value=(edge, ok))
+
+    def held_thinning(self, started: threading.Event, release: threading.Event,
+                      calls: list):
+        """The engine's thinning, held up until `release` is set, with every
+        call recorded so a test can count them."""
+        real = engine.simplify_cloud
+
+        def thinning(points, colors, normals, voxel_mm):
+            calls.append(voxel_mm)
+            started.set()
+            release.wait(10)
+            return real(points, colors, normals, voxel_mm)
+
+        return thinning
+
+    def test_it_keeps_one_point_per_cube_and_undoes(self):
+        window = self.open_window()
+        points = self.grid(0.5)  # a 50 mm square of 10,000 points
+        model = self.model_of(window, points)
+        with self.asked(2.0):
+            window.simplify_action.trigger()
+            wait_until(lambda: not window._simplifying)
+        self.assertEqual(len(model.points), 625, "not one point per 2 mm cube")
+        self.assertIsNotNone(model.unthinned)
+        self.assertIn("625 of 10,000", model.properties["Points"])
+        self.assertEqual(window.simplify_action.text(), "Undo simplify")
+        self.assertIn("Kept 625 of 10,000", window.viewport.toast.text())
+        # A colour and a normal came back with every point that survived.
+        self.assertEqual(model.colors.shape, (625, 3))
+        self.assertEqual(model.normals.shape, (625, 3))
+
+        window.simplify_action.trigger()
+        self.assertIsNone(model.unthinned)
+        np.testing.assert_array_equal(model.points, points)
+        self.assertEqual(window.simplify_action.text(), "Simplify")
+
+    def test_it_refuses_a_second_thinning_while_one_runs(self):
+        window = self.open_window()
+        model = self.model_of(window, self.grid(0.5))
+        started, release, calls = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+        thinning = self.held_thinning(started, release, calls)
+        with self.asked(2.0), mock.patch.object(app.engine, "simplify_cloud", thinning):
+            window.simplify_action.trigger()
+            wait_until(lambda: started.is_set())
+            self.assertTrue(window._simplifying)
+            for tool in (window.simplify_action, window.fit_plane_action,
+                         window.fit_cylinder_action, window.isolate_action):
+                self.assertFalse(tool.isEnabled(), f"{tool.text()} was left live")
+            # A disabled button cannot be pressed, so the guard is asked
+            # directly: a second thinning must not reach the worker.
+            window.simplify_model()
+            self.assertIn("Still thinning", window.viewport.toast.text())
+            self.assertEqual(calls, [2.0], "a second thinning was asked for")
+            release.set()
+            wait_until(lambda: not window._simplifying)
+        self.assertEqual(calls, [2.0])
+        self.assertEqual(len(model.points), 625)
+        self.assertTrue(window.simplify_action.isEnabled())
+
+    def test_a_failure_leaves_the_cloud_as_it_was(self):
+        window = self.open_window()
+        points = self.grid(0.5)
+        model = self.model_of(window, points)
+
+        def failing(_points, _colors, _normals, _voxel_mm):
+            raise ValueError("the cubes are too small")
+
+        with self.asked(2.0), mock.patch.object(app.engine, "simplify_cloud", failing):
+            window.simplify_action.trigger()
+            wait_until(lambda: not window._simplifying)
+        self.assertEqual(len(model.points), len(points))
+        self.assertIsNone(model.unthinned)
+        self.assertIn("Simplify failed: ValueError: the cubes are too small",
+                      window.viewport.toast.text())
+        self.assertTrue(window.simplify_action.isEnabled())
+
+    def test_a_cancelled_dialog_changes_nothing(self):
+        window = self.open_window()
+        points = self.grid(0.5)
+        model = self.model_of(window, points)
+        with self.asked(2.0, ok=False):
+            window.simplify_action.trigger()
+        QTest.qWait(50)
+        self.assertEqual(len(model.points), len(points))
+        self.assertIsNone(model.unthinned)
+        self.assertFalse(window._simplifying)
+
+    def test_a_cloud_already_one_to_a_cube_says_so(self):
+        window = self.open_window()
+        points = self.grid(5.0)  # 5 mm apart: cubes of 2 mm take nothing out
+        model = self.model_of(window, points)
+        with self.asked(2.0):
+            window.simplify_action.trigger()
+            wait_until(lambda: not window._simplifying)
+        self.assertEqual(len(model.points), len(points))
+        self.assertIsNone(model.unthinned)
+        self.assertIn("Nothing to take out", window.viewport.toast.text())
+
+    def test_the_dialog_offers_a_cube_from_the_clouds_own_spacing(self):
+        window = self.open_window()
+        points = self.grid(0.5)
+        self.model_of(window, points)
+        offered = {}
+
+        def record(_parent, _title, _text, value, _low, _high, _decimals):
+            offered["value"] = value
+            return (value, False)  # cancel: the offer is what is being checked
+
+        with mock.patch.object(app.QInputDialog, "getDouble", side_effect=record):
+            window.simplify_action.trigger()
+        spacing = engine.typical_spacing(points)
+        self.assertAlmostEqual(offered["value"],
+                               spacing * app.MainWindow.SIMPLIFY_SPACING_MULTIPLE, places=6)
+
+    def test_the_fits_and_the_mesh_are_dropped_when_the_cloud_thins(self):
+        # A plane fitted to the old points does not describe the new ones.
+        window = self.open_window(engine.MockDepthSensor(320, 240, seed=1))
+        window.fusion_action.setChecked(False)
+        window.scan_panel.new_scan()
+        wait_until(lambda: window.frames >= 2)
+        window.scan_panel.complete()
+        model = window.model_panel.current_model()
+        before = len(model.points)
+        window.fit("plane")
+        wait_until(lambda: not window._fitting)
+        self.assertTrue(model.session.primitives, "nothing was fitted to fit")
+        model.surface = (model.points, model.points, np.zeros((1, 3), np.uint32))
+        with self.asked(2.0):
+            window.simplify_action.trigger()
+            wait_until(lambda: not window._simplifying)
+        self.assertLess(len(model.points), before, "nothing was taken out")
+        self.assertFalse(model.session.primitives, "a stale fit survived the thinning")
+        self.assertIsNone(model.surface, "a stale surface survived the thinning")
+
+    def test_undoing_a_thinning_undoes_an_isolation_measured_against_it(self):
+        window = self.open_window()
+        points = self.grid(0.5)
+        model = self.model_of(window, points)
+        with self.asked(2.0):
+            window.simplify_action.trigger()
+            wait_until(lambda: not window._simplifying)
+        # What isolation leaves behind, picked out of the thinned cloud: the
+        # full cloud it was taken from no longer exists to go back to.
+        model.whole = (model.points, model.colors, model.normals)
+        window.simplify_action.trigger()
+        self.assertIsNone(model.unthinned)
+        self.assertIsNone(model.whole, "an isolation of points that are gone")
+        np.testing.assert_array_equal(model.points, points)
+        self.assertIn("Put back 10,000 points", window.viewport.toast.text())
+
+    def test_a_thinning_that_comes_back_under_another_model_says_so(self):
+        window = self.open_window()
+        first = self.model_of(window, self.grid(0.5), name="First")
+        self.model_of(window, self.grid(5.0), name="Second")
+        started, release, calls = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+        thinning = self.held_thinning(started, release, calls)
+        with self.asked(2.0), mock.patch.object(app.engine, "simplify_cloud", thinning):
+            window.model_panel.models.setCurrentItem(window.model_panel.models.item(0))
+            window.simplify_action.trigger()
+            wait_until(lambda: started.is_set())
+            # Another model is on screen by the time the first one comes back.
+            window.model_panel.models.setCurrentItem(window.model_panel.models.item(1))
+            release.set()
+            wait_until(lambda: not window._simplifying)
+        self.assertEqual(len(first.points), 625)
+        self.assertIn("First: thinned to 625 points", window.viewport.toast.text())
+
+    def test_the_button_waits_for_a_model_like_the_other_tools(self):
+        window = self.open_window()
+        self.assertFalse(window.simplify_action.isEnabled())
 
 
 class InterchangeTests(WindowTestCase):

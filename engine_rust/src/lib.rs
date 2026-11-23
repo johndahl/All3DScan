@@ -745,6 +745,9 @@ mod all3dscan_engine {
                 view.shape()
             )));
         }
+        if let Some(flat) = view.as_slice() {
+            return Ok(flat.as_chunks::<3>().0.to_vec());
+        }
         Ok(view
             .rows()
             .into_iter()
@@ -937,6 +940,70 @@ mod all3dscan_engine {
         into_array(py, xyz)
     }
 
+    /// Thins a cloud to one point per cube of edge `voxel_mm`, keeping each
+    /// point's colour and normal with it: a cube's centroid takes the average
+    /// of the colours of the points inside it, and their summed normal
+    /// renormalised.
+    ///
+    /// Unlike `voxel_downsample`, which answers with points alone and so
+    /// leaves a caller to guess what happened to the rest of the cloud, this
+    /// hands back all three in step: a dict of "points" (N, 3) float32,
+    /// "colors" (N, 3) uint8 and "normals" (N, 3) float32, one row of each per
+    /// surviving point. Colours and normals must have one row per point.
+    #[pyfunction]
+    #[pyo3(signature = (points, colors, normals, voxel_mm))]
+    fn simplify_cloud<'py>(
+        py: Python<'py>,
+        points: PyArrayLike2<'py, f32, AllowTypeChange>,
+        colors: PyArrayLike2<'py, u8, AllowTypeChange>,
+        normals: PyArrayLike2<'py, f32, AllowTypeChange>,
+        voxel_mm: f32,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        // Refused before the cloud is copied, so a mistyped size costs nothing.
+        check_voxel_size(Some(voxel_mm))?;
+        let rows = points.as_array().nrows();
+        let cloud = processing::Cloud {
+            points: triples(&points, "points")?,
+            colors: colour_rows(&colors, rows)?,
+            normals: triples(&normals, "normals")?,
+        };
+        // Averaging a cube's normals needs one per point; without that the
+        // rows would no longer describe the points they are handed back with.
+        if cloud.normals.len() != cloud.points.len() {
+            return Err(PyValueError::new_err(format!(
+                "normals must match points, got {} normals for {} points",
+                cloud.normals.len(),
+                cloud.points.len()
+            )));
+        }
+        let thinned = py
+            .detach(|| processing::voxel_downsample_cloud(&cloud, voxel_mm))
+            .map_err(value_error)?;
+        let (kept, kept_colors, kept_normals) = cloud_into_py(py, &thinned)?;
+        let found = PyDict::new(py);
+        found.set_item("points", kept)?;
+        found.set_item("colors", kept_colors)?;
+        found.set_item("normals", kept_normals)?;
+        Ok(found)
+    }
+
+    /// Roughly how far apart neighbouring points are, in millimetres.
+    ///
+    /// Judged from how many points share a 10 mm cube, so it needs no order in
+    /// the cloud and answers for a sparse scan and a dense one alike. A caller
+    /// choosing a voxel size to thin to, or a distance at which two points
+    /// still count as joined, works from this rather than from a number that
+    /// only suits one scan.
+    #[pyfunction]
+    fn typical_spacing<'py>(
+        py: Python<'py>,
+        points: PyArrayLike2<'py, f32, AllowTypeChange>,
+    ) -> PyResult<f32> {
+        let cloud: Vec<Point3<f32>> = triples(&points, "points")?;
+        py.detach(move || processing::typical_spacing(&cloud))
+            .map_err(value_error)
+    }
+
     /// Fits the plane with the most support to a cloud with RANSAC: points
     /// (N, 3) in millimetres and their unit normals (N, 3), with candidates
     /// (indices into them) limiting the fit to some of the points. A point
@@ -1102,6 +1169,17 @@ mod all3dscan_engine {
                 "{name} must have shape (N, 3), got {:?}",
                 view.shape()
             )));
+        }
+        // Walked in one go when the array lies flat in memory, which every
+        // cloud this module hands out does: a bounds check per coordinate
+        // adds up over the millions of points in a scan.
+        if let Some(flat) = view.as_slice() {
+            return Ok(flat
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|c| T::from(*c))
+                .collect());
         }
         Ok(view
             .rows()

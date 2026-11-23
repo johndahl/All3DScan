@@ -99,6 +99,134 @@ class MockDepthSensorTests(unittest.TestCase):
         self.assertEqual(sensor.frame_index, 0)
 
 
+class SimplifyTests(unittest.TestCase):
+    """Thinning a cloud to one point per cube, keeping a colour and a normal
+    with every point that survives — what the app's Simplify asks for."""
+
+    @staticmethod
+    def cloud(points):
+        points = np.asarray(points, np.float32).reshape(-1, 3)
+        return (points,
+                np.zeros((len(points), 3), np.uint8),
+                np.tile(np.array([0.0, 0.0, 1.0], np.float32), (len(points), 1)))
+
+    def test_one_point_per_cube_with_its_colour_and_normal_kept(self):
+        points, colors, normals = self.cloud([[0, 0, 0], [1, 0, 0],
+                                              [0, 0, 1000], [0, 0, 1001]])
+        for row, colour in enumerate([(255, 0, 0), (0, 255, 0), (0, 0, 255), (0, 0, 255)]):
+            colors[row] = colour
+        thinned = engine.simplify_cloud(points, colors, normals, 5.0)
+        self.assertEqual(sorted(thinned), ["colors", "normals", "points"])
+        kept = thinned["points"]
+        self.assertEqual(kept.shape, (2, 3))
+        self.assertEqual(kept.dtype, np.float32)
+        self.assertEqual(thinned["colors"].dtype, np.uint8)
+        self.assertEqual(thinned["normals"].dtype, np.float32)
+        # The engine's cubes come out in no particular order, so put them
+        # back in the order they were asked for.
+        order = np.argsort(kept[:, 2])
+        np.testing.assert_allclose(kept[order], [[0.5, 0, 0], [0, 0, 1000.5]], atol=1e-4)
+        # A cube's colour is the average of the colours in it, rounded: the
+        # red and the green share the first cube.
+        np.testing.assert_array_equal(thinned["colors"][order], [[128, 128, 0], [0, 0, 255]])
+        for normal in thinned["normals"]:
+            np.testing.assert_allclose(normal, [0, 0, 1], atol=1e-5)
+
+    def test_a_cloud_already_further_apart_than_its_cubes_is_left_alone(self):
+        points, colors, normals = self.cloud([[0, 0, 0], [100, 0, 0]])
+        thinned = engine.simplify_cloud(points, colors, normals, 5.0)
+        self.assertEqual(len(thinned["points"]), 2)
+
+    def test_an_empty_cloud_thins_to_nothing(self):
+        thinned = engine.simplify_cloud(*self.cloud([]), 5.0)
+        for name in ("points", "colors", "normals"):
+            self.assertEqual(thinned[name].shape, (0, 3))
+
+    def test_a_bad_voxel_size_is_refused(self):
+        points, colors, normals = self.cloud([[0, 0, 0], [1, 1, 1]])
+        for size in (0.0, -1.0, float("nan"), float("inf")):
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                engine.simplify_cloud(points, colors, normals, size)
+
+    def test_rows_that_do_not_match_the_points_are_refused(self):
+        points, _colors, normals = self.cloud([[0, 0, 0], [1, 1, 1]])
+        with self.assertRaises(ValueError):  # a colour missing
+            engine.simplify_cloud(points, np.zeros((1, 3), np.uint8), normals, 5.0)
+        with self.assertRaises(ValueError):  # a normal too many
+            engine.simplify_cloud(points, np.zeros((2, 3), np.uint8),
+                                  np.tile([0.0, 0.0, 1.0], (3, 1)), 5.0)
+        with self.assertRaises(ValueError):  # not three columns
+            engine.simplify_cloud(points, np.zeros((2, 2), np.uint8), normals, 5.0)
+
+    def test_thinning_on_a_worker_thread_leaves_the_main_thread_running(self):
+        # The app thins a completed scan on a worker thread, and the engine
+        # must release the GIL while it does: a million points sorted into
+        # cubes is worth a good many milliseconds, and the window cannot
+        # spend those frozen. The arrays are still copied over with the GIL
+        # held — another thread could change them the moment it is let go —
+        # but the thinning itself is not.
+        line = np.arange(1000, dtype=np.float32) * 0.2
+        x, y = np.meshgrid(line, line)
+        count = 1000 * 1000
+        points = np.stack([x.ravel(), y.ravel(), np.zeros(count)], axis=1)
+        colors = np.zeros((count, 3), np.uint8)
+        normals = np.tile(np.array([0.0, 0.0, 1.0], np.float32), (count, 1))
+        start = time.perf_counter()
+        engine.simplify_cloud(points, colors, normals, 2.0)
+        thin_s = time.perf_counter() - start
+        if thin_s < 0.02:
+            self.skipTest(f"a thinning took {thin_s:.3f}s, too quick to tell a stall apart")
+
+        worker = threading.Thread(
+            target=lambda: [engine.simplify_cloud(points, colors, normals, 2.0)
+                            for _ in range(3)])
+        longest_gap = 0.0
+        worker.start()
+        last = time.perf_counter()
+        while worker.is_alive():
+            now = time.perf_counter()
+            longest_gap = max(longest_gap, now - last)
+            last = now
+        worker.join()
+        # The copy of the arrays is the stretch the window has to wait out,
+        # and it cannot be done without the GIL: another thread could change
+        # the cloud the moment the engine let go. What matters is that the
+        # window is not frozen for the whole of a thinning.
+        self.assertLess(longest_gap, thin_s,
+                        f"main thread stalled {longest_gap:.3f}s, as long as a whole "
+                        f"thinning takes ({thin_s:.3f}s): the engine is holding the "
+                        "GIL while it works")
+
+
+class SpacingTests(unittest.TestCase):
+    """The cloud's own point spacing, which the app offers as a multiple for
+    the cube edge to thin to."""
+
+    @staticmethod
+    def grid(step: float, n: int = 100) -> np.ndarray:
+        line = np.arange(n, dtype=np.float32) * step
+        x, y = np.meshgrid(line, line)
+        return np.stack([x.ravel(), y.ravel(), np.zeros(n * n)], axis=1)
+
+    def test_the_spacing_of_a_grid_of_points(self):
+        # A 100 mm square of points a millimetre apart. The probe guesses
+        # from how many share a cube, so it is near, not exact.
+        self.assertAlmostEqual(engine.typical_spacing(self.grid(1.0)), 1.0, delta=0.2)
+
+    def test_a_dense_cloud_reports_a_smaller_spacing_than_a_sparse_one(self):
+        self.assertLess(engine.typical_spacing(self.grid(0.5)),
+                        engine.typical_spacing(self.grid(2.0)))
+
+    def test_a_cloud_too_sparse_to_share_a_cube_answers_the_probe(self):
+        # Nothing shares a cube, so there is nothing to measure a spacing
+        # from: all the probe can say is that the points are at least that
+        # far apart, and it answers 10 mm rather than failing.
+        for points in (np.zeros((0, 3), np.float32), np.zeros((1, 3), np.float32),
+                       self.grid(10.0, 10)):
+            with self.subTest(points=len(points)):
+                self.assertAlmostEqual(engine.typical_spacing(points), 10.0, delta=0.5)
+
+
 class FittingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
