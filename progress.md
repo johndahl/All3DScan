@@ -2894,4 +2894,30 @@ filtering) to `tools/pika_stereo.py`. These make the module immediately
 useful when depth data becomes available. 2 new tests. Full suite: 381
 tests, OK (skipped=2).
 
+## Structured-light self-calibration (2026-11-27)
+
+Added two functions that close the loop for structured-light depth without
+needing the firmware's stored projector pattern:
+
+- **`pattern_reference_from_plane(capture_dir, cal, z_ref_mm)`** — takes a
+  speckle-mode capture of a flat surface at known distance, extracts the
+  pattern contribution, and computes the camera-pixel → projector-pixel
+  mapping using the known extrinsics (R, T). Returns lookup tables.
+
+- **`depth_from_pattern_reference(pattern_observed, reference, cal)`** —
+  matches observed speckle spots to the reference mapping (grid-based spatial
+  index), computes disparity per spot, and triangulates depth.
+
+**Workflow when device is on bench:**
+1. Place a flat target at known distance (e.g. 200 mm)
+2. Capture in speckle mode → `pattern_reference_from_plane()` builds reference
+3. Capture scene → `depth_from_pattern_reference()` gives depth map
+4. Export with `save_point_cloud_ply()`
+
+**CLI modes added:** `--pattern-analysis` (speckle stability report),
+`--depth-npy` (convert saved depth to PLY), `--save-ply` (export PLY after
+stereo reconstruction).
+
+2 new synthetic tests validate the geometry (disparity = fx*B/Z recovered
+to within 10 mm at 500 mm reference). Full suite: **383 tests, OK (skipped=2)**.
 
