@@ -3092,11 +3092,43 @@ this collapses the 15 overlapping follows to 7 clean curves, one per line
 (cols ~126, 295, 384, 476, 560, 654, 748) - 7 lines against the band tracer's 3.
 Test: two overlapping follows merge to one, a far line stays separate.
 
+### Increment F (DONE): follow output proven through triangulation (the gate)
+The gate before any production switch: are trace_curves' tracks not just visually
+plausible but triangulation-usable? Run on the m4 ground-truth sweep (flat target
+at 200/250/300 mm, 250 held out, 10 mm tolerance fixed beforehand), through the
+real `summarize_patterns` pipeline (control subtraction, auto threshold), with a
+new `tracer` switch (`summarize_patterns`/`analyze`/`--tracer {lines,curves}`):
+
+- band (trace_lines): all 5 captures trace 7 lines -> calibration **validated**,
+  holdout 250 mm recovered to rms 3.17 mm, max per-line median error 4.54 mm
+  (reproduces the production 4.52 mm claim).
+- curves (trace_curves): **validated**, holdout rms 3.18 mm, max per-line median
+  error 4.70 mm, with ~2x the depth points (3103 vs 1577) because the follow
+  samples the ridge denser along the curve than the band's row step.
+
+The one fix the gate required: `FOLLOW_SEED_STRENGTH` 6.0 -> 4.0. At 6.0 the
+follow drops two of seven lines on the dimmest distance (300 mm, pattern peaks
+42-50 but ridge strength just under 6) while the repeat of the same placement
+keeps all seven - an inconsistency that trips the identity guard and refuses the
+calibration. 4.0 recovers all seven on every m4 repeat and adds nothing spurious
+on /tmp/curved (still 7 curves, same positions).
+
+Note on /tmp/curved itself: it is a different object/pose than the m4 flat
+targets, so pushing its tracks through the m4 calibration is a plausibility check,
+not a proof - the extra edge lines the follow finds there invert out-of-range
+against a calibration fitted on a different pose. The proof is the m4 A/B above.
+
+Test: `test_the_curve_tracer_output_reconstructs_a_known_distance` renders the
+model scene (cubic-curved lines) at 200/300/250, traces with trace_curves, and
+asserts the calibration validates and the 250 mm holdout reconstructs within
+tolerance. Suite: 396 green (was 395).
+
 ### Next increments
-- F: prove the follow output through triangulation on /tmp/curved (depth) before
-  any production switch; only then consider replacing trace_lines.
 - G: multi-hypothesis identity decoding; remove trusted rank fallback.
 - H: calibration coverage + known-shape validation; Rust parity.
+- Optionally wire trace_curves into summarize_patterns as default (the flag and
+  the A/B are in place; the gate passed), with A/B comparison in production output.
+
 
 
 

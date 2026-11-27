@@ -303,8 +303,14 @@ FOLLOW_SEARCH = 4
 # Consecutive steps with no ridge found before the line is given up as ended.
 FOLLOW_MAX_GAP = 3
 # A seed must be at least this strong to start a follow, so speckle flecks do not
-# each spawn a wandering curve.
-FOLLOW_SEED_STRENGTH = 6.0
+# each spawn a wandering curve. 4.0 is set from the bench, not guessed: at 6.0 the
+# follow drops two of the seven lines on the dimmest sweep distance (300 mm, where
+# their pattern peaks are 42-50 but their ridge strength sits just under 6), while
+# the repeat of the same placement keeps all seven - an inconsistency that trips the
+# identity guard and refuses the depth calibration. 4.0 recovers all seven on every
+# m4 repeat and adds nothing spurious on the curved capture, which still traces
+# seven at the same positions.
+FOLLOW_SEED_STRENGTH = 4.0
 
 
 
@@ -1771,7 +1777,8 @@ def _control_difference(control, width, height):
 
 def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
             min_prominence=MIN_LINE_PROMINENCE,
-            min_separation=MIN_LINE_SEPARATION, control=None, trace=True):
+            min_separation=MIN_LINE_SEPARATION, control=None, trace=True,
+            tracer='lines'):
     """The scene measurement for one recording.
 
     `min_signal` None means take it from the scene (`auto_signal`): the same
@@ -1830,14 +1837,15 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
                               min_prominence=min_prominence,
                               min_separation=min_separation,
                               control_mean=control_mean, control_note=control_note,
-                              trace=trace)
+                              trace=trace, tracer=tracer)
 
 
 def summarize_patterns(patterns, lit_frames, width, height, *, meta,
                        min_signal=None, saturated_at=SATURATED_AT,
                        min_prominence=MIN_LINE_PROMINENCE,
                        min_separation=MIN_LINE_SEPARATION,
-                       control_mean=None, control_note=None, trace=True):
+                       control_mean=None, control_note=None, trace=True,
+                       tracer='lines'):
     """The scene measurement for a set of difference patterns and their lit frames.
 
     The recording-format work - reading buffers, grouping them into periods,
@@ -1901,9 +1909,19 @@ def summarize_patterns(patterns, lit_frames, width, height, *, meta,
         # same way it turns the pattern.
         lit_guard = (np.max(np.stack(lit_frames), axis=0) if lit_frames
                      else None)
-        tracks, _track_axis = trace_lines(mean_pattern, min_signal=threshold,
-                                          axis=axis, lit=lit_guard,
-                                          saturated_at=saturated_at)
+        if tracer == 'curves':
+            # The ridge-and-follow tracer: it re-detects the line at every step,
+            # so a line that bends toward horizontal or is broken by speckle
+            # survives where the band tracer loses it. It returns the same track
+            # dicts, so everything downstream - `repeat`, the depth fit - reads
+            # it unchanged. It carries no clip guard (a followed ridge is not a
+            # row centroid), so `clipped` stays 0 on its tracks.
+            tracks, _track_axis = trace_curves(mean_pattern, min_signal=threshold,
+                                               axis=axis)
+        else:
+            tracks, _track_axis = trace_lines(
+                mean_pattern, min_signal=threshold, axis=axis, lit=lit_guard,
+                saturated_at=saturated_at)
         for track in tracks:
             track['repeat'] = track_repeat(patterns, track, axis, threshold,
                                            lit_frames=lit_frames,
@@ -2768,6 +2786,11 @@ def main():
                          'reported')
     ap.add_argument('--write', action='store_true',
                     help='also write scene.json next to the recording')
+    ap.add_argument('--tracer', choices=('lines', 'curves'), default='lines',
+                    help='how the lines are followed: "lines" is the band '
+                         'tracer (default), "curves" is the ridge-and-follow '
+                         'tracer, which keeps lines that bend toward '
+                         'horizontal or are broken by speckle')
     ap.add_argument('--fit', nargs='*', default=None, metavar='SCENE_JSON',
                     help='fit line position against distance across scene.json '
                          'files instead of measuring one recording')
@@ -2834,7 +2857,7 @@ def main():
         recording = load_recording(args.target)
         result = analyze(recording, min_signal=args.min_signal,
                          min_prominence=args.min_prominence,
-                         control=args.control)
+                         control=args.control, tracer=args.tracer)
     except (OSError, ValueError) as exc:
         print('%s' % exc)
         return 1

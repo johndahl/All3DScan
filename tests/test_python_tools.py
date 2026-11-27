@@ -6559,6 +6559,69 @@ class PikaDepthTests(unittest.TestCase):
             self.assertAlmostEqual(point["distance_error_mm"], 0.0, places=6)
             self.assertNotIn("x_mm", point)
 
+    def _render_curved_capture(self, distance, width=1000, height=960):
+        """An image of the model scene, drawn as ridges, for one distance.
+
+        The same three lines the hand-built captures describe, but rendered as
+        pixels so the curve tracer has to find them itself. The line is drawn
+        continuously down the frame (not at the tracer's row step) so it is a
+        real ridge to follow, and the shape term is cubic, so each line is
+        genuinely curved in the frame - the case the band tracer follows only
+        along its vertical part and the curve tracer follows whole.
+        """
+        image = np.zeros((height, width))
+        for line in self.BASE:
+            for row in range(120, 881):
+                t = (row - 500.0) / 400.0
+                across = (self.BASE[line] + self.PARALLAX / distance +
+                          sum(coefficient * t ** power
+                              for power, coefficient in enumerate(self.SHAPE)))
+                for r in range(max(0, row - 3), min(height, row + 4)):
+                    for c in range(max(0, int(across) - 3),
+                                   min(width, int(across) + 4)):
+                        image[r, c] += 40.0 * np.exp(
+                            -0.5 * (((r - row) ** 2 + (c - across) ** 2) / 1.6 ** 2))
+        return image
+
+    def _curved_capture(self, label, distance):
+        scene = load_module("pika_scene", ROOT / "tools" / "pika_scene.py")
+        image = self._render_curved_capture(distance)
+        tracks, axis = scene.trace_curves(image, min_signal=1.0, axis="vertical")
+        return {"recording": os.path.join(self.session, label), "label": label,
+                "distance_mm": distance, "line_axis": axis,
+                "width": image.shape[1], "height": image.shape[0],
+                "illumination": {"preset": "line-mode-0",
+                                 "as_read_back": {"192": 0, "3": 1}},
+                "tracks": tracks}
+
+    def test_the_curve_tracer_output_reconstructs_a_known_distance(self):
+        # Increment F's gate: the follow tracer's tracks are not just visually
+        # plausible, they are triangulation-usable. The same held-out check the
+        # band tracer passes - a target taped at 250 mm recovered from a fit at
+        # 200 and 300 mm - run on captures the curve tracer traced itself. The
+        # depth cannot be exact here the way the hand-built tracks are, because
+        # the follow samples the ridge at its own spacing, so the bar is the
+        # bench tolerance, not the last decimal.
+        summaries = [self._curved_capture("flat-200mm", 200.0),
+                     self._curved_capture("flat-200mm-r2", 200.0),
+                     self._curved_capture("flat-300mm", 300.0),
+                     self._curved_capture("flat-300mm-r2", 300.0),
+                     self._curved_capture("flat-250mm", 250.0)]
+        for summary in summaries:
+            self.assertEqual(len(summary["tracks"]), 3, summary["label"])
+        calibration = self.depth.build_calibration(
+            summaries, holdout_mm=[250.0], max_error_mm=10.0)
+        self.assertEqual(calibration["status"], "validated")
+        self.assertEqual(self.depth.calibration_exit_code(calibration), 0)
+        result = self.depth.reconstruct(summaries[-1], calibration,
+                                        distance_mm=250.0)
+        self.assertEqual(result["status"], "reconstructed")
+        self.assertTrue(result["points"])
+        depths = [point["depth_mm"] for point in result["points"]]
+        self.assertLess(abs(statistics.median(depths) - 250.0), 10.0)
+        for point in result["points"]:
+            self.assertLess(abs(point["distance_error_mm"]), 10.0)
+
     def test_a_scene_with_no_tape_reading_of_its_own_still_comes_back(self):
         # The tape reading is what a depth is scored against, not what it is
         # computed from: the inversion asks only where the line was traced and
