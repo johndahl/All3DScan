@@ -3268,5 +3268,105 @@ class PikaCapturePreviewTests(WindowTestCase):
         self.assertTrue(window.open_capture_item.isEnabled())
 
 
+class PikaLiveReconstructionTests(WindowTestCase):
+    """The live reconstruction's result presentation.
+
+    The worker hands back a dict that either carries a cloud or carries no
+    cloud and a reason. The window has to keep the warning, the point count
+    and the geometry on screen describing the same result. An empty answer
+    must not leave the previous cloud up under a "nothing reconstructed"
+    warning, and a cloud that comes back after an empty one must not leave
+    that warning up over it. That contradiction — points counted in the status
+    bar while the viewport says nothing was built — is what these pin down."""
+
+    def arm(self, window: app.MainWindow) -> int:
+        """Puts the window in the state a running live reconstruction is in and
+        returns the token the next result must carry to be accepted."""
+        window._live_recon_active = True
+        window._live_token += 1
+        window._live_framed = False
+        window._live_cloud = None
+        return window._live_token
+
+    def cloud(self, n: int = 40):
+        points = np.array([[x * 2.0, 0.0, 250.0] for x in range(n)], np.float32)
+        colors = np.full((n, 3), 200, np.uint8)
+        normals = np.tile([0.0, 0.0, -1.0], (n, 1)).astype(np.float32)
+        return (points, colors, normals, None)
+
+    def test_a_cloud_takes_down_the_warning_an_empty_result_left_up(self):
+        window = self.open_window()
+        token = self.arm(window)
+        # First an empty answer: nothing came back, and it says so.
+        window._on_live_reconstructed(
+            token, {"cloud": None,
+                    "warning": "Nothing reconstructed: no reason given"}, 0.1)
+        self.assertIn("Nothing reconstructed", window.viewport.warning.text())
+        self.assertEqual(window.viewport.view3d.point_count, 0)
+        self.assertEqual(window._points.text(), "Points: 0")
+        # Then a real one on the same stream: the points and the warning have
+        # to agree, not leave the old "nothing reconstructed" over new points.
+        window._on_live_reconstructed(
+            token, {"cloud": self.cloud(), "summary": {"observations": 6},
+                    "warning": pika_preview.PREVIEW_WARNING}, 0.2)
+        self.assertGreater(window.viewport.view3d.point_count, 0)
+        self.assertEqual(window._points.text(), "Points: 40")
+        self.assertNotIn("Nothing reconstructed", window.viewport.warning.text(),
+                         "a cloud came back but the viewport still said nothing was built")
+        self.assertIn("unverified", window.viewport.warning.text(),
+                      "the live cloud carries the preview's scale caveat")
+
+    def test_an_empty_result_takes_the_previous_cloud_down(self):
+        window = self.open_window()
+        token = self.arm(window)
+        window._on_live_reconstructed(
+            token, {"cloud": self.cloud(), "summary": {"observations": 6},
+                    "warning": pika_preview.PREVIEW_WARNING}, 0.2)
+        self.assertGreater(window.viewport.view3d.point_count, 0)
+        self.assertEqual(window._points.text(), "Points: 40")
+        # The next answer is empty: a cloud from the earlier result must not
+        # stay on screen under a warning that says nothing was reconstructed.
+        window._on_live_reconstructed(
+            token, {"cloud": None,
+                    "warning": "Nothing reconstructed: no reason given"}, 0.1)
+        self.assertEqual(window.viewport.view3d.point_count, 0,
+                         "a cloud from an earlier result stayed under a "
+                         "\"nothing reconstructed\" warning")
+        self.assertIsNone(window._live_cloud)
+        self.assertEqual(window._points.text(), "Points: 0")
+        self.assertIn("Nothing reconstructed", window.viewport.warning.text())
+
+    def test_a_result_for_a_stopped_stream_is_dropped(self):
+        window = self.open_window()
+        token = self.arm(window)
+        window._live_recon_active = False  # the user switched live off
+        window._on_live_reconstructed(
+            token, {"cloud": self.cloud(), "summary": {"observations": 6},
+                    "warning": pika_preview.PREVIEW_WARNING}, 0.2)
+        self.assertIsNone(window._live_cloud,
+                          "a late result for a stopped stream was shown")
+
+    def test_a_thin_cloud_says_most_positions_were_out_of_range(self):
+        # A couple of lines survive while most of the scene inverts outside the
+        # calibrated range. Counting only the survivors would let a thin sliver
+        # read as the whole wall; the status has to say what was left out.
+        window = self.open_window()
+        token = self.arm(window)
+        window._on_live_reconstructed(
+            token, {"cloud": self.cloud(8), "summary": {"observations": 6},
+                    "warning": pika_preview.PREVIEW_WARNING,
+                    "result": {"counts": {"out-of-range": 1400}}}, 0.2)
+        status = window.camera_panel.pika_live_status.text()
+        self.assertIn("outside the calibrated range", status)
+        self.assertIn("1,400", status)
+        # A complete reconstruction says nothing about range.
+        window._on_live_reconstructed(
+            token, {"cloud": self.cloud(40), "summary": {"observations": 6},
+                    "warning": pika_preview.PREVIEW_WARNING,
+                    "result": {"counts": {}}}, 0.2)
+        self.assertNotIn("calibrated range",
+                         window.camera_panel.pika_live_status.text())
+
+
 if __name__ == "__main__":
     unittest.main()

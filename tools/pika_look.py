@@ -226,7 +226,7 @@ def paint_tracks(base, tracks, axis, factor=1, colour=(255, 60, 60),
         for first, second in zip(samples, samples[1:]):
             start = place(first[0], first[1])
             stop = place(second[0], second[1])
-            steps = max(abs(stop[0] - start[0]), abs(stop[1] - start[1]), 1)
+            steps = int(max(abs(stop[0] - start[0]), abs(stop[1] - start[1]), 1))
             for step in range(steps + 1):
                 block(start[0] + (stop[0] - start[0]) * step // steps,
                       start[1] + (stop[1] - start[1]) * step // steps, colour)

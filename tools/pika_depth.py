@@ -969,6 +969,144 @@ def supported_range(calibration):
     return (max(1.0, low - pad), high + pad)
 
 
+MATCH_TOLERANCE_FRACTION = 0.5
+
+
+def _identity_index(identity):
+    """The number in a 'line-N' identity, or None if it is not one."""
+    try:
+        return int(str(identity).rsplit('-', 1)[1])
+    except (ValueError, IndexError):
+        return None
+
+
+def _track_representative(track):
+    """One (along, across) point standing for a traced line in matching.
+
+    The tracer carries a `mid` and a `mid_along` for exactly this; a summary
+    that predates them, or a synthetic one, is read from the middle of its rows.
+    """
+    along = track.get('mid_along')
+    across = track.get('mid')
+    if along is not None and across is not None and _finite(float(along),
+                                                              float(across)):
+        return float(along), float(across)
+    rows = track.get('rows') or []
+    if rows:
+        along, across = rows[len(rows) // 2]
+        if _finite(float(along), float(across)):
+            return float(along), float(across)
+    return None
+
+
+def _min_line_spacing(lines):
+    """The narrowest gap between neighbouring lines' asymptotes, over the rows
+    every line was fitted across. Half of it is how far a traced line may sit
+    from the calibration line it is matched to before it is more likely that
+    line's neighbour: the lines are evenly spaced, so a match further than half
+    the gap has crossed the midpoint between two lines.
+    """
+    if len(lines) < 2:
+        return None
+    supports = [line.get('along_support') for line in lines
+                if line.get('along_support')]
+    if not supports:
+        return None
+    low = max(support[0] for support in supports)
+    high = min(support[1] for support in supports)
+    if not high > low:
+        return None
+    narrowest = None
+    steps = 40
+    for step in range(steps + 1):
+        along = low + (high - low) * step / steps
+        positions = sorted(shape_at(line, along) for line in lines)
+        for index in range(len(positions) - 1):
+            gap = positions[index + 1] - positions[index]
+            if narrowest is None or gap < narrowest:
+                narrowest = gap
+    return narrowest
+
+
+def match_tracks_to_lines(tracks, lines, range_mm):
+    """Assign each traced line to a calibration line by position, not by rank.
+
+    A traced identity has been the line's rank across the frame, which names one
+    physical line only while the same set of lines is visible. A curved or
+    partly-occluded object drops lines, and every rank after a dropped line
+    moves up, so rank-N names a different physical line and its position
+    inverts through the wrong fit - which is what turns a curved scene into a
+    wall of behind-asymptote refusals. This matches by position instead.
+
+    The lines keep their left-to-right order at any distance, and at a given
+    distance every line sits a common offset (B/d) from its own asymptote, so an
+    order-preserving walk with one global offset recovers which calibration line
+    each traced line is, robust to lines that dropped out. The offset is what
+    disambiguates a uniform one-line shift: evenly-spaced lines with near-equal
+    B make shifting every match by one line almost indistinguishable by position
+    alone, but the shift implies a depth (B / offset) outside the supported
+    range, and only the true assignment puts it inside - so an anchor whose
+    implied depth is out of range is rejected.
+
+    Returns [(track, identity_or_None)] for the best anchor, or None when no
+    anchor has an in-range interpretation. None means the target is genuinely
+    outside the fitted range rather than a rank that moved, and the caller falls
+    back to the tracer's rank identity so the refusals are still named.
+    """
+    ordered = sorted(lines.values(), key=lambda line: (
+        _identity_index(line['identity'])
+        if _identity_index(line['identity']) is not None else 0,
+        line['identity']))
+    representatives = []
+    for track in tracks:
+        if not (track.get('rows') or []):
+            continue
+        point = _track_representative(track)
+        if point is not None:
+            representatives.append((point[1], point[0], track))
+    if len(ordered) < 2 or not representatives:
+        return None
+    narrowest = _min_line_spacing(ordered)
+    if not narrowest:
+        return None
+    tolerance = narrowest * MATCH_TOLERANCE_FRACTION
+    representatives.sort(key=lambda item: item[0])
+    best = None
+    for anchor in range(len(ordered)):
+        first_across, first_along, _track = representatives[0]
+        offset = first_across - shape_at(ordered[anchor], first_along)
+        if not math.isfinite(offset) or offset == 0.0:
+            continue
+        index = anchor
+        assignment = []
+        residual = 0.0
+        implied = []
+        for across, along, track in representatives:
+            while (index < len(ordered)
+                   and shape_at(ordered[index], along) + offset < across - tolerance):
+                index += 1
+            if (index < len(ordered)
+                    and abs(shape_at(ordered[index], along) + offset - across)
+                    <= tolerance):
+                assignment.append((track, ordered[index]['identity']))
+                residual += abs(shape_at(ordered[index], along) + offset - across)
+                implied.append(ordered[index]['coefficients'][1] / offset)
+                index += 1
+            else:
+                assignment.append((track, None))
+        if not implied:
+            continue
+        implied.sort()
+        median = implied[len(implied) // 2]
+        if not range_mm[0] <= median <= range_mm[1]:
+            continue
+        matched = sum(1 for _track, identity in assignment if identity is not None)
+        candidate = (matched, -residual, assignment)
+        if best is None or (candidate[0], candidate[1]) > (best[0], best[1]):
+            best = candidate
+    return best[2] if best else None
+
+
 def reconstruct(summary, calibration, distance_mm=None):
     """One scene summary's traced positions, put through a calibration.
 
@@ -1008,20 +1146,30 @@ def reconstruct(summary, calibration, distance_mm=None):
                         'than the calibration (%s against %s)'
                         % (signature or 'unreadable',
                            calibration.get('settings_signature') or 'unreadable'))
-    # A traced identity is a rank across the frame, so a scene that sees only
-    # some of the calibration's lines - a card angled or partly out of frame -
-    # is accepted: the lines it does see are reconstructed and the rest are
-    # simply absent, a smaller cloud rather than a refusal. What is refused is a
-    # traced line the calibration has no fit for, which has no depth to give.
-    # The hazard of a subset - a line dropping out and shifting every rank after
-    # it, so rank-N names a different physical line - is not caught here but by
-    # the geometry itself: a position read through the wrong line's fit inverts
-    # to a depth outside the supported range, so it comes back rejected rather
-    # than as a wrong point.
-    traced = sorted(set('line-%s' % track.get('id')
-                        for track in summary.get('tracks') or []))
-    unfitted = [name for name in traced if name not in lines]
-    if unfitted:
+    # A traced identity is the line's rank across the frame, which names one
+    # physical line only while the same set of lines is visible. A curved or
+    # partly-occluded object drops lines and shifts every rank after them, so
+    # rank-N names a different physical line and its position inverts through the
+    # wrong fit. Match each traced line to a calibration line by position
+    # instead; only when no position interpretation is in range - a target truly
+    # outside the fitted range, not a rank that moved - fall back to rank, so the
+    # refusals are still named line by line rather than left anonymous.
+    tracks = list(summary.get('tracks') or [])
+    limits = supported_range(calibration)
+    assignment = match_tracks_to_lines(tracks, lines, limits)
+    # Position matching is used only when it explains every traced line. If it
+    # leaves any line unmatched - a fan whose lines cross and reorder, or a
+    # traced line the calibration has no fit for - fall back to the tracer's
+    # rank identity, so a scene is never refused for a matching the geometry
+    # could not support; the rank path then names and refuses it as before.
+    matched_by_position = (assignment is not None
+                           and all(identity is not None
+                                   for _track, identity in assignment))
+    if not matched_by_position:
+        assignment = [(track, 'line-%s' % track.get('id')) for track in tracks]
+    unfitted = sorted(set('line-%s' % track.get('id') for track in tracks
+                          if 'line-%s' % track.get('id') not in lines))
+    if unfitted and not matched_by_position:
         problems.append('this scene traced %s, which the calibration has no fit '
                         'for (it was fitted on %s)'
                         % (', '.join(unfitted), ', '.join(sorted(lines))))
@@ -1032,48 +1180,75 @@ def reconstruct(summary, calibration, distance_mm=None):
     if problems:
         return {'status': 'refused', 'points': [], 'rejected': [],
                 'counts': {}, 'problems': problems}
-    limits = supported_range(calibration)
+    source = str(summary.get('recording') or summary.get('source') or '?')
     points, rejected = [], []
-    for identity, along, across, source in traced_positions(summary):
+    for track, identity in assignment:
         fit = lines.get(identity)
-        if fit is None:
-            rejected.append({'identity': identity, 'along': along,
-                             'across': across, 'reason': 'unknown-line'})
-            continue
-        depth, reason = depth_at(fit, along, across, limits)
-        if depth is None:
-            rejected.append({'identity': identity, 'along': along,
-                             'across': across, 'reason': reason})
-            continue
-        support = fit.get('along_support')
-        point = {
-            'identity': identity,
-            'along': along,
-            'across': across,
-            'row': along if axis == 'vertical' else across,
-            'column': across if axis == 'vertical' else along,
-            'depth_mm': depth,
-            'within_row_support': (not support) or bool(
-                support[0] <= along <= support[1]),
-            'source': source,
-        }
-        if intrinsics:
-            x, y, z = to_xyz(intrinsics, axis, along, across, depth)
-            point.update({'x_mm': x, 'y_mm': y, 'z_mm': z})
-        if distance_mm is not None:
-            point['distance_error_mm'] = depth - float(distance_mm)
-        points.append(point)
+        for along, across in track.get('rows') or []:
+            if not _finite(float(along), float(across)):
+                continue
+            along, across = float(along), float(across)
+            if fit is None:
+                rejected.append({'identity': identity, 'along': along,
+                                 'across': across, 'reason': 'unknown-line'})
+                continue
+            depth, reason = depth_at(fit, along, across, limits)
+            if depth is None:
+                rejected.append({'identity': identity, 'along': along,
+                                 'across': across, 'reason': reason})
+                continue
+            support = fit.get('along_support')
+            point = {
+                'identity': identity,
+                'along': along,
+                'across': across,
+                'row': along if axis == 'vertical' else across,
+                'column': across if axis == 'vertical' else along,
+                'depth_mm': depth,
+                'within_row_support': (not support) or bool(
+                    support[0] <= along <= support[1]),
+                'source': source,
+            }
+            if intrinsics:
+                x, y, z = to_xyz(intrinsics, axis, along, across, depth)
+                point.update({'x_mm': x, 'y_mm': y, 'z_mm': z})
+            if distance_mm is not None:
+                point['distance_error_mm'] = depth - float(distance_mm)
+            points.append(point)
     counts = count_rejections(rejected)
+    matched = sum(1 for _track, identity in assignment if identity is not None)
+    matching = {'traced': len(tracks), 'fitted': len(lines), 'matched': matched,
+                'by_position': matched_by_position}
     if not points and rejected:
         reasons = ', '.join('%d %s' % (n, reason)
                             for reason, n in sorted(counts.items()))
+        if matched_by_position:
+            detail = ('the traced lines were matched to the calibration by '
+                      'position (%d of %d matched), so this is not a rank that '
+                      'moved: every position inverted outside the supported '
+                      'range, and the target is outside the %d-%d mm the '
+                      'calibration was fitted for'
+                      % (matched, len(tracks), int(limits[0]), int(limits[1])))
+        else:
+            detail = ('this scene traced %d laser line%s and the calibration was '
+                      'fitted on %d; a line may have dropped out and shifted the '
+                      'ranks, or the target is outside the range the calibration '
+                      'was fitted for'
+                      % (len(tracks), '' if len(tracks) == 1 else 's', len(lines)))
         problems.append('no traced position came back inside the calibration\'s '
-                        'supported range (%s); a line may have dropped out and '
-                        'shifted the ranks, or the target is outside the range '
-                        'the calibration was fitted for' % reasons)
+                        'supported range (%s); %s' % (reasons, detail))
+    elif not points:
+        # Nothing was traced at all — no position to put through any line's fit.
+        # This is the one empty result the range message above cannot explain, so
+        # say what it is: the live view must not fall back to "no reason given"
+        # when there is a reason anyone could act on.
+        problems.append('no laser line was traced in this scene, so there was '
+                        'nothing to put through the calibration — is the '
+                        'projector on, aimed at the target, and bright enough '
+                        'at this exposure?')
     return {'status': 'reconstructed' if points else 'no-points',
             'points': points, 'rejected': rejected,
-            'counts': counts, 'problems': problems}
+            'counts': counts, 'problems': problems, 'matching': matching}
 
 
 

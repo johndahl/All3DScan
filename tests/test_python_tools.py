@@ -6597,25 +6597,60 @@ class PikaDepthTests(unittest.TestCase):
         self.assertTrue(any("no fit for" in problem
                             for problem in result["problems"]))
 
-    def test_a_scene_whose_ranks_are_shifted_by_a_dropped_line_reconstructs_nothing(self):
-        # The hazard accepting a subset must not open: a line drops out and every
+    def test_a_scene_whose_ranks_are_shifted_by_a_dropped_line_is_matched_by_position(self):
+        # The hazard the rank rule used to fall into: a line drops out and every
         # rank after it moves up, so rank-N names a different physical line. The
-        # guard lets the subset through, but the geometry refuses it - each
-        # shifted position read through the wrong line's fit inverts to a depth
-        # outside the supported range, so the scene comes back with no points
-        # rather than a cloud of wrong ones.
+        # old guard let the geometry refuse it - every shifted position read
+        # through the wrong line's fit inverted outside the supported range, and
+        # the scene came back with no points. Matching by position recovers it:
+        # the visible lines are matched to the calibration's line-1 and line-2 by
+        # where they sit, not by their moved numbers, and come back at the
+        # distance the tape said.
         calibration = self.depth.build_calibration(self.sweep())
         result = self.depth.reconstruct(
             self.dropped_capture("flat-250mm", 250.0, dropped=0),
             calibration, distance_mm=250.0)
+        self.assertEqual(result["status"], "reconstructed")
+        self.assertEqual(set(point["identity"] for point in result["points"]),
+                         {"line-1", "line-2"})
+        for point in result["points"]:
+            self.assertAlmostEqual(point["depth_mm"], 250.0, places=3)
+        self.assertTrue(result["matching"]["by_position"])
+        self.assertEqual(result["matching"]["matched"], 2)
+
+    def test_a_dropped_line_in_the_middle_or_at_the_right_is_matched_by_position(self):
+        # A line dropping out in the middle shifts the ranks of the lines after
+        # it; a line dropping out at the right shifts none, but the rank rule
+        # cannot tell which happened and mis-assigns both. Position matching
+        # recovers the right lines in either case, because it reads where each
+        # traced line sits against the calibration rather than its number.
+        calibration = self.depth.build_calibration(self.sweep())
+        for dropped, expected in ((1, {"line-0", "line-2"}),
+                                  (2, {"line-0", "line-1"})):
+            result = self.depth.reconstruct(
+                self.dropped_capture("flat-250mm", 250.0, dropped=dropped),
+                calibration, distance_mm=250.0)
+            self.assertEqual(result["status"], "reconstructed")
+            self.assertEqual(set(point["identity"] for point in result["points"]),
+                             expected)
+            for point in result["points"]:
+                self.assertAlmostEqual(point["depth_mm"], 250.0, places=3)
+
+    def test_a_scene_with_nothing_traced_says_so_rather_than_no_reason(self):
+        # The one empty result the range message above cannot explain: the tracer
+        # found no line at all, so there is no position to put through any fit and
+        # no rejection to count. It must still say what is wrong, or the live view
+        # falls back to "no reason given" — which no one can act on.
+        calibration = self.depth.build_calibration(self.sweep())
+        scene = self.capture("flat-250mm", 250.0)
+        scene["tracks"] = []
+        result = self.depth.reconstruct(scene, calibration, distance_mm=250.0)
         self.assertEqual(result["status"], "no-points")
         self.assertEqual(result["points"], [])
-        self.assertEqual(result["counts"].get("out-of-range"),
-                         2 * len(self.ROWS))
-        # The geometry refused it, and says so: the live view must not fall back
-        # to "no reason given" when there is a reason anyone could act on.
-        self.assertTrue(any("supported range" in problem
-                            for problem in result["problems"]))
+        self.assertEqual(result["rejected"], [])
+        self.assertTrue(any("no laser line was traced" in problem
+                            for problem in result["problems"]),
+                        "an empty trace was reported as having no reason")
 
     def test_a_holdout_within_the_tolerance_validates_the_calibration(self):
         # The holdout is a capture the fit was not shown, at a distance the sweep

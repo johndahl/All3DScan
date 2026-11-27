@@ -7,13 +7,14 @@
 //! tracing quality are different claims; replaying known summaries proves the
 //! former before the latter is wired to live buffers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
 use serde_json::Value;
 
 const RANGE_SLACK: f64 = 1.2;
+const MATCH_TOLERANCE_FRACTION: f64 = 0.5;
 const MODEL: &str =
     "across = A + B / distance_mm + sum_k c_k * ((along - along_centre) / along_scale) ** k";
 
@@ -260,6 +261,213 @@ pub fn traced_positions(summary: &Value) -> Vec<TracedPosition> {
     positions
 }
 
+/// The number in a `line-N` identity, or None if it is not one.
+fn identity_index(identity: &str) -> Option<i64> {
+    identity.rsplit('-').next()?.parse::<i64>().ok()
+}
+
+/// One `(along, across)` point standing for a traced line in matching. The
+/// tracer carries a `mid` and a `mid_along` for exactly this; a summary that
+/// predates them, or a synthetic one, is read from the middle of its rows.
+fn track_representative(track: &Value) -> Option<(f64, f64)> {
+    if let (Some(along), Some(across)) = (
+        track.get("mid_along").and_then(as_finite_f64),
+        track.get("mid").and_then(as_finite_f64),
+    ) {
+        return Some((along, across));
+    }
+    let rows = track.get("rows").and_then(Value::as_array)?;
+    let row = rows.get(rows.len() / 2)?.as_array()?;
+    let along = row.get(0).and_then(as_finite_f64)?;
+    let across = row.get(1).and_then(as_finite_f64)?;
+    Some((along, across))
+}
+
+/// The narrowest gap between neighbouring lines' asymptotes, over the rows every
+/// line was fitted across. Half of it is how far a traced line may sit from the
+/// calibration line it is matched to before it is more likely that line's
+/// neighbour: the lines are evenly spaced, so a match further than half the gap
+/// has crossed the midpoint between two lines.
+fn min_line_spacing(lines: &[&LineCalibration]) -> Option<f64> {
+    if lines.len() < 2 {
+        return None;
+    }
+    let supports: Vec<(f64, f64)> = lines.iter().filter_map(|line| line.along_support).collect();
+    if supports.is_empty() {
+        return None;
+    }
+    let low = supports.iter().map(|s| s.0).fold(f64::NEG_INFINITY, f64::max);
+    let high = supports.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+    if !(high > low) {
+        return None;
+    }
+    let mut narrowest: Option<f64> = None;
+    let steps = 40;
+    for step in 0..=steps {
+        let along = low + (high - low) * (step as f64) / (steps as f64);
+        let mut positions: Vec<f64> = lines.iter().map(|line| shape_at(line, along)).collect();
+        positions.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for index in 0..positions.len() - 1 {
+            let gap = positions[index + 1] - positions[index];
+            if narrowest.map_or(true, |narrow| gap < narrow) {
+                narrowest = Some(gap);
+            }
+        }
+    }
+    narrowest
+}
+
+/// Assign each traced line to a calibration line by position, not by rank.
+///
+/// A traced identity has been the line's rank across the frame, which names one
+/// physical line only while the same set of lines is visible. A curved or
+/// partly-occluded object drops lines, and every rank after a dropped line moves
+/// up, so rank-N names a different physical line and its position inverts through
+/// the wrong fit - which is what turns a curved scene into a wall of
+/// behind-asymptote refusals. This matches by position instead.
+///
+/// The lines keep their left-to-right order at any distance, and at a given
+/// distance every line sits a common offset (B/d) from its own asymptote, so an
+/// order-preserving walk with one global offset recovers which calibration line
+/// each traced line is, robust to lines that dropped out. The offset is what
+/// disambiguates a uniform one-line shift: evenly-spaced lines with near-equal B
+/// make shifting every match by one line almost indistinguishable by position
+/// alone, but the shift implies a depth (B / offset) outside the supported range,
+/// and only the true assignment puts it inside - so an anchor whose implied depth
+/// is out of range is rejected.
+///
+/// Returns the best anchor's `[(track id, identity or None)]`, or None when no
+/// anchor has an in-range interpretation. None means the target is genuinely
+/// outside the fitted range rather than a rank that moved, and the caller falls
+/// back to the tracer's rank identity so the refusals are still named.
+fn match_tracks_to_lines(
+    summary: &Value,
+    calibration: &PikaDepthCalibration,
+) -> Option<Vec<(i64, Option<String>)>> {
+    let mut ordered: Vec<&LineCalibration> = calibration.lines.values().collect();
+    ordered.sort_by(|a, b| {
+        let ka = identity_index(&a.identity).unwrap_or(0);
+        let kb = identity_index(&b.identity).unwrap_or(0);
+        ka.cmp(&kb).then_with(|| a.identity.cmp(&b.identity))
+    });
+    let mut representatives: Vec<(f64, f64, i64)> = Vec::new(); // across, along, id
+    for track in array(summary.get("tracks")) {
+        let has_rows = track
+            .get("rows")
+            .and_then(Value::as_array)
+            .map_or(false, |rows| !rows.is_empty());
+        if !has_rows {
+            continue;
+        }
+        let Some(id) = track.get("id").and_then(as_finite_f64) else {
+            continue;
+        };
+        if let Some((along, across)) = track_representative(track) {
+            representatives.push((across, along, id as i64));
+        }
+    }
+    if ordered.len() < 2 || representatives.is_empty() {
+        return None;
+    }
+    let narrowest = min_line_spacing(&ordered)?;
+    if !(narrowest > 0.0) {
+        return None;
+    }
+    let tolerance = narrowest * MATCH_TOLERANCE_FRACTION;
+    representatives.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut best: Option<(usize, f64, Vec<(i64, Option<String>)>)> = None;
+    for anchor in 0..ordered.len() {
+        let (first_across, first_along, _) = representatives[0];
+        let offset = first_across - shape_at(ordered[anchor], first_along);
+        if !offset.is_finite() || offset == 0.0 {
+            continue;
+        }
+        let mut index = anchor;
+        let mut assignment: Vec<(i64, Option<String>)> = Vec::new();
+        let mut residual = 0.0;
+        let mut implied: Vec<f64> = Vec::new();
+        for &(across, along, id) in &representatives {
+            while index < ordered.len()
+                && shape_at(ordered[index], along) + offset < across - tolerance
+            {
+                index += 1;
+            }
+            if index < ordered.len()
+                && (shape_at(ordered[index], along) + offset - across).abs() <= tolerance
+            {
+                assignment.push((id, Some(ordered[index].identity.clone())));
+                residual += (shape_at(ordered[index], along) + offset - across).abs();
+                implied.push(ordered[index].coefficients[1] / offset);
+                index += 1;
+            } else {
+                assignment.push((id, None));
+            }
+        }
+        if implied.is_empty() {
+            continue;
+        }
+        implied.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median = implied[implied.len() / 2];
+        let (low, high) = calibration.supported_range_mm;
+        if !(low <= median && median <= high) {
+            continue;
+        }
+        let matched = assignment.iter().filter(|(_, id)| id.is_some()).count();
+        let candidate = (matched, -residual, assignment);
+        let better = match &best {
+            None => true,
+            Some(current) => (candidate.0, candidate.1) > (current.0, current.1),
+        };
+        if better {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, assignment)| assignment)
+}
+
+/// `traced_positions`, but each track's positions carry the identity it was
+/// matched to rather than its rank. Tracks absent from `identity_of` keep their
+/// rank identity, so a fallback assignment is just an empty map.
+fn traced_positions_with(
+    summary: &Value,
+    identity_of: &HashMap<i64, String>,
+) -> Vec<TracedPosition> {
+    let source = summary
+        .get("recording")
+        .or_else(|| summary.get("source"))
+        .and_then(Value::as_str)
+        .unwrap_or("?")
+        .to_owned();
+    let mut positions = Vec::new();
+    for track in array(summary.get("tracks")) {
+        let Some(id) = track.get("id").and_then(as_finite_f64) else {
+            continue;
+        };
+        let identity = identity_of
+            .get(&(id as i64))
+            .cloned()
+            .unwrap_or_else(|| format!("line-{}", id as i64));
+        for position in array(track.get("rows")) {
+            let row = position.as_array();
+            let (Some(along), Some(across)) = (
+                row.map(Vec::as_slice)
+                    .and_then(<[Value]>::first)
+                    .and_then(as_finite_f64),
+                row.as_ref().and_then(|v| v.get(1)).and_then(as_finite_f64),
+            ) else {
+                continue;
+            };
+            positions.push(TracedPosition {
+                identity: identity.clone(),
+                along,
+                across,
+                source: source.clone(),
+            });
+        }
+    }
+    positions
+}
+
 pub fn reconstruct(summary: &Value, calibration: &PikaDepthCalibration) -> ReconstructionResult {
     let mut problems = Vec::new();
     let axis = summary
@@ -275,26 +483,47 @@ pub fn reconstruct(summary: &Value, calibration: &PikaDepthCalibration) -> Recon
         problems.push(format!("this scene was taken at different device settings than the calibration ({} against {})", signature.as_deref().unwrap_or("unreadable"), calibration.settings_signature.as_deref().unwrap_or("unreadable")));
     }
 
-    let traced: BTreeSet<String> = array(summary.get("tracks"))
-        .filter_map(|track| {
-            track
-                .get("id")
-                .and_then(as_finite_f64)
-                .map(|id| format!("line-{}", id as i64))
-        })
-        .collect();
-    // A scene that sees only some of the calibration's lines - a card angled or
-    // partly out of frame - is accepted: the lines it sees are reconstructed and
-    // the rest are absent. Only a traced line the calibration has no fit for is
-    // refused. A dropped line that shifted every rank after it is caught by the
-    // geometry, not here: a position read through the wrong line's fit inverts
-    // outside the supported range and comes back rejected, not as a wrong point.
-    let unfitted: BTreeSet<String> = traced
-        .into_iter()
-        .filter(|name| !calibration.lines.contains_key(name))
-        .collect();
-    if !unfitted.is_empty() {
-        problems.push(format!("this scene traced {}, which the calibration has no fit for (it was fitted on {})", joined(&unfitted), joined(&calibration.lines.keys().cloned().collect())));
+    // Match each traced line to a calibration line by position, not by rank. A
+    // scene that sees only some of the calibration's lines - a card angled or
+    // partly out of frame, or a curved object occluding all but a few lines - is
+    // accepted: the lines it sees are reconstructed and the rest are absent.
+    // Position matching is used only when it explains every traced line; if any
+    // line cannot be placed (crossing or reordered lines, or a target genuinely
+    // outside the fitted range), fall back to the tracer's rank identity so the
+    // refusals are still named rather than silently relabelled.
+    let assignment = match_tracks_to_lines(summary, calibration);
+    let matched_by_position = assignment
+        .as_ref()
+        .map_or(false, |a| !a.is_empty() && a.iter().all(|(_, identity)| identity.is_some()));
+    let identity_of: HashMap<i64, String> = if matched_by_position {
+        assignment
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, identity)| identity.clone().map(|name| (*id, name)))
+            .collect()
+    } else {
+        array(summary.get("tracks"))
+            .filter_map(|track| {
+                track
+                    .get("id")
+                    .and_then(as_finite_f64)
+                    .map(|id| (id as i64, format!("line-{}", id as i64)))
+            })
+            .collect()
+    };
+    // Only the rank fallback can name a line the calibration has no fit for: a
+    // position match has already placed every traced line on a fitted line, so
+    // there is nothing unfitted to refuse.
+    if !matched_by_position {
+        let traced: BTreeSet<String> = identity_of.values().cloned().collect();
+        let unfitted: BTreeSet<String> = traced
+            .into_iter()
+            .filter(|name| !calibration.lines.contains_key(name))
+            .collect();
+        if !unfitted.is_empty() {
+            problems.push(format!("this scene traced {}, which the calibration has no fit for (it was fitted on {})", joined(&unfitted), joined(&calibration.lines.keys().cloned().collect())));
+        }
     }
 
     if let Some(intrinsics) = &calibration.intrinsics {
@@ -326,7 +555,7 @@ pub fn reconstruct(summary: &Value, calibration: &PikaDepthCalibration) -> Recon
 
     let mut points = Vec::new();
     let mut rejected = Vec::new();
-    for position in traced_positions(summary) {
+    for position in traced_positions_with(summary, &identity_of) {
         let Some(line) = calibration.lines.get(&position.identity) else {
             rejected.push(RejectedPosition {
                 identity: position.identity,
@@ -813,6 +1042,35 @@ mod tests {
             depth_at(&line, 0.0, 100.0, (200.0, 300.0)),
             Err("out-of-range".into())
         );
+    }
+
+    #[test]
+    fn reconstructs_a_dropped_line_that_shifted_the_ranks() {
+        // A line that drops out of the trace shifts every rank after it, so the
+        // tracer's rank identity names the wrong physical line and the position
+        // inverts through the wrong fit. Position matching recovers the true
+        // identities and the scene reconstructs instead of refusing.
+        let calibration =
+            load_calibration("../captures/m4/depth_calibration_geometry.json").unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("captures/m4/flat-250mm/scene.json");
+        let mut summary: Value = serde_json::from_str(&fs::read_to_string(root).unwrap()).unwrap();
+        summary["tracks"].as_array_mut().unwrap().remove(0);
+        let result = reconstruct(&summary, &calibration);
+        assert_eq!(result.status, "reconstructed");
+        assert!(!result.points.is_empty());
+        assert!(
+            !result
+                .problems
+                .iter()
+                .any(|problem| problem.contains("no fit for"))
+        );
+        let identities: BTreeSet<String> =
+            result.points.iter().map(|point| point.identity.clone()).collect();
+        let expected: BTreeSet<String> = (1..=6).map(|index| format!("line-{index}")).collect();
+        assert_eq!(identities, expected);
     }
 
     #[test]

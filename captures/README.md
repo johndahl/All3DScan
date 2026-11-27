@@ -85,6 +85,23 @@ Both are inside the tolerance. Neither says anything about the millimetres
 *across* the target, which have never been measured — that is the one reading
 still outstanding, and `--lateral-span-mm` is what scores it.
 
+**Distance reference plane.** Every distance in this sweep — and every depth the
+calibration reports — is measured from the front surface of the lens, not from
+the casing or the camera's optical centre. A spot-check on 2026-11-27 confirms
+it: a flat wall held 180 mm off the lens face reconstructed at 182.3 mm median
+across all seven lines (one plane, rms 0.18 mm), i.e. **+2.3 mm**, inside the
+2.5 mm the holdout was scored to. Measure from any other plane and the
+calibration reads that offset straight through, so a target believed to be at
+250 mm but actually at 180 mm off the lens reads ~182 mm, not ~250 mm.
+
+At 180 mm the target sits on the near edge of the calibration's supported range
+(180–320 mm: the fitted 200–300 mm widened by `RANGE_SLACK`), so a large share
+of traced positions land just below 180 mm and are rejected as `out-of-range`
+(807 of 1081 here); only the central band reconstructs. That is the near-edge
+limit, not a fault — the 150 mm placements that would have pushed the fitted
+range down were refused (a line dropped out at column ≈448), so 200 mm is the
+lowest fitted distance and 180 mm the lowest the fit will answer for.
+
 `flat-250mm/depth/` is a reconstruction output, not evidence: `depth_report.json`,
 `sparse_depth.csv` and `sparse_depth.ply` from one `pika_depth.py --reconstruct`
 run against the calibration beside it.

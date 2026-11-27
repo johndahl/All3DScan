@@ -1976,14 +1976,25 @@ class MainWindow(QMainWindow):
         """A reconstruction came back. If it is for the stream still showing,
         it replaces the live cloud; a result for one that has moved on or
         stopped is dropped. The camera is framed on the first cloud and left
-        where the user put it after, so a reconstruction does not spin the view."""
+        where the user put it after, so a reconstruction does not spin the view.
+
+        The warning, the point count and the geometry on screen all describe
+        this one result. An empty result therefore takes the previous cloud
+        down as well as putting the reason up: a stale cloud sitting under a
+        "nothing reconstructed" warning is the contradiction that reads as a
+        bug. And a cloud that did come back takes down whatever warning an
+        earlier empty result left there, carrying the preview's own scale
+        caveat in its place."""
         self._live_recon_busy = False
         if token != self._live_token or not self._live_recon_active:
             return
         cloud = preview.get("cloud")
         if cloud is None:
             warning = preview.get("warning") or "Nothing reconstructed."
+            self._live_cloud = None
+            self.viewport.clear_cloud("Nothing reconstructed")
             self.viewport.show_warning(warning)
+            self._points.setText("Points: 0")
             self.camera_panel.show_pika_live(warning)
             return
         points, colors, normals, _fit = cloud
@@ -1991,10 +2002,24 @@ class MainWindow(QMainWindow):
         self._live_observations = (preview.get("summary") or {}).get("observations", 0)
         self.viewport.show_cloud(points, colors, normals, frame=not self._live_framed)
         self._live_framed = True
+        # A cloud replaces the warning an earlier empty result left up: the
+        # banner and the points on screen have to describe the same result.
+        self.viewport.show_warning(preview.get("warning") or "")
         self._points.setText(f"Points: {len(points):,}")
-        self.camera_panel.show_pika_live(
-            f"{len(points):,} points from {self._live_observations} periods "
-            f"in {seconds:.2f}s")
+        status = (f"{len(points):,} points from {self._live_observations} periods "
+                  f"in {seconds:.2f}s")
+        # A thin cloud is not the same as a complete one. When most traced
+        # positions fell outside the calibrated range the patch on screen is
+        # only the sliver that inverted inside it — say so, so a couple of
+        # surviving lines is not mistaken for the whole wall, and the user
+        # knows to move back toward the distance the calibration was fitted for.
+        result = preview.get("result") or {}
+        out_of_range = (result.get("counts") or {}).get("out-of-range", 0)
+        if out_of_range > len(points):
+            status += (f" — {out_of_range:,} positions fell outside the "
+                       f"calibrated range: move the target back toward the "
+                       f"distance this calibration was fitted for")
+        self.camera_panel.show_pika_live(status)
 
     def _on_live_recon_failed(self, token, reason: str) -> None:
         """The worker could not run the reconstruction at all — a period of the

@@ -2926,3 +2926,43 @@ with Rust engine's interchange module).
 2 new synthetic tests validate the geometry (disparity = fx*B/Z recovered
 to within 10 mm at 500 mm reference). Full suite: **383 tests, OK (skipped=2)**.
 
+---
+
+## Live-reconstruction UI state machine — fixed (2026-11-27)
+
+The live view could show a cloud and a "Nothing reconstructed: no reason given"
+warning at the same time, and a point count that contradicted both. Cause:
+`_on_live_reconstructed` in `gui_python/app.py` was asymmetric — an empty result
+raised the warning but left the previous cloud up, and a successful result drew a
+cloud but never took the earlier warning down. The banner, the point count and the
+geometry on screen now all describe the same result: an empty result clears the
+cloud (`clear_cloud`, `Points: 0`) as well as raising the reason; a cloud replaces
+whatever warning an earlier empty result left, carrying the preview's own scale
+caveat in its place.
+
+The "two thin columns" the user saw is **near-edge rejection, not a coordinate or
+rendering bug**. Probed on `captures/m4` (placements 150/200/250/300 mm,
+`supported_range_mm = [180, 320]`): at 200/250/300 mm the scene reconstructs to a
+filled ~7-line patch (~230 pts/line) with depth matching the tape to ~1–2 mm; at
+150 mm every position is rejected `out-of-range` (below the 180 mm floor). A thin
+patch is the sliver that inverts inside the range, not a wrong coordinate. Geometry
+and line identity are therefore correct; the range was not widened to fake points.
+
+Closed the one diagnostic gap the range message could not explain: when **nothing
+was traced at all** (`points=[]` and `rejected=[]`), `pika_depth.reconstruct` now
+says "no laser line was traced … is the projector on, aimed, bright enough?"
+instead of falling through to "no reason given". And a thin-but-nonempty cloud now
+appends "N positions fell outside the calibrated range: move the target back…" to
+the live status line when out-of-range rejections outnumber survivors.
+
+Verified end-to-end: the live app shows a cloud with only the scale caveat and no
+contradiction; the 150 mm capture comes back `no-points` with the actionable range
+message (1397 out-of-range, 31 row-untraced), not "no reason given".
+
+Tests: `PikaLiveReconstructionTests` (4) in `gui_python/tests/test_app.py` —
+empty→success clears the warning, success→empty clears the cloud, a stopped-stream
+result is dropped, a thin cloud reports its rejections; the first two fail against
+the old handler. `PikaDepthTests.test_a_scene_with_nothing_traced_says_so_rather_than_no_reason`
+in `tests/test_python_tools.py`. Suites: **test_app 205 OK**, **test_python_tools
+385 OK (skipped=2)**.
+

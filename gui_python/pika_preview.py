@@ -118,16 +118,32 @@ def _overlay_from_summary(directory: str | Path, summary: dict) -> tuple:
     }
 
 
-def _warning(calibration: dict | None, problems: list[str], have_cloud: bool) -> str:
+def _warning(calibration: dict | None, problems: list[str], have_cloud: bool,
+             matching: dict | None = None) -> str:
     """What the window says over this preview while it is on screen.
 
     A cloud that was built carries the scale caveat whatever else went wrong
     with the run. A cloud that was not built carries the reason it was not: a
     warning about the scale of nothing is not a warning anyone can act on.
+
+    `matching`, when a cloud was built, says how the traced lines were matched
+    to the calibration: by position (robust to a line dropping out and shifting
+    the ranks after it) or by rank (the tracer's left-to-right numbering, sound
+    only while the same set of lines is visible). It is the difference between a
+    cloud that survived a curved or partly-occluded object and one that only
+    worked because every line happened to be there.
     """
     if not have_cloud:
         return "Nothing reconstructed: " + ("; ".join(problems) or "no reason given")
     warning = PREVIEW_WARNING
+    if matching:
+        fitted = matching.get("fitted")
+        matched = matching.get("matched")
+        traced = matching.get("traced")
+        if matching.get("by_position"):
+            warning += f" Matched {matched} of {fitted} lines by position."
+        else:
+            warning += f" Matched {traced} of {fitted} lines by rank."
     if calibration:
         status = calibration.get("status") or "unknown"
         if status != "validated":
@@ -218,7 +234,8 @@ def preview_for_directory(directory: str | Path,
         "overlay_info": overlay_info,
         "problems": problems,
         "warning": _warning(calibration, problems,
-                            cloud is not None and len(cloud[0]) > 0),
+                            cloud is not None and len(cloud[0]) > 0,
+                            (result or {}).get("matching")),
         "properties": properties,
     }
 
@@ -308,5 +325,6 @@ def preview_for_periods(periods, calibration_path, *, illumination=None,
         "cloud": cloud,
         "problems": problems,
         "warning": _warning(calibration, problems,
-                            cloud is not None and len(cloud[0]) > 0),
+                            cloud is not None and len(cloud[0]) > 0,
+                            (result or {}).get("matching")),
     }

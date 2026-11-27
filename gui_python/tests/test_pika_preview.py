@@ -177,6 +177,20 @@ class LiveReconstructionTests(CaptureFixture):
         self.assertEqual(len({tuple(int(v) for v in row) for row in colors}), 3,
                          "the three traced lines did not come back as three")
 
+    def test_the_warning_says_how_the_lines_were_matched(self):
+        # The status line names the matching, so a cloud that survived a curved
+        # or partly-occluded object (matched by position) reads differently from
+        # one that only worked because every line happened to be there (by rank).
+        placement = write_capture(self.root)
+        calibration = pp.find_calibration(placement)
+        out = pp.preview_for_periods(self._periods(), calibration,
+                                     illumination=ILLUMINATION)
+        self.assertEqual(out["status"], "preview")
+        matching = out["result"]["matching"]
+        self.assertTrue(matching["by_position"])
+        self.assertIn("Matched %d of %d lines by position"
+                      % (matching["matched"], matching["fitted"]), out["warning"])
+
     def test_a_device_read_back_reaches_the_calibration_signature(self):
         # The GUI builds the live illumination dict from what the device reports
         # back — a list of (property, value) pairs — not from what it asked for.
