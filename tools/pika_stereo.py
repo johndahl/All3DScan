@@ -844,6 +844,12 @@ def main():
                     help='Also save PLY after stereo reconstruction')
     ap.add_argument('--pattern-analysis', metavar='CAPTURE_DIR',
                     help='Analyze speckle pattern stability in a capture and exit')
+    ap.add_argument('--self-calibrate', nargs=2, metavar=('REF_DIR', 'SCENE_DIR'),
+                    help='Structured-light self-calibration: reference capture + scene capture')
+    ap.add_argument('--z-ref', type=float, default=300.0,
+                    help='Distance to reference plane in mm (for --self-calibrate)')
+    ap.add_argument('--pcapng', metavar='PCAPNG',
+                    help='Param-store pcapng for calibration (for --self-calibrate)')
     args = ap.parse_args()
 
     # Calibration export mode
@@ -872,6 +878,59 @@ def main():
     # Pattern analysis mode
     if args.pattern_analysis:
         analyze_pattern(args.pattern_analysis)
+        return
+
+    # Self-calibration mode (structured light)
+    if args.self_calibrate:
+        ref_dir, scene_dir = args.self_calibrate
+        # Load calibration
+        if args.pcapng:
+            from pika_param_store import pages_from_capture
+            pages = pages_from_capture(args.pcapng)
+            cal = calibration_from_param_store(pages)
+        elif args.cal:
+            with open(args.cal) as f:
+                cal = StereoCalibration.from_dict(json.load(f))
+        else:
+            ap.error('--self-calibrate requires --pcapng or --cal for calibration')
+        print(f'Calibration: baseline={cal.baseline_mm:.1f}mm, fx_l={cal.fx_l:.0f}')
+        # Build reference from flat-surface capture
+        print(f'Building reference from: {ref_dir} (z_ref={args.z_ref}mm)')
+        reference = pattern_reference_from_plane(ref_dir, cal, z_ref_mm=args.z_ref)
+        print(f'  {reference["n_points"]} reference points')
+        # Load scene pattern
+        import os as _os
+        manifest_path = _os.path.join(scene_dir, 'manifest.json')
+        with open(manifest_path) as f:
+            manifest = json.load(f)
+        nf = manifest['negotiated']
+        fw, fh, fb = nf['width'], nf['height'], nf['frame_bytes']
+        raw = np.fromfile(_os.path.join(scene_dir, 'frames.raw'), dtype=np.uint8)
+        nframes = len(raw) // fb
+        frames = raw[:nframes * fb].reshape(nframes, fb)
+        maxes = frames.max(axis=1)
+        ambient_idx = [i for i in range(nframes) if maxes[i] < 50]
+        pattern_idx = [i for i in range(nframes) if maxes[i] >= 50]
+        n_pairs = min(len(ambient_idx), len(pattern_idx))
+        contribs = []
+        for i in range(n_pairs):
+            amb = frames[ambient_idx[i]].reshape(fh, fw).astype(np.float32)
+            pat = frames[pattern_idx[i]].reshape(fh, fw).astype(np.float32)
+            contribs.append(pat - amb)
+        scene_pattern = np.mean(contribs, axis=0)
+        # Compute depth
+        print(f'Computing depth from scene: {scene_dir}')
+        depth = depth_from_pattern_reference(scene_pattern, reference, cal)
+        valid = ~np.isnan(depth)
+        print(f'  {valid.sum()} valid depth pixels')
+        if valid.sum() > 0:
+            print(f'  median={np.median(depth[valid]):.1f}mm std={np.std(depth[valid]):.1f}mm')
+        np.save(args.out, depth)
+        print(f'Saved depth to {args.out}')
+        if args.save_ply:
+            _, xyz = triangulate(depth, cal)
+            n = save_point_cloud_ply(xyz, args.ply_out, confidence=valid)
+            print(f'Wrote {n} points to {args.ply_out}')
         return
 
     # Stereo reconstruction mode (requires --left, --right, --cal)
