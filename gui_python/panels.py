@@ -213,6 +213,8 @@ class CameraPanel(QWidget):
     pika_preset_changed = pyqtSignal(str)  # an illumination preset to drive
     pika_dark_requested = pyqtSignal()  # put the emitters out
     pika_exposure_changed = pyqtSignal(int)  # the infrared exposure, 10..3000
+    pika_calibration_requested = pyqtSignal()  # choose a depth calibration to reconstruct with
+    pika_live_toggled = pyqtSignal(bool)  # reconstruct the arriving periods into a cloud
 
     def __init__(self) -> None:
         super().__init__()
@@ -300,12 +302,34 @@ class CameraPanel(QWidget):
             lambda value: self._syncing or self.pika_exposure_changed.emit(value)))
         self.pika_status = hint("The projector has not been read back yet.")
         self.pika_alternation = hint("")
+        # Live 3D: reconstruct the arriving frame periods through a calibration,
+        # the same tracing and calibration the offline preview runs. It is
+        # experimental and provisional — the lateral scale is unverified — so it
+        # is offered only while a Pika is open and a calibration is chosen.
+        self.pika_calibration = QPushButton("Load calibration…")
+        self.pika_calibration.setToolTip(
+            "Choose the depth_calibration.json to reconstruct live frames with.\n"
+            "One kept beside the captures is offered automatically when a Pika opens.")
+        self.pika_calibration.clicked.connect(self.pika_calibration_requested)
+        self.pika_live = QPushButton("Reconstruct live 3D")
+        self.pika_live.setCheckable(True)
+        self.pika_live.setEnabled(False)
+        self.pika_live.setToolTip(
+            "Reconstruct the frame periods as they arrive, through the calibration, into a "
+            "3D cloud.\nExperimental: the metric scale is unverified, and only periods whose "
+            "lit and ambient halves are known are used.\nTurning it off keeps the last cloud "
+            "as an ordinary model.")
+        self.pika_live.toggled.connect(self.pika_live_toggled)
+        self.pika_live_status = hint("")
         form.addRow("Projector", self.pika_preset)
         form.addRow(self.pika_dark)
         form.addRow(self.pika_difference)
         form.addRow("IR exposure", pika_exposure_row)
         form.addRow(self.pika_status)
         form.addRow(self.pika_alternation)
+        form.addRow(self.pika_calibration)
+        form.addRow(self.pika_live)
+        form.addRow(self.pika_live_status)
 
         self.depth_view = VideoPreview("Depth camera")
         self.rgb_view = ArPreview("RGB camera")
@@ -408,9 +432,39 @@ class CameraPanel(QWidget):
 
     def clear_pika(self) -> None:
         """The Pika is not in use: its readouts go back to waiting. The preset
-        list stays, being the engine's rather than the unit's."""
+        list stays, being the engine's rather than the unit's. Live 3D goes off
+        with it — there is no stream to reconstruct — without the toggle's
+        signal firing, so the app keeps the last cloud itself if it wants to."""
         self.pika_status.setText("The projector has not been read back yet.")
         self.pika_alternation.setText("")
+        was = self.pika_live.blockSignals(True)
+        self.pika_live.setChecked(False)
+        self.pika_live.blockSignals(was)
+        self.pika_live.setEnabled(False)
+        self.pika_live_status.setText("")
+
+    def set_pika_calibration(self, path: str | None, status: str = "") -> None:
+        """Shows which calibration live 3D would reconstruct with, and lets the
+        toggle be used once there is one. Sends nothing to the scanner."""
+        if path:
+            name = path.rsplit("/", 1)[-1]
+            self.pika_calibration.setText("Change calibration…")
+            self.pika_live.setEnabled(self._pika)
+            if not self.pika_live_status.text():
+                self.pika_live_status.setText(
+                    f"Calibration {name}" + (f" ({status})" if status else ""))
+        else:
+            self.pika_calibration.setText("Load calibration…")
+            self.pika_live.setEnabled(False)
+            was = self.pika_live.blockSignals(True)
+            self.pika_live.setChecked(False)
+            self.pika_live.blockSignals(was)
+            self.pika_live_status.setText("No calibration loaded — live 3D is off.")
+
+    def show_pika_live(self, text: str) -> None:
+        """Says how the live reconstruction is going: how many periods it has,
+        how many points came back, or why nothing did. Sends nothing."""
+        self.pika_live_status.setText(text)
 
     def show_pika_feeds(self, left, right) -> None:
         """The two buffers of what the depth camera is sending, in the order they

@@ -16,6 +16,7 @@ to STEP (rea_engine.py):
 """
 
 import argparse
+import json
 import math
 import shutil
 import sys
@@ -77,6 +78,10 @@ from theme_dialog import CustomThemeDialog
 from panels import CameraPanel, ModelPanel, ScanModel, ScanPanel, ScanState, Viewport, tint
 from viewport3d import image_pixels
 from widgets import RibbonGroup
+
+#: The repository root, so a calibration kept beside the captures can be offered
+#: to a live Pika without the user hunting for it.
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def for_display(cloud: tuple) -> tuple:
@@ -579,6 +584,35 @@ class SimplifyWorker(QObject):
                           time.perf_counter() - start)
 
 
+class LiveReconstructWorker(QObject):
+    """Reconstructs a live stream of Pika periods on the thread it is moved to.
+
+    Tracing the lines and putting them through a calibration is the same work
+    the offline preview does, and it is not quick enough to run on the GUI
+    thread while frames are arriving: it would stall the feeds. So the window
+    hands a snapshot of the periods it has paired to this worker and keeps
+    showing frames while it works. It is pure Python and numpy, so unlike the
+    Rust workers it does not release the GIL — which is why the window keeps at
+    most one job in flight and offers the next only when this one is back."""
+
+    # The token the job was sent with, the preview dict, and how long it took.
+    reconstructed = pyqtSignal(object, object, float)
+    failed = pyqtSignal(object, str)  # the token, and what went wrong
+
+    @pyqtSlot(object, object, object, object, object)
+    def reconstruct(self, token, periods, calibration_path, illumination,
+                    distance_mm) -> None:
+        start = time.perf_counter()
+        try:
+            preview = pika_preview.preview_for_periods(
+                periods, calibration_path, illumination=illumination,
+                distance_mm=distance_mm, label="live")
+        except BaseException as exc:  # as in ScanWorker.capture()
+            self.failed.emit(token, describe(exc))
+            return
+        self.reconstructed.emit(token, preview, time.perf_counter() - start)
+
+
 class FusionWorker(QObject):
     """Builds one cloud out of a scan's frames, on the thread it is moved to.
 
@@ -678,6 +712,8 @@ class MainWindow(QMainWindow):
     control_requested = pyqtSignal(str, tuple)  # a scanner method and its arguments
     fit_requested = pyqtSignal(object)  # FitJob
     simplify_requested = pyqtSignal(object)  # SimplifyJob
+    live_reconstruct_requested = pyqtSignal(
+        object, object, object, object, object)  # token, periods, calibration, illumination, distance
     #: A level difference (in camera counts) big enough to say which of a Pika
     #: period's two buffers is the darker one. Below this, the app keeps the
     #: order it last had rather than letting sensor noise swap the panes.
@@ -702,6 +738,19 @@ class MainWindow(QMainWindow):
     #: inside a fifth of a second instead of having to outvote everything it has
     #: seen since the unit was opened.
     PIKA_SLOT_VOTE_WINDOW = 30
+
+    #: Periods kept for one live reconstruction. More periods trace more of the
+    #: lines, but tracing is pure Python and costs the UI thread nothing only
+    #: because it runs on its own worker — so the window is kept short and the
+    #: next reconstruction waits for this one.
+    LIVE_PERIOD_WINDOW = 16
+    #: Periods that must be paired before the first reconstruction is worth
+    #: starting: fewer than this rarely traces every line the calibration needs.
+    LIVE_RECON_MIN_PERIODS = 4
+    #: Seconds between reconstructions, so the feeds keep their frame rate while
+    #: the worker traces. A period that arrives during a reconstruction is kept
+    #: for the next one rather than queued behind it.
+    LIVE_RECON_GAP_S = 0.8
 
     TARGET_FPS = 30
     # Between scans the cameras stay live, so the scanner can be aimed and
@@ -867,6 +916,19 @@ class MainWindow(QMainWindow):
         # and the panes follow the slot and not the arrival order.
         self._pika_slot_votes: deque[int] = deque(
             maxlen=self.PIKA_SLOT_VOTE_WINDOW)
+        # Live 3D reconstruction: the periods paired since it was switched on,
+        # whether a reconstruction is in flight, the token of the newest one (so
+        # a result for a stream that has moved on is dropped), the calibration to
+        # reconstruct with, and the last cloud kept for "stop / keep frame".
+        self._live_recon_active = False
+        self._live_recon_busy = False
+        self._live_periods: deque = deque(maxlen=self.LIVE_PERIOD_WINDOW)
+        self._last_live_recon = 0.0
+        self._live_token = 0
+        self._live_calibration: Path | None = None
+        self._live_cloud = None  # the last cloud the worker returned
+        self._live_observations = 0
+        self._live_framed = False  # has the camera been framed on a live cloud yet
         self._connecting = False  # an open is on its way to the worker
         self._reconnects = 0  # tries since the scanner was lost
         self._present_ticks = 0  # consecutive looks that found a POP 4
@@ -898,6 +960,19 @@ class MainWindow(QMainWindow):
         self._worker.exposure_tuned.connect(self._on_exposure_tuned)
         self.tune_exposure_requested.connect(self._worker.tune_exposure)
         self._thread.start()
+
+        # Live 3D runs on its own thread, apart from the capture thread: a
+        # reconstruction must not hold up the next frame, and a frame must not
+        # be dropped because a trace is running. One job at a time, guarded by
+        # _live_recon_busy on this thread.
+        self._live_thread = QThread(self)
+        self._live_worker = LiveReconstructWorker()
+        self._live_worker.moveToThread(self._live_thread)
+        self._live_thread.finished.connect(self._live_worker.deleteLater)
+        self.live_reconstruct_requested.connect(self._live_worker.reconstruct)
+        self._live_worker.reconstructed.connect(self._on_live_reconstructed)
+        self._live_worker.failed.connect(self._on_live_recon_failed)
+        self._live_thread.start()
 
         self._fitting = False
         self._fusing = False  # a frame is with the fusion worker
@@ -976,6 +1051,8 @@ class MainWindow(QMainWindow):
         camera.pika_dark_requested.connect(self._on_pika_dark)
         camera.pika_exposure_changed.connect(self._on_pika_exposure)
         camera.pika_difference.toggled.connect(self._on_pika_difference)
+        camera.pika_calibration_requested.connect(self._on_pika_calibration)
+        camera.pika_live_toggled.connect(self._on_pika_live_toggled)
         self._on_preset(panel.preset)
         self._show_connection(False)
 
@@ -1480,6 +1557,7 @@ class MainWindow(QMainWindow):
         self._pika_state = period
         self.camera_panel.show_pika_alternation(period)
         self._note_arrival()
+        self._offer_live_reconstruct(shot)
         self._keep_previewing()
 
     def _show_pika_feeds(self) -> None:
@@ -1727,6 +1805,167 @@ class MainWindow(QMainWindow):
         the period's first buffer, its second one and their difference all came
         with the same period."""
         self._show_pika_feeds()
+
+    # --- live 3D reconstruction -------------------------------------------------
+
+    def _discover_live_calibration(self) -> None:
+        """Offers the calibration kept beside the captures, if there is one, so
+        a live Pika can be reconstructed without the user finding the file. A
+        calibration already chosen — by an earlier connect or by hand — is kept."""
+        if self._live_calibration is None:
+            candidate = _PROJECT_ROOT / "captures" / "m4" / pika_preview.CALIBRATION_NAME
+            if candidate.is_file():
+                self._live_calibration = candidate
+        self._show_live_calibration()
+
+    def _show_live_calibration(self) -> None:
+        """Tells the panel which calibration live 3D would use, and its status,
+        so a calibration that was never validated says so before a cloud does."""
+        path = self._live_calibration
+        status = ""
+        if path is not None:
+            try:
+                status = json.loads(path.read_text()).get("status", "") or ""
+            except (OSError, ValueError):
+                status = ""
+        self.camera_panel.set_pika_calibration(str(path) if path else None, status)
+
+    def _on_pika_calibration(self) -> None:
+        """Lets the user pick the depth_calibration.json to reconstruct with.
+        The one offered automatically is beside the captures it was fitted on;
+        a different target at a different distance needs its own."""
+        start = str(self._live_calibration or _PROJECT_ROOT)
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose a Pika depth calibration", start,
+            "Depth calibration (depth_calibration.json *.json);;Any file (*)")
+        if path:
+            self._live_calibration = Path(path)
+            self._show_live_calibration()
+
+    def _on_pika_live_toggled(self, on: bool) -> None:
+        """Starts or stops reconstructing the arriving periods. Stopping keeps
+        the last cloud as an ordinary model, so what was built while it ran is
+        not thrown away with the switch."""
+        if not self._pika:
+            self._stop_live(keep=False)
+            self.camera_panel.pika_live.setChecked(False)
+            return
+        if on:
+            if self._live_calibration is None:
+                self.camera_panel.pika_live.setChecked(False)
+                self.camera_panel.show_pika_live("load a calibration first")
+                return
+            self._live_recon_active = True
+            self._live_periods.clear()
+            self._live_recon_busy = False
+            self._live_framed = False
+            self._last_live_recon = 0.0
+            self.camera_panel.show_pika_live("gathering periods…")
+        else:
+            self._stop_live(keep=True)
+
+    def _stop_live(self, keep: bool) -> None:
+        """Stops accumulating and drops any result still on its way (the token
+        moves, so the worker's answer is ignored). With keep, the last cloud is
+        kept as a model."""
+        self._live_recon_active = False
+        self._live_periods.clear()
+        self._live_token += 1
+        if keep:
+            self._keep_live_frame()
+
+    def _keep_live_frame(self) -> None:
+        """Turns the last live cloud into an ordinary model, so the existing
+        inspection, isolation and export work on it. It carries the preview's
+        scale warning, because it is exactly as provisional as that warning."""
+        if self._live_cloud is None:
+            return
+        points, colors, normals, _fit = self._live_cloud
+        name = f"Live Pika {time.strftime('%H:%M:%S')}"
+        model = ScanModel(
+            name,
+            {"Model name": name,
+             "Scanner": "Pika live reconstruction",
+             "Rendering state": "Raw",
+             "Rendering frames": str(self._live_observations),
+             "Points": f"{len(points):,} reconstructed",
+             "Scan settings": f"calibration {self._live_calibration}"},
+            points, colors, normals,
+            warning=pika_preview.PREVIEW_WARNING)
+        self.model_panel.add_model(model)
+
+    def _live_illumination(self) -> dict:
+        """The device's current settings, in the shape a summary reports them,
+        so reconstruct can compare them with the calibration's and refuse a
+        scene taken at different settings. The read-back is the device's own
+        answer, not what this app asked for: a write it refused must not be
+        passed off as one it took."""
+        state = self._pika_state
+        read_back = state.get("illumination") or []
+        return {
+            "preset": state.get("preset"),
+            "as_read_back": {str(int(prop)): int(value) for prop, value in read_back},
+        }
+
+    def _offer_live_reconstruct(self, shot) -> None:
+        """Keeps a confidently-labelled period and, when enough have gathered
+        and none is in flight, sends them to the worker.
+
+        Only a period whose darker half is known — ordering "level" — is kept:
+        reconstruct subtracts ambient from lit, and a period whose halves are
+        only ordered by the device's slot numbers, or by arrival, would have
+        that subtraction guessed at. Such a period is skipped, not reversed.
+        One job at a time: a period that arrives while one runs is kept for the
+        next, never queued behind it."""
+        if not self._live_recon_active or self._live_calibration is None:
+            return
+        left, right, _difference, ordering = self._stable_pika_pair(shot)
+        if ordering != "level" or not shot.levels_differ:
+            return
+        self._live_periods.append((left.copy(), right.copy()))
+        if self._live_recon_busy or len(self._live_periods) < self.LIVE_RECON_MIN_PERIODS:
+            return
+        now = time.perf_counter()
+        if now - self._last_live_recon < self.LIVE_RECON_GAP_S:
+            return
+        self._last_live_recon = now
+        self._live_recon_busy = True
+        self._live_token += 1
+        self.live_reconstruct_requested.emit(
+            self._live_token, list(self._live_periods), str(self._live_calibration),
+            self._live_illumination(), None)
+
+    def _on_live_reconstructed(self, token, preview, seconds: float) -> None:
+        """A reconstruction came back. If it is for the stream still showing,
+        it replaces the live cloud; a result for one that has moved on or
+        stopped is dropped. The camera is framed on the first cloud and left
+        where the user put it after, so a reconstruction does not spin the view."""
+        self._live_recon_busy = False
+        if token != self._live_token or not self._live_recon_active:
+            return
+        cloud = preview.get("cloud")
+        if cloud is None:
+            warning = preview.get("warning") or "Nothing reconstructed."
+            self.viewport.show_warning(warning)
+            self.camera_panel.show_pika_live(warning)
+            return
+        points, colors, normals, _fit = cloud
+        self._live_cloud = cloud
+        self._live_observations = (preview.get("summary") or {}).get("observations", 0)
+        self.viewport.show_cloud(points, colors, normals, frame=not self._live_framed)
+        self._live_framed = True
+        self._points.setText(f"Points: {len(points):,}")
+        self.camera_panel.show_pika_live(
+            f"{len(points):,} points from {self._live_observations} periods "
+            f"in {seconds:.2f}s")
+
+    def _on_live_recon_failed(self, token, reason: str) -> None:
+        """The worker could not run the reconstruction at all — a period of the
+        wrong shape, a calibration it could not read. Says so and stays ready."""
+        self._live_recon_busy = False
+        if token != self._live_token or not self._live_recon_active:
+            return
+        self.camera_panel.show_pika_live(f"reconstruction failed: {reason}")
 
     #: The most points offered to the colour overlay. It only has to cover
     #: the object on a preview-sized image; the rest is wasted work.
@@ -2673,6 +2912,7 @@ class MainWindow(QMainWindow):
         self.camera_panel.set_pika(False)
         self.camera_panel.clear_pika()
         self.camera_panel.set_pop4_feed_titles()
+        self._stop_live(keep=False)
         self._pika_shot = None
         self._pika_state = {}
         self._reset_pika_order()
@@ -2723,12 +2963,17 @@ class MainWindow(QMainWindow):
             # A new light program can change which exposure slot the light
             # lands on, and the projector's settling ramp changes both levels.
             # The device's own slot numbers survive that boundary; what the
-            # levels meant by them does not, so the pooling starts again.
+            # levels meant by them does not, so the pooling starts again. The
+            # same goes for a live reconstruction: periods taken at the old
+            # settings are a different experiment from ones taken at the new,
+            # so they are dropped rather than pooled across the change.
             self._reset_pika_order()
+            self._live_periods.clear()
         self._reconnects = 0
         self.camera_panel.set_pop4(False)
         self.camera_panel.set_pika(True, settings.get("presets", []))
         self.camera_panel.show_pika(settings)
+        self._discover_live_calibration()
         self._apply_pika_feed_titles()
         self._connection.setText('<span style="color:#5bbf5b">●</span> '
                                  "Creality Pika connected — preview only")
@@ -2972,7 +3217,7 @@ class MainWindow(QMainWindow):
         self._streaming = False
         self._presence.stop()
         for thread in (self._thread, self._rea_thread, self._fusion_thread,
-                       self._simplify_thread):
+                       self._simplify_thread, self._live_thread):
             if thread.isRunning():
                 thread.quit()
                 thread.wait()

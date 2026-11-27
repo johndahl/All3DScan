@@ -2327,3 +2327,56 @@ Open for the GUI wiring (next slice, needs Qt + hardware to test):
   validated, level fallback otherwise) feeding `preview_for_periods`.
 - where a live session's `depth_calibration.json` comes from (no recording dir
   to search upward), and feeding the cloud to the 3D viewport.
+
+## GUI live-3D wiring (2026-11-27)
+
+Wired the live reconstruction into the window. Manual-testable; not runnable in
+this environment (no PyQt6, no hardware), so validated by compile + focused
+preview tests + a standalone end-to-end run of the worker's exact call shape.
+
+- `gui_python/panels.py` (CameraPanel): two new Pika controls — "Load
+  calibration…" (`pika_calibration_requested`) and a checkable "Reconstruct
+  live 3D" (`pika_live_toggled`), plus a `pika_live_status` hint line.
+  `set_pika_calibration` / `show_pika_live` drive them; the live toggle is
+  disabled until a calibration is chosen, and `clear_pika` unchecks it without
+  firing the signal.
+- `gui_python/app.py`:
+  - `LiveReconstructWorker` on its own `QThread` (apart from the capture
+    thread): runs `preview_for_periods` off the UI thread. One job in flight
+    max (`_live_recon_busy`); a token drops stale results after stop /
+    disconnect / settings change.
+  - `_offer_live_reconstruct` (called from `_on_pika_frame`) keeps only
+    confidently-labelled periods — `_stable_pika_pair` ordering "level" and
+    `levels_differ` — as (ambient, lit); ambiguous periods are skipped, never
+    reversed. Window of `LIVE_PERIOD_WINDOW=16`, min `LIVE_RECON_MIN_PERIODS=4`,
+    gap `LIVE_RECON_GAP_S=0.8`.
+  - `_live_illumination` builds the signature dict from the device's own
+    read-back (`pika.illumination` → `{str(prop): int(value)}` + preset), so
+    `reconstruct`'s settings guard fires honestly for a live stream.
+  - Calibration: auto-offered from `captures/m4/depth_calibration.json` on
+    connect (`_discover_live_calibration`), or chosen via file dialog. Settings
+    change clears `_live_periods` (different experiment, not pooled).
+  - `_on_live_reconstructed` replaces the live cloud, framing the camera on the
+    first cloud then preserving the angle; reports points / periods / seconds.
+    "Stop / keep frame" (`_keep_live_frame`) turns the last cloud into an
+    ordinary `ScanModel` carrying the preview's scale warning.
+  - Live thread added to `_stop_worker`.
+
+Validation:
+- `python3 -m py_compile` + AST parse of app.py and panels.py: OK.
+- `gui_python/tests/test_pika_preview.py`: 15 tests OK (added
+  `test_a_device_read_back_reaches_the_calibration_signature`, locking the
+  (u32,i32) read-back → signature mapping the GUI relies on).
+- Standalone end-to-end (fixture periods + real calibration, worker's exact
+  call): matching settings → `preview`, 423-pt cloud at z≈250 mm; mismatched
+  preset → `refused`, no cloud, clear reason.
+
+Manual trial steps (needs Qt + a Pika):
+1. Launch the app, choose the Pika device, connect.
+2. The panel shows the auto-offered calibration (or "Load calibration…").
+3. Set the projector to the calibration's preset (e.g. line-mode-0) and the
+   exposure it was fitted at, so the settings guard passes.
+4. Toggle "Reconstruct live 3D": status shows periods gathering, then
+   "N points from M periods in X s" as clouds replace each other in the 3D view.
+5. Toggle off to keep the last cloud as a model for inspection/export.
+

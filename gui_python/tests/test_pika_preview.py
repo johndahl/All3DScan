@@ -175,6 +175,23 @@ class LiveReconstructionTests(CaptureFixture):
         self.assertEqual(len({tuple(int(v) for v in row) for row in colors}), 3,
                          "the three traced lines did not come back as three")
 
+    def test_a_device_read_back_reaches_the_calibration_signature(self):
+        # The GUI builds the live illumination dict from what the device reports
+        # back — a list of (property, value) pairs — not from what it asked for.
+        # That mapping is the contract between the window and reconstruct's
+        # settings guard: get it wrong and a matching stream is refused, or a
+        # mismatched one let through. Mirror the window's _live_illumination.
+        placement = write_capture(self.root)
+        calibration = pp.find_calibration(placement)
+        read_back = [(192, 0), (3, 1)]  # as PikaSensor.illumination returns it
+        illumination = {"preset": "line-mode-0",
+                        "as_read_back": {str(int(p)): int(v) for p, v in read_back}}
+        out = pp.preview_for_periods(self._periods(), calibration,
+                                     illumination=illumination)
+        self.assertEqual(out["status"], "preview")
+        self.assertEqual(out["problems"], [])
+        self.assertIsNotNone(out["cloud"])
+
     def test_live_refuses_when_the_settings_are_not_the_calibration(self):
         # A live stream at different device settings is a different experiment;
         # reconstructing it against this calibration would be geometry the fit
