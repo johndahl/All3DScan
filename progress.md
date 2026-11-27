@@ -2905,18 +2905,23 @@ needing the firmware's stored projector pattern:
   mapping using the known extrinsics (R, T). Returns lookup tables.
 
 - **`depth_from_pattern_reference(pattern_observed, reference, cal)`** —
-  matches observed speckle spots to the reference mapping (grid-based spatial
-  index), computes disparity per spot, and triangulates depth.
+  matches observed speckle spots to the reference mapping (vectorized 2D
+  lookup table), computes disparity per spot, and triangulates depth.
+  115x faster than grid-based approach (0.012s for 24k points).
 
-**Workflow when device is on bench:**
-1. Place a flat target at known distance (e.g. 200 mm)
-2. Capture in speckle mode → `pattern_reference_from_plane()` builds reference
-3. Capture scene → `depth_from_pattern_reference()` gives depth map
-4. Export with `save_point_cloud_ply()`
+**One-command bench workflow:**
+```
+python3 tools/pika_stereo.py --self-calibrate REF_DIR SCENE_DIR \
+    --pcapng tests/fixtures/pika/laser-param-store.pcapng \
+    --z-ref 200 --out depth.npy --save-ply --ply-out cloud.ply
+```
+Outputs: depth.npy, depth.png (16-bit visualization), cloud.ply (binary LE).
 
-**CLI modes added:** `--pattern-analysis` (speckle stability report),
-`--depth-npy` (convert saved depth to PLY), `--save-ply` (export PLY after
-stereo reconstruction).
+**CLI modes:** `--export-cal`, `--pattern-analysis`, `--depth-npy`,
+`--save-ply`, `--self-calibrate`.
+
+**PLY format:** binary little-endian (faster write, smaller file, compatible
+with Rust engine's interchange module).
 
 2 new synthetic tests validate the geometry (disparity = fx*B/Z recovered
 to within 10 mm at 500 mm reference). Full suite: **383 tests, OK (skipped=2)**.
