@@ -775,8 +775,13 @@ page appears verbatim inside the pages fetched for 4024, 4026, 4027 and 4035 by
 opcodes 29/30/31, so this is a second window onto the device, not a copy of what
 the structure reads return. What the region physically is - flash, RAM, a
 parameter block - a passive capture cannot say. What *is* decoded now is the
-framing around each record, below; what is not is the meaning of any field in
-it, and no byte here has been turned into a depth equation.
+framing around each record (below) and, past it, the payload itself: the bytes
+are plain little-endian float32, not encoded, and they carry Brown-Conrady
+camera models for `IR_L`, `IR_R` and `COLOR` plus two extrinsics per
+`LAS_L_SCAN_CE` record - the IR_L->IR_R stereo baseline (67.8 mm) and the
+IR->RGB vector 4027 also reports. `tools/pika_param_store.py`'s `camera_models()`
+and `extrinsics()` read them out. What is *not* done is turning any of it into a
+depth equation.
 
 **The store is six records in the captured session, and their framing is located.** `tools/pika_param_store.py`
 joins the answered pages into one address space and reads a header wherever a

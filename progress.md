@@ -2764,3 +2764,53 @@ Scratch this round (not committed): `/tmp/cal_now`, `/tmp/cal_ext`, `/tmp/store`
 `/tmp/xir.py`, `/tmp/xir2.py`. No device state changed (all reads read-only).
 
 
+## Round: the opcode-25 payload is NOT encoded — it is plain float32 (IR-IR baseline found)
+
+The previous round's "payload is encoded/compressed, bytes around `XIR_R` do not
+decode as float32" was **wrong** — a misalignment artifact. The framing header is
+plaintext (magic, lengths, the camera names), and the data past it reads directly
+as little-endian float32 once the scan is aligned to where a field actually
+starts. The high-entropy bytes that looked like "encoding" are a per-camera
+id/hash in the sub-record header, not the calibration.
+
+What the store actually contains (decoded by `tools/pika_param_store.py`,
+`camera_models()` + `extrinsics()`):
+
+- **Camera models** (Brown-Conrady: fx, fy, cx, cy, k1, k2, k3) for **IR_L, IR_R,
+  COLOR**, in two calibration variants (two `spot_mode` records at 0x400 and
+  0x1e000). Variant A (0x400):
+  - IR_L  fx 1498.56 fy 1498.55 cx 644.66 cy 484.36  k 0.093, -0.724, 0.893
+  - IR_R  fx 1498.92 fy 1498.67 cx 648.30 cy 491.44  k 0.098, -0.751, 0.933
+  - COLOR fx 1485.67 fy 1486.33 cx 638.33 cy 478.42  k 0.127, -0.839, 1.078
+  Variant B (0x1e000) is the same cameras with fx≈1486.8, k2≈-0.96.
+  The IR_R focal length (1498.9) matches the IR focal length 4027 reports
+  (1497.51) to within the factory-vs-live difference — that agreement is what
+  pins the layout rather than guessing it.
+- **Extrinsics** (orthonormal 3x3 rotation + 3-float translation), two per
+  `LAS_L_SCAN_CE` record (0x14000, backed up at 0x8400):
+  - **IR_L→IR_R stereo baseline ≈ 67.8 mm**, t=(-67.78, 0.23, 4.92), rotation
+    near-identity (~8° about Y). This is the IR-IR baseline the prior round
+    recorded as unmeasured — it is present in the store, in the clear.
+  - IR→RGB ≈ 19.3 mm, t=(-19.32, 0.05, -1.14) — the same vector 4027 reports as
+    `trans_mm`, which cross-validates the decode.
+
+So the blocker is resolved: there is no decoder to find because there is no
+encoding. The IR-IR stereo calibration (both IR intrinsics + distortion + the
+67.8 mm baseline + relative pose) is fully readable from the opcode-25 store.
+The prior "no public XIR_R decoder exists" note stands in the narrow sense (no
+one published it) but is moot: it decodes trivially.
+
+Tooling: added `camera_models()`, `extrinsics()`, `_orthonormal()`,
+`_plausible_camera()` to `tools/pika_param_store.py`; wired into `report()` and
+the manifest. Corrected the module docstring and the closing report line that
+previously said the payload layout was not decoded. 3 new tests
+(`test_the_payload_is_plain_float32_not_encoded`,
+`test_the_ir_ir_baseline_is_present_as_an_extrinsic`,
+`test_float_noise_is_not_read_as_a_camera_model_or_pose`). Full suite: 364 tests,
+OK (skipped=2). Read-only throughout — no device writes.
+
+Next: with IR_L/IR_R intrinsics + distortion + the 67.8 mm baseline + relative
+pose in hand, an IR-IR stereo depth path is now buildable offline from the
+captured calibration; decide whether to pursue it against the laser-plane path.
+
+

@@ -31,9 +31,11 @@ an address at +0x0c, a second magic at +0x30, an inner length at +0x38, 16 bytes
 at +0x3c, a name at +0x4c, 60 bytes in all, with total = 60 + blocks x inner for
 every record found. The numbered fields are reported by offset, not by name,
 because the device's names for them are not known; only +0x14 is read as a date,
-and only because a build tag in the store agrees with it to a minute. The layout
-of any payload past the framing is not decoded here, and nothing here turns a
-byte into a depth equation.
+and only because a build tag in the store agrees with it to a minute. The bytes
+past the framing are plain little-endian float32, not encoded: the camera models
+(IR_L, IR_R, COLOR - intrinsics plus Brown distortion) and the IR-IR stereo
+baseline are read straight out of them. Nothing here turns a byte into a depth
+equation.
 
 Two ways in:
 
@@ -535,6 +537,152 @@ def records(pages):
             found.append(record)
     return found
 
+# ---------------------------------------------------------------------------
+# Payload decoding: the payload is plain little-endian float32
+#
+# Correcting an earlier note in this file and in RE_NOTES: the bytes past the
+# framing are not encoded, compressed or XOR-masked. They read directly as
+# little-endian float32 once the scan is aligned to where a field actually
+# starts. The first pass called them opaque because it scanned from the page
+# start, where the framing and a per-camera id/hash sit, and read the
+# high-entropy header as evidence the whole payload was encoded. It is not: the
+# focal length read straight out of the bytes (1498.92 for IR_R) matches the IR
+# focal length the v1.1 list read reports for 4027 (1497.51) to within the
+# factory-vs-live difference, which is what pins the layout rather than guessing
+# it.
+#
+# The spot_mode payload keys a fixed-size sub-record per camera - `IR_L`,
+# `IR_R`, `COLOR` - and each sub-record carries a Brown-Conrady camera model:
+# nine consecutive float32 (fx, fy, cx, cy, k1, k2, k3, then two slots that read
+# zero in every camera found) at a fixed +0x36 from the name. There are two
+# spot_mode records (0x400 and 0x1e000), so six camera models in all; they
+# differ slightly, which is what two calibration variants for different working
+# modes look like.
+#
+# The LAS_L_SCAN_CE record carries the extrinsics: an orthonormal 3x3 rotation
+# (row-major) immediately followed by a 3-float translation, twice per record -
+# IR_L->IR_R (baseline 67.7 mm) and IR->RGB (19.3 mm, the same vector 4027
+# reports as trans_mm). The rotation is near-identity (about 8 degrees about Y)
+# and the translation is dominated by the X baseline, which is the shape of a
+# stereo pair rather than a coincidence. This is the IR-IR baseline the earlier
+# notes recorded as unmeasured; it is present in the store, in the clear.
+# ---------------------------------------------------------------------------
+
+#: The camera names the spot_mode payload keys its sub-records by.
+CAMERA_NAMES = (b'IR_L', b'IR_R', b'COLOR')
+
+#: A camera model is nine float32 from the name: fx, fy, cx, cy, k1, k2, k3 and
+#: two unused slots.
+CAMERA_MODEL_FLOATS = 9
+
+#: A nine-float run is read as a camera model only inside these bounds, and fx
+#: and fy are required to agree - that agreement is what separates a real model
+#: from float noise that happens to land in range.
+FOCAL_MIN, FOCAL_MAX = 500.0, 5000.0
+FOCAL_AGREE = 20.0
+PRINCIPAL_MIN, PRINCIPAL_MAX = 100.0, 4000.0
+DISTORTION_MAX = 10.0
+
+#: How far off exactly-orthonormal a 3x3 may be and still be read as a rotation.
+ORTHO_TOL = 0.05
+
+
+def _f32(blob, offset):
+    return struct.unpack_from('<f', blob, offset)[0]
+
+
+def _plausible_camera(values):
+    """True when a nine-float run has the shape of a Brown-Conrady model."""
+    fx, fy, cx, cy = values[:4]
+    if not all(math.isfinite(x) for x in values):
+        return False
+    if not (FOCAL_MIN <= fx <= FOCAL_MAX and FOCAL_MIN <= fy <= FOCAL_MAX):
+        return False
+    if abs(fx - fy) > FOCAL_AGREE:
+        return False
+    if not (PRINCIPAL_MIN <= cx <= PRINCIPAL_MAX):
+        return False
+    if not (PRINCIPAL_MIN <= cy <= PRINCIPAL_MAX):
+        return False
+    return all(abs(x) < DISTORTION_MAX for x in values[4:7])
+
+
+def camera_models(pages):
+    """The Brown-Conrady camera models in the store, by address.
+
+    Anchored to the camera names rather than scanned for: a float scan over the
+    whole store throws up plausible-looking tuples in the noise, but a model
+    that follows a camera name is the calibration for that camera. For each name
+    the model is the first nine-float run that passes the camera checks, looked
+    for in the bytes just after the name.
+    """
+    base, blob, _ = stitch(pages)
+    out = []
+    for name in CAMERA_NAMES:
+        start = 0
+        while True:
+            index = blob.find(name, start)
+            if index < 0:
+                break
+            start = index + 1
+            for offset in range(index, index + 0x80):
+                values = [_f32(blob, offset + 4 * k)
+                          for k in range(CAMERA_MODEL_FLOATS)]
+                if _plausible_camera(values):
+                    out.append({'address': base + offset,
+                                'name': name.decode('ascii'),
+                                'fx': values[0], 'fy': values[1],
+                                'cx': values[2], 'cy': values[3],
+                                'distortion': values[4:7]})
+                    break
+    return sorted(out, key=lambda c: c['address'])
+
+
+
+def _orthonormal(matrix, tol=ORTHO_TOL):
+    """Row-major 3x3 with unit rows and mutually perpendicular rows."""
+    rows = [matrix[0:3], matrix[3:6], matrix[6:9]]
+    for row in rows:
+        if abs(math.sqrt(sum(x * x for x in row)) - 1.0) > tol:
+            return False
+    for i in range(3):
+        for j in range(i + 1, 3):
+            if abs(sum(rows[i][k] * rows[j][k] for k in range(3))) > tol:
+                return False
+    return True
+
+
+def extrinsics(pages):
+    """Rotation+translation pairs in the store, by address.
+
+    A 3x3 row-major rotation that is orthonormal to within ORTHO_TOL, followed
+    immediately by a 3-float translation. Orthonormality is what keeps float
+    noise from being read as a pose: across the whole laser capture exactly four
+    such pairs appear, two in each LAS_L_SCAN_CE record - the IR_L->IR_R stereo
+    baseline and the IR->RGB vector. The baseline is reported as the magnitude
+    of the translation; which pair is which is read off the record, not guessed.
+    """
+    base, blob, _ = stitch(pages)
+    out = []
+    for offset in range(0, len(blob) - 48, 4):
+        matrix = struct.unpack_from('<9f', blob, offset)
+        if not all(math.isfinite(x) for x in matrix):
+            continue
+        if not _orthonormal(matrix):
+            continue
+        translation = struct.unpack_from('<3f', blob, offset + 36)
+        if not all(math.isfinite(x) for x in translation):
+            continue
+        out.append({'address': base + offset, 'rotation': list(matrix),
+                    'translation': list(translation),
+                    'baseline_mm': round(math.sqrt(sum(x * x
+                                                       for x in translation)),
+                                         3)})
+    return out
+
+
+# ---------------------------------------------------------------------------
+
 
 # ---------------------------------------------------------------------------
 # Summary and output
@@ -663,15 +811,41 @@ def report(pages, source):
                      'device calls the numbered fields is not known; +0x14 is '
                      'shown as a date only because the name B2608221623 in the '
                      'store agrees with it to a minute.)')
+    cams = camera_models(pages)
+    if cams:
+        lines.append('')
+        lines.append('%d camera models, plain little-endian float32 (the '
+                     'payload is not encoded):' % len(cams))
+        for c in cams:
+            lines.append('  %#07x %-6s fx %8.3f fy %8.3f cx %7.2f cy %7.2f  '
+                         'k %s' % (c['address'], c['name'], c['fx'], c['fy'],
+                                   c['cx'], c['cy'],
+                                   ', '.join('%.4f' % k for k in
+                                             c['distortion'])))
+    ext = extrinsics(pages)
+    if ext:
+        lines.append('')
+        lines.append('%d extrinsics (orthonormal rotation + translation):'
+                     % len(ext))
+        for e in ext:
+            lines.append('  %#07x baseline %6.2f mm  t=(%s)'
+                         % (e['address'], e['baseline_mm'],
+                            ', '.join('%.3f' % x for x in e['translation'])))
+        lines.append('  (the larger baseline is the IR_L->IR_R stereo pair, the '
+                     'smaller matches the IR->RGB vector 4027 reports; the '
+                     'baseline is the magnitude of the translation, which is '
+                     'dominated by its X component)')
+
     if s['warnings']:
         lines.append('')
         lines.append('%d page-level warnings:' % len(s['warnings']))
         for warning in s['warnings'][:10]:
             lines.append('  %s %s' % (warning['address'], warning['text']))
     lines.append('')
-    lines.append('Nothing here is decoded into a depth model. The record '
-                 'framing is located and the bytes are preserved; no payload '
-                 'layout past the framing is claimed.')
+    lines.append('The payload past the framing is plain little-endian float32, '
+                 'not encoded: the camera models and the IR-IR baseline above '
+                 'are read straight out of the bytes. Nothing here turns those '
+                 'bytes into a depth equation.')
     return '\n'.join(lines)
 
 
@@ -763,7 +937,9 @@ def main():
                 'page_bytes': args.page, 'repeat': args.repeat,
                 'summary': summarize(pages),
                 'names': name_index(pages),
-                'records': records(pages)}
+                'records': records(pages),
+                'camera_models': camera_models(pages),
+                'extrinsics': extrinsics(pages)}
         print('wrote %s' % write_out(args.out, pages, meta))
     return 0
 

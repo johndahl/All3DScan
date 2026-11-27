@@ -2378,7 +2378,58 @@ class PikaParamStoreTests(unittest.TestCase):
                 self.tool.HEADER_BYTES + record["blocks"] * record["inner_length"])
 
 
-    def test_two_records_name_another_address_and_are_not_identical_to_it(self):
+    def test_the_payload_is_plain_float32_not_encoded(self):
+        """The IR_R intrinsics read straight out of the bytes.
+
+        An earlier note called the opcode-25 payload encoded; that was a
+        misalignment artifact from scanning at the page start, where the framing
+        and a per-camera id/hash sit. The right-IR focal length read as float32
+        from the store matches the IR focal length 4027 reports (1497.51) to
+        within the factory-vs-live difference, which is what shows the bytes are
+        plain rather than a lucky guess.
+        """
+        cams = self.tool.camera_models(self.pages)
+        # two spot_mode records (0x400, 0x1e000) x three cameras each
+        self.assertEqual(len(cams), 6)
+        self.assertEqual({c['name'] for c in cams}, {'IR_L', 'IR_R', 'COLOR'})
+        ir_r = next(c for c in cams if c['name'] == 'IR_R'
+                    and c['address'] == 0xd6a)
+        self.assertAlmostEqual(ir_r['fx'], 1498.916, places=2)
+        self.assertAlmostEqual(ir_r['fy'], 1498.672, places=2)
+        self.assertAlmostEqual(ir_r['cx'], 648.30, places=2)
+        self.assertAlmostEqual(ir_r['cy'], 491.44, places=2)
+        # fx and fy agree to well under a pixel: square pixels, a real model.
+        self.assertLess(abs(ir_r['fx'] - ir_r['fy']), 1.0)
+
+    def test_the_ir_ir_baseline_is_present_as_an_extrinsic(self):
+        """The stereo baseline the search was for is in the store, in the clear.
+
+        Two extrinsics appear per LAS_L_SCAN_CE record: the ~67.8 mm IR_L->IR_R
+        baseline and the ~19.3 mm IR->RGB vector 4027 also reports as trans_mm.
+        The IR-IR translation is dominated by its X component, which is the
+        shape of a stereo pair.
+        """
+        ext = self.tool.extrinsics(self.pages)
+        self.assertEqual(len(ext), 4)
+        baselines = sorted(e['baseline_mm'] for e in ext)
+        self.assertAlmostEqual(baselines[0], 19.3, delta=0.5)
+        self.assertAlmostEqual(baselines[-1], 67.8, delta=0.5)
+        irir = max(ext, key=lambda e: e['baseline_mm'])
+        tx, ty, tz = irir['translation']
+        self.assertGreater(abs(tx), 10 * max(abs(ty), abs(tz)))
+        # the rotation really is orthonormal, not float noise read as a pose
+        self.assertTrue(self.tool._orthonormal(irir['rotation']))
+
+    def test_float_noise_is_not_read_as_a_camera_model_or_pose(self):
+        """The plausibility and orthonormality checks earn their keep."""
+        random.seed(20261127)
+        noise = b"".join(struct.pack("<f", random.uniform(-1e3, 1e3))
+                         for _ in range(20000))
+        pages = [{"address": 0, "size": len(noise), "data": noise,
+                  "warnings": []}]
+        self.assertEqual(self.tool.camera_models(pages), [])
+        self.assertEqual(self.tool.extrinsics(pages), [])
+
         """0x8400 and 0xa400 carry the address of a record living elsewhere.
 
         They are not byte-identical to the records they name, so calling them
