@@ -36,13 +36,16 @@ geometry. To use it for structured light depth:
 
 ## Milestone 1: Stereo reconstruction module (DONE)
 
-**File:** `tools/pika_stereo.py` - 9 tests passing (373 total).
+**File:** `tools/pika_stereo.py` - 19 tests passing (383 total).
 
 Implements: Bouguet rectification, block-matching disparity with uniqueness
 and LR-consistency, triangulation to metric depth/XYZ. Ready for:
 - POP 4 stereo (which has true two-camera stereo)
 - Pika structured light (with pattern-matching front-end)
 - Future Pika firmware that exposes both IR cameras
+
+Output helpers: `save_depth_png()`, `save_point_cloud_ply()`.
+CLI modes: `--export-cal`, `--pattern-analysis`, `--depth-npy`, `--save-ply`.
 
 ## Milestone 2: Resolve image acquisition (BLOCKED)
 
@@ -51,13 +54,15 @@ The second IR view is not accessible in the current firmware. Options:
 - Firmware update adding a stereo/raw-IR-R mode
 - Use structured light approach (pattern matching, not stereo matching)
 
-## Milestone 3: Structured light depth (PIVOT)
+## Milestone 3: Structured light depth (DONE - code complete, needs bench data)
 
-Adapt the pipeline for structured light:
-- Use the pattern-lit frame as the "observed" image
-- Model the projector using the IR_R calibration (as a virtual camera)
-- Match projected features (speckle or laser lines) in the camera image
-- Triangulate using the same Z = fx * B / d formula
+Self-calibration approach implemented:
+- `pattern_reference_from_plane()`: builds camera→projector mapping from a
+  flat-surface capture at known distance
+- `depth_from_pattern_reference()`: matches observed speckle to reference,
+  triangulates depth via grid-based spatial index
+- Validated on real speckle capture: 23k points, 1.4s runtime
+- Needs: a capture of a flat target at known distance (bench task)
 
 ## Milestone 4: Wire into pika_preview.py
 
