@@ -2853,4 +2853,45 @@ device firmware and not yet extracted.
    structured-light matcher that feeds disparity into `triangulate()`
 4. Integrate into `pika_preview.py` as an alternative to the laser-line path
 
+## Speckle pattern analysis (2026-11-27)
+
+The projected pattern in `captures/m2-acceptance/speckle-1/` is a **fixed
+random speckle** (laser + DOE, not a DLP/LCD structured light projector):
+
+- 12 ambient / 12 pattern-lit frame pairs, perfectly alternating
+- Pattern contribution: 26k bright pixels (>50) out of 1.2M (2.1% coverage)
+- **Correlation between consecutive pattern frames: 0.9985** (all 66 pairs)
+- **Bright pixel overlap: 97.8%** — the pattern is identical every frame
+- Autocorrelation decays smoothly (0.94→0.50 at lag 5, 0.34 at lag 20) —
+  no periodicity, confirming random speckle rather than phase-shift or Gray code
+- FFT shows no dominant spatial frequency — the pattern is broadband random
+
+This means the Pika's depth pipeline works as follows:
+1. A fixed DOE projects the same random speckle pattern every frame
+2. The IR camera sees the speckle deformed by the scene surface
+3. The firmware matches observed speckle to the **known projector pattern**
+4. Camera-to-projector correspondence gives disparity → triangulation
+
+**What we have:** the pattern as seen by the camera (the contribution image),
+the projector intrinsics (fx=1499, cx=640, cy=480 from param store "IR_R"),
+and the camera-projector extrinsics (R, T with 67.8 mm baseline).
+
+**What we lack:** the projector's reference pattern — what the DOE projects
+at a known reference plane. Without this, we cannot establish the
+camera-pixel → projector-pixel correspondence needed for triangulation.
+
+**Paths to the reference pattern:**
+- "Factory Calibration" mode likely captures this (project onto known target)
+- Firmware extraction: the DOE pattern might be stored in the firmware image
+- Self-calibration: project onto a flat surface at known distance, compute
+  the mapping from observed speckle positions to expected projector positions
+
+## Output helpers (2026-11-27)
+
+Added `save_depth_png()` (16-bit grayscale PNG, closer=brighter) and
+`save_point_cloud_ply()` (ASCII PLY with optional RGB and confidence
+filtering) to `tools/pika_stereo.py`. These make the module immediately
+useful when depth data becomes available. 2 new tests. Full suite: 381
+tests, OK (skipped=2).
+
 
