@@ -1,72 +1,72 @@
 # Pika IR-Stereo Depth Reconstruction
 
-## Status: Milestone 1 in progress
+## Status: Milestone 1 complete, Milestone 2 finding documented
 
-## Open question (blocks live acquisition, not reconstruction math)
+## Key finding (2026-11-27)
 
-The param store carries IR_L and IR_R intrinsics (fx~1499, cx~640, cy~480)
-and an IR_L->IR_R extrinsic with 67.8 mm baseline. The V4L2 enumeration shows
-one "De" capture node (1280x960 GREY, two buffers per period). Whether the
-two buffers are (a) left/right stereo views, (b) ambient/pattern-lit exposures
-of one camera, or (c) something else, is unresolved. The reconstruction math
-below is independent of the answer; acquisition is a separate milestone.
+The Pika uses **structured light** (one IR camera + projector), not passive
+stereo. Evidence:
 
----
+1. The two buffers per frame period on the "De" node are **ambient** (mean
+   18.5, max 38) and **pattern-lit** (mean 26.2, max 255, 43k bright pixels)
+   - confirmed by pixel analysis of captures/m2-acceptance/speckle-1.
+2. The three work modes are "Laser Lines Scan", "Speckle Scan", "Factory
+   Calibration" - no stereo mode.
+3. Properties 4045-4047 (DUAL_CAMERA_PARAMS_0..2) and 4037
+   (DE_IR_RECTIFY_PARAMS) are refused (INVALID_REQUEST) on the live unit.
+4. Property 4026 reports baseline=-67.9075 mm with focalPix=1497.51 - this
+   is the **projector-to-camera** baseline, not camera-to-camera.
+5. The param store's IR_L and IR_R are both 1280x960 with cx~645/648. The
+   live property 4027 "depth" camera has cx=518 (the rectified depth output,
+   not a raw IR view).
 
-## Milestone 1: Stereo reconstruction module (Python, offline)
+**Interpretation:** IR_R in the param store is the **projector model** (a
+virtual camera at the projector's position, used for triangulation). The
+67.8 mm baseline is projector-to-camera. The hardware may have two physical
+IR sensors (for factory calibration), but only one is active during scanning.
 
-**File:** `tools/pika_stereo.py`
+## What this means for the stereo module
 
-Accepts:
-- Two 1280x960 uint8 grayscale images (left, right)
-- Calibration dict: {fx_l, fy_l, cx_l, cy_l, dist_l, fx_r, fy_r, cx_r, cy_r, dist_r, R, T}
-- Depth range (zmin_mm, zmax_mm)
+The triangulation formula Z = fx * B / d is identical for stereo and
+structured light. The stereo module (tools/pika_stereo.py) provides correct
+geometry. To use it for structured light depth:
+- "Left image" = the pattern-lit camera frame
+- "Right image" = the projected pattern in projector coordinates (known)
+- Disparity = pattern feature shift between projector and camera views
 
-Produces:
-- Rectified left/right images + valid masks
-- Disparity map (float32, subpixel)
-- Depth map (float32 mm, NaN where invalid)
-- XYZ point cloud (float32 mm)
-- Confidence / rejection statistics
+## Milestone 1: Stereo reconstruction module (DONE)
 
-Implements:
-- Brown-Conrady undistortion (k1, k2, k3 radial; no tangential in Pika data)
-- Bouguet rectification (same algorithm as StereoRig.cpp stereoRectifyRotations)
-- Block-matching disparity with left-right consistency check
-- Triangulation from rectified disparity
+**File:** `tools/pika_stereo.py` - 9 tests passing (373 total).
 
-Tests (in `tests/test_python_tools.py`):
-- Synthetic plane at known depth reconstructs within tolerance
-- Epipolar constraint: rectified points share the same row
-- Blank images produce no valid matches
-- Calibration provenance is preserved in output metadata
+Implements: Bouguet rectification, block-matching disparity with uniqueness
+and LR-consistency, triangulation to metric depth/XYZ. Ready for:
+- POP 4 stereo (which has true two-camera stereo)
+- Pika structured light (with pattern-matching front-end)
+- Future Pika firmware that exposes both IR cameras
 
----
+## Milestone 2: Resolve image acquisition (BLOCKED)
 
-## Milestone 2: Resolve image acquisition
+The second IR view is not accessible in the current firmware. Options:
+- Switch to "Factory Calibration" mode (untested, needs device)
+- Firmware update adding a stereo/raw-IR-R mode
+- Use structured light approach (pattern matching, not stereo matching)
 
-Determine how two IR views arrive:
-- Check for additional V4L2 nodes (interface 2+)
-- Probe XU properties for camera-select or mode-switch
-- If the two buffers per period ARE stereo, update pika_replay.py pairing
-- If a second node exists, extend pika_capture.py to open both
+## Milestone 3: Structured light depth (PIVOT)
 
----
+Adapt the pipeline for structured light:
+- Use the pattern-lit frame as the "observed" image
+- Model the projector using the IR_R calibration (as a virtual camera)
+- Match projected features (speckle or laser lines) in the camera image
+- Triangulate using the same Z = fx * B / d formula
 
-## Milestone 3: Wire into pika_preview.py offline path
+## Milestone 4: Wire into pika_preview.py
 
-Add a "stereo" reconstruction mode alongside the existing laser-plane preview.
-Show rectified views, depth heatmap, and point cloud.
+Add a depth preview mode showing reconstructed geometry from captures.
 
----
+## Milestone 5: Live engine integration
 
-## Milestone 4: Live engine integration (Rust/C++)
+Port to Rust/C++ engine, feed into registration/fusion pipeline.
 
-Port the reconstruction into engine_rust or call the Python module from the
-app worker. Feed depth into the existing registration/fusion pipeline.
-
----
-
-## Milestone 5: Enable Pika scanning in the app
+## Milestone 6: Enable Pika scanning in the app
 
 Only after end-to-end acceptance with real captures.
