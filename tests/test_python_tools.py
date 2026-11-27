@@ -4735,6 +4735,80 @@ class PikaSceneTests(unittest.TestCase):
         finally:
             sys.argv = argv_backup
 
+    # --- 2-D ridge detection: lines that bend, not just lines that drift -----
+    # The band tracer models a line as across(along) - one column per row - and
+    # collapses each band with a row-max. A line that bends toward horizontal
+    # occupies many columns of one row at once, so that collapse smears it into a
+    # plateau and the peak finder has nothing to follow. These tests build curves
+    # whose true center is known and ask whether the ridge detector, which makes
+    # no such assumption, recovers them.
+
+    def curve_image(self, center, height=60, width=80, amplitude=40.0,
+                    sigma=1.6):
+        """A bright curve at column `center(row)`, drawn with a soft profile.
+
+        Returns (image, centers) where centers[row] is the true column, so a test
+        can say how far the detector's sub-pixel answer sits from the truth.
+        """
+        image = np.zeros((height, width))
+        centers = np.array([center(row) for row in range(height)])
+        for row, col in enumerate(centers):
+            if not np.isfinite(col):
+                continue
+            low = max(0, int(col) - 4)
+            high = min(width, int(col) + 5)
+            for column in range(low, high):
+                image[row, column] += amplitude * np.exp(
+                    -0.5 * ((column - col) / sigma) ** 2)
+        return image, centers
+
+    def test_ridge_localizes_a_straight_line_at_several_angles(self):
+        # A line that runs straight down the frame, one that runs at 45 degrees,
+        # and one that runs almost across it: the band tracer handles the first
+        # and fails the last, but a ridge is a ridge whichever way it runs.
+        for slope, label in ((0.1, "near-vertical"), (1.0, "forty-five"),
+                             (0.0, "vertical")):
+            image, centers = self.curve_image(
+                lambda row, slope=slope: 40.0 + slope * row)
+            points = self.scene.ridge_points(image)
+            self.assertGreater(len(points), 40, label)
+            errors = [abs(point["col"] - (40.0 + slope * point["row"]))
+                      for point in points]
+            self.assertLess(sum(errors) / len(errors), 0.5,
+                            "%s localization" % label)
+
+    def test_ridge_follows_a_line_that_bends_toward_horizontal(self):
+        # A sine curve in column against row: near its extremes the line runs
+        # almost across the frame, which is where the band tracer loses it. The
+        # detector should still put a sub-pixel point on it along its length.
+        image, centers = self.curve_image(
+            lambda row: 40.0 + 12.0 * np.sin(row / 60.0 * np.pi))
+        points = self.scene.ridge_points(image)
+        rows_covered = {int(point["row"]) for point in points}
+        self.assertGreater(len(rows_covered), 40)
+        errors = [abs(point["col"]
+                      - (40.0 + 12.0 * np.sin(point["row"] / 60.0 * np.pi)))
+                  for point in points]
+        self.assertLess(sum(errors) / len(errors), 0.5)
+
+    def test_ridge_recovers_a_curve_the_band_profile_cannot(self):
+        # The point of the detector, stated as a comparison: on the same curved
+        # frame, the row-max profile the band tracer reads collapses the single
+        # curve into a handful of spurious peaks, while the ridge detector puts a
+        # point on the curve across most of its height.
+        image, centers = self.curve_image(
+            lambda row: 40.0 + 12.0 * np.sin(row / 60.0 * np.pi))
+        profile = image.max(axis=0)
+        band_peaks = self.scene.line_centers(profile, min_score=1,
+                                             min_prominence=8,
+                                             min_separation=4)
+        points = self.scene.ridge_points(image)
+        rows_covered = {int(point["row"]) for point in points}
+        # The band profile invents a few peaks and describes no curve; the ridge
+        # detector covers the curve's own height.
+        self.assertLess(len(band_peaks), 6)
+        self.assertGreater(len(rows_covered), 3 * len(band_peaks))
+
 
 class PikaDistanceSweepTests(unittest.TestCase):
     """The bench driver that walks the distance sweep the scene fit needs.

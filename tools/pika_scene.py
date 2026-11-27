@@ -243,6 +243,41 @@ TRACE_ROW_STEP = 4
 # line into its neighbour halfway along a run.
 TRACE_AMBIGUOUS_RATIO = 0.6
 
+# --- Following the lines as curves, not as across(along) --------------------
+# The band tracer above answers "where is this line on this row", which is the
+# right question for a line that runs top to bottom and drifts a little. It is
+# the wrong question for a line that bends toward horizontal: there the line
+# occupies many columns of one row at once, so the band's row-max profile
+# smears it into a plateau and `line_centers` finds no peak to follow. Measured
+# on the curved target, that is exactly where the tracer loses lines - near the
+# top of the dome, where the lines run almost across the frame.
+#
+# A ridge detector asks a question that does not depend on which way the line
+# runs: at each pixel, is intensity a local maximum along some direction, and
+# how strong is that maximum? That is the second derivative of the image along
+# the direction it falls fastest (the dominant eigenvalue of the Hessian), and a
+# bright line is where that eigenvalue is strongly negative. The eigenvector
+# gives the line's normal, so the line's own direction comes free, and the
+# sub-pixel center is the Newton step to where the first derivative along that
+# normal crosses zero. This is Steger's curvilinear ridge, built here from
+# numpy convolutions because the toolchain has numpy and nothing else.
+RIDGE_SIGMA = 1.4
+# The dominant Hessian eigenvalue a pixel must reach, in levels, to be a ridge.
+# A line one to two pixels wide after the RIDGE_SIGMA smoothing gives a second
+# derivative of a few levels; the noise floor of a difference buffer is ~0.03
+# levels, so this sits far above noise and below a real line. It is a floor
+# scaled by the scene's own threshold at the call site, not an absolute.
+RIDGE_MIN_STRENGTH = 1.0
+# How far the Newton step may move a ridge point off its pixel. More than one
+# pixel means the quadratic model does not hold here - a corner, a crossing, a
+# saturated top - and the point is refused rather than trusted.
+RIDGE_MAX_OFFSET = 1.0
+# A ridge point survives only if it is the strongest along its own normal within
+# this radius, which is what keeps one line from producing a stack of parallel
+# ridge points across its width.
+RIDGE_SUPPRESS_RADIUS = 2
+
+
 
 def pattern_difference(lit, ambient):
     """The projected pattern: lit minus ambient, signed, as int32.
@@ -1056,6 +1091,135 @@ def track_repeat(patterns, track, axis, min_signal, lit_frames=None,
             'spread': (float(max(positions) - min(positions))
                        if len(positions) > 1 else 0.0),
             'std': (statistics.pstdev(positions) if len(positions) > 1 else 0.0)}
+def _gaussian_derivatives(sigma):
+    """A 1-D Gaussian and its first and second derivatives, area-normalized."""
+    radius = max(1, int(math.ceil(3.0 * sigma)))
+    x = np.arange(-radius, radius + 1, dtype=float)
+    g = np.exp(-0.5 * (x / sigma) ** 2)
+    g = g / g.sum()
+    g1 = -(x / (sigma * sigma)) * g
+    g2 = ((x * x - sigma * sigma) / (sigma ** 4)) * g
+    return g, g1, g2
+
+
+def _convolve_axis(arr, kernel, axis):
+    """True-convolve `arr` along `axis` with a 1-D kernel, edge-replicated.
+
+    Edge replication, not zero padding: a line that runs off the frame edge is
+    still a line there, and padding with zeros would read the edge as a fall-off
+    and invent a ridge along the border.
+    """
+    radius = (len(kernel) - 1) // 2
+    pad = [(0, 0)] * arr.ndim
+    pad[axis] = (radius, radius)
+    padded = np.pad(arr, pad, mode='edge')
+    return np.apply_along_axis(
+        lambda vector: np.convolve(vector, kernel, mode='valid'), axis, padded)
+
+
+def _smooth_deriv(image, row_kernel, col_kernel):
+    """Separable derivative of the Gaussian-smoothed image.
+
+    `row_kernel` runs down axis 0 (rows), `col_kernel` across axis 1 (columns).
+    Passing (g, g2) gives the second derivative along columns, (g1, g1) the mixed
+    derivative, and so on.
+    """
+    return _convolve_axis(_convolve_axis(image, row_kernel, 0), col_kernel, 1)
+
+
+def ridge_points(values, min_strength=RIDGE_MIN_STRENGTH, sigma=RIDGE_SIGMA,
+                 max_offset=RIDGE_MAX_OFFSET,
+                 suppress_radius=RIDGE_SUPPRESS_RADIUS):
+    """Sub-pixel centers of bright ridges, with their local direction.
+
+    Returns a list of {'row', 'col', 'strength', 'tx', 'ty'} dicts, one per ridge
+    point, where (row, col) is the sub-pixel center of the line, `strength` is
+    how sharply intensity falls across it (the magnitude of the dominant Hessian
+    eigenvalue, in levels), and (tx, ty) is the unit tangent along the line.
+
+    This is the question the band tracer cannot ask: it does not assume the line
+    runs top to bottom, so it finds a line that bends toward horizontal just as
+    well as one that runs straight down the frame. At each pixel the image's
+    Hessian is formed from Gaussian derivatives; its dominant eigenvector is the
+    direction intensity falls fastest (the line's normal), and the eigenvalue is
+    how fast - a bright line is where that eigenvalue is strongly negative. The
+    center is the Newton step along the normal to where the first derivative
+    crosses zero, kept only where that step is under `max_offset` pixels (a
+    larger step means the quadratic model has broken down: a corner, a crossing,
+    a clipped top). Points are thinned to one across the line's width by keeping
+    only the strongest along its own normal.
+
+    `min_strength` is a floor in levels; the caller scales it to the scene the
+    same way the rest of the tool scales to `min_signal`.
+    """
+    image = np.asarray(values, dtype=float)
+    if image.ndim != 2 or min(image.shape) < 3:
+        return []
+    g, g1, g2 = _gaussian_derivatives(sigma)
+    lxx = _smooth_deriv(image, g, g2)
+    lyy = _smooth_deriv(image, g2, g)
+    lxy = _smooth_deriv(image, g1, g1)
+    lx = _smooth_deriv(image, g, g1)
+    ly = _smooth_deriv(image, g1, g)
+
+    trace = lxx + lyy
+    det = lxx * lyy - lxy * lxy
+    disc = np.sqrt(np.maximum(trace * trace - 4.0 * det, 0.0))
+    lam_hi = 0.5 * (trace + disc)
+    lam_lo = 0.5 * (trace - disc)
+    take_hi = np.abs(lam_hi) >= np.abs(lam_lo)
+    dominant = np.where(take_hi, lam_hi, lam_lo)
+
+    # Eigenvector of the dominant eigenvalue, from whichever of the two rows of
+    # (H - lam*I) has the larger norm, so a near-degenerate Hessian does not
+    # divide a zero vector by itself.
+    a_x, a_y = lxy, dominant - lxx
+    b_x, b_y = dominant - lyy, lxy
+    a_norm = np.hypot(a_x, a_y)
+    b_norm = np.hypot(b_x, b_y)
+    use_a = a_norm >= b_norm
+    norm_x = np.where(use_a, a_x, b_x)
+    norm_y = np.where(use_a, a_y, b_y)
+    norm = np.maximum(np.where(use_a, a_norm, b_norm), 1e-9)
+    nx = norm_x / norm
+    ny = norm_y / norm
+
+    # Newton step to the ridge center along the normal: the first derivative
+    # along the normal divided by the second (which is the eigenvalue itself).
+    directional = nx * lx + ny * ly
+    with np.errstate(divide='ignore', invalid='ignore'):
+        offset = -directional / dominant
+    strength = -dominant  # positive where intensity peaks across the direction
+
+    rows, cols = np.mgrid[0:image.shape[0], 0:image.shape[1]]
+    keep = ((dominant <= -float(min_strength))
+            & np.isfinite(offset) & (np.abs(offset) <= float(max_offset)))
+
+    # Non-maximum suppression along the normal: a point is kept only if it is at
+    # least as strong as its neighbours a step, two steps, ... along the normal.
+    for step in range(1, int(suppress_radius) + 1):
+        for sign in (-1, 1):
+            near = np.rint(rows + sign * step * ny).astype(int)
+            ncol = np.rint(cols + sign * step * nx).astype(int)
+            inside = ((near >= 0) & (near < image.shape[0])
+                      & (ncol >= 0) & (ncol < image.shape[1]))
+            neighbour = strength[np.clip(near, 0, image.shape[0] - 1),
+                                np.clip(ncol, 0, image.shape[1] - 1)]
+            keep &= (strength >= neighbour) | (~inside)
+
+    points = []
+    for row, col in zip(*np.nonzero(keep)):
+        shift = float(offset[row, col])
+        points.append({
+            'row': float(row) + shift * float(ny[row, col]),
+            'col': float(col) + shift * float(nx[row, col]),
+            'strength': float(strength[row, col]),
+            'tx': float(-ny[row, col]),
+            'ty': float(nx[row, col]),
+        })
+    return points
+
+
 
 
 def _same_line(a, b, tolerance=LINE_MATCH_ROWS):

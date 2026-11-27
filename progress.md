@@ -3013,4 +3013,39 @@ per-band 1-D peaks. That is a substantial change to `pika_scene.trace_lines` and
 its band-max profile, deliberately left as follow-up work.
 
 
+## 2026-11-27 — tracer/decoder improvement plan (ACT)
+
+Approved plan: make the pipeline tolerant of shape/distance by design. Order:
+(1) replay diagnostics + regression fixtures; (2) 2-D ridge detection + fragment
+tracing (keep old tracer for comparison); (3) multi-hypothesis identity decoding
+(explicit ambiguity, no trusted rank fallback); (4) wider calibration + known-shape
+validation; (5) Rust parity + perf.
+
+Root cause of distance/shape sensitivity (confirmed by reading the code):
+- `trace_lines` models each line as across(along) (one column per row) and
+  collapses each band with `work[start:stop,:].max(axis=0)`. A line that bends
+  toward horizontal sweeps many columns inside one band -> plateau -> `line_centers`
+  finds no peak -> line undetected there. This is representational, not a tuning gap.
+- `match_tracks_to_lines` assumes a single shared offset (B/d) across all lines;
+  an object with different depths per line violates it. `reconstruct` falls back to
+  rank identity when position matching is incomplete -> wrong identities can be
+  silently trusted.
+- Calibration fit uses only 200/300 mm; lateral scale flagged provisional.
+
+### Increment A (DONE): 2-D Hessian ridge detector primitive
+`ridge_points()` in tools/pika_scene.py — pure-numpy (no scipy/cv2). Gaussian
+derivatives -> 2x2 Hessian -> dominant eigenvector = line normal; subpixel center
+by Newton step along the normal; strength = |dominant eigenvalue|; non-maximum
+suppression along the normal. Orientation-agnostic, so it localizes a line where
+the band-max profile cannot. Tests in PikaSceneTests: straight line at several
+angles localized to sub-pixel; a curved line detected along its whole length
+where the band-max profile finds nothing in the flat top.
+
+### Next increments
+- B: link ridge points into ordered curve fragments (tangent continuity).
+- C: emit tracks in the existing track-dict format from curves; show a curved
+  line yields a track where trace_lines yields none.
+- D: multi-hypothesis identity decoding; remove trusted rank fallback.
+- E: calibration coverage + known-shape validation; Rust parity.
+
 
