@@ -6,6 +6,7 @@ import io
 import json
 import math
 import os
+import random
 import statistics
 import struct
 import subprocess
@@ -626,6 +627,10 @@ class PikaCaptureTests(unittest.TestCase):
         self.assertTrue(bimodal)
         self.assertAlmostEqual(gap, 3.72)
         self.assertAlmostEqual(noise, 0.0)
+        # A flat scene with the projector driven measured ~0.45 between its two
+        # clusters, so that still has to count as alternation.
+        flat_lit = [18.5] * 8 + [18.95] * 8
+        self.assertTrue(self.cap.bimodality(flat_lit)[2])
         # An unlit run drifts over a fraction of a level with no jump bigger
         # than its own spread.
         unlit = [16.00, 16.05, 16.10, 16.15, 16.20, 16.25, 16.30, 16.33]
@@ -2292,6 +2297,223 @@ class PikaFixtureEvidenceTests(unittest.TestCase):
             cal.decode(4034, PikaCalibrationReadTests.WORK_MODES)[0])
 
 
+class PikaParamStoreTests(unittest.TestCase):
+    """tools/pika_param_store.py: the opcode-25 addressed read of the store.
+
+    The fixture is the vendor app's own parameter-store sweep, carved out of a
+    gitignored capture. The counts RE_NOTES quotes for it and the record
+    framing the notes now describe are asserted here against the bytes, so a
+    note that goes stale fails a test instead of sitting in the docs.
+    """
+
+    FIXTURE = ROOT / "tests" / "fixtures" / "pika" / "laser-param-store.pcapng"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tool = load_module("pika_param_store",
+                               ROOT / "tools" / "pika_param_store.py")
+        if not cls.FIXTURE.exists():
+            raise AssertionError(
+                "%s is missing; rebuild it with python3 "
+                "tools/re_probe/pika_fixture_extract.py "
+                "captures/<capture>.pcapng --set --prefix laser-param-store"
+                % cls.FIXTURE)
+        cls.pages = cls.tool.pages_from_capture(str(cls.FIXTURE))
+
+    def test_every_request_in_the_sweep_is_answered(self):
+        self.assertEqual(len(self.pages), 162)
+        self.assertEqual(sum(1 for p in self.pages if not p["warnings"]), 162)
+        self.assertEqual(len({p["address"] for p in self.pages}), 151)
+
+    def test_answers_come_back_on_a_different_selector_than_the_question(self):
+        """The request goes out on selector 2, its answer is read on selector 3.
+
+        Pairing the two positionally, or filtering replies down to the
+        selector the request used, drops every answer - and the tool would
+        then report an empty store rather than an error, which is how this
+        cost time the first time round.
+        """
+        self.assertEqual({p["request_selector"] for p in self.pages}, {2})
+        self.assertEqual({p["reply_selector"] for p in self.pages}, {3})
+
+    def test_each_answer_is_exactly_the_length_that_was_asked_for(self):
+        for page in self.pages:
+            self.assertEqual(len(page["data"]), page["size"],
+                             "address %s answered %d bytes for a %d-byte "
+                             "request" % (hex(page["address"]),
+                                          len(page["data"]), page["size"]))
+
+    def test_a_page_of_zeros_is_a_zero_page_and_not_content(self):
+        """`if data` is true for 768 zero bytes, so the split has to be made."""
+        self.assertEqual(sum(1 for p in self.pages if not any(p["data"])), 111)
+        summary = self.tool.summarize(self.pages)
+        self.assertEqual(summary["zero_pages"], 111)
+        self.assertEqual(summary["content_pages"], 51)
+        # 51 content pages, 50 distinct payloads: the 0x14000 block was read
+        # twice and came back byte-identical.
+        self.assertEqual(summary["content_payloads_distinct"], 50)
+
+    def test_the_sweep_is_three_contiguous_runs(self):
+        self.assertEqual(self.tool.summarize(self.pages)["runs"], [
+            {"start": "0x400", "end": "0xc400", "pages": 65},
+            {"start": "0x14000", "end": "0x18000", "pages": 22},
+            {"start": "0x1e000", "end": "0x2a000", "pages": 64},
+        ])
+
+    def test_the_store_is_six_record_headers(self):
+        found = self.tool.records(self.pages)
+        self.assertEqual([r["address"] for r in found],
+                         [0x400, 0x8400, 0xa400, 0x14000, 0x16000, 0x1e000])
+        self.assertEqual([r["name"] for r in found],
+                         ["spot_mode", "LAS_L_SCAN_CE", "",
+                          "LAS_L_SCAN_CE", "", "spot_mode"])
+        for record in found:
+            self.assertEqual(record["magic"] >> 16, 0x4644)
+            self.assertEqual(record["inner_magic"] >> 16, 0x4644)
+            # The framing is exactly this long, and the total length is the
+            # framing plus a whole number of the inner length - true for all
+            # six, which is what makes it a length field and not a coincidence.
+            self.assertEqual(
+                record["total_length"],
+                self.tool.HEADER_BYTES + record["blocks"] * record["inner_length"])
+
+
+    def test_two_records_name_another_address_and_are_not_identical_to_it(self):
+        """0x8400 and 0xa400 carry the address of a record living elsewhere.
+
+        They are not byte-identical to the records they name, so calling them
+        backups would be a claim the bytes do not support; `is_own` is what the
+        tool reports.
+        """
+        by_address = {r["address"]: r
+                      for r in self.tool.records(self.pages)}
+        for here, there in ((0x8400, 0x14000), (0xa400, 0x16000)):
+            self.assertFalse(by_address[here]["is_own"])
+            self.assertEqual(by_address[here]["self_address"], there)
+            self.assertNotEqual(by_address[here]["payload_sha256"],
+                                by_address[there]["payload_sha256"])
+        self.assertTrue(all(by_address[a]["is_own"]
+                            for a in (0x400, 0x14000, 0x16000, 0x1e000)))
+
+    def test_float_tables_are_not_read_as_record_headers(self):
+        """'DF' is common in float32 payloads; the header checks earn their keep.
+
+        Without the reserved-block and length-consistency checks, a page of
+        calibration floats reports structure that is not there.
+        """
+        random.seed(20261125)
+        noise = b"".join(struct.pack("<f", random.uniform(-1e3, 1e3))
+                         for _ in range(20000))
+        self.assertEqual(
+            sum(1 for off in range(0, len(noise) - self.tool.HEADER_BYTES, 4)
+                if self.tool.record_at(noise, 0, off)), 0)
+
+    def test_an_unanswered_page_is_not_stitched_in_as_zeros(self):
+        """A missing page and a zero page are different findings."""
+        answered = {"address": 0x400, "size": 8, "data": b"\xff" * 8,
+                    "warnings": []}
+        missing = {"address": 0x408, "size": 8, "data": b"",
+                   "warnings": ["no reply carries request id 7"]}
+        base, blob, gaps = self.tool.stitch([answered, missing])
+        self.assertEqual(base, 0x400)
+        self.assertEqual(blob, b"\xff" * 8)
+        self.assertEqual(gaps, [])
+
+    def test_a_repeat_that_does_not_agree_is_reported_not_folded_in(self):
+        pages = [{"address": 0x400, "size": 4, "data": b"\x01\x00\x00\x00",
+                  "warnings": []},
+                 {"address": 0x400, "size": 4, "data": b"\x02\x00\x00\x00",
+                  "warnings": []}]
+        entry = self.tool.repeats(pages)[0]
+        self.assertEqual(entry["reads"], 2)
+        self.assertFalse(entry["agree"])
+        self.assertIn("did not agree", entry["warning"])
+
+    def test_the_plan_covers_the_evidenced_ranges_exactly_and_no_further(self):
+        """Reading past the end of a range the app read is a blind sweep."""
+        plan = self.tool.plan_pages(self.tool.EVIDENCED_RANGES)
+        self.assertEqual(sum(size for _, size in plan),
+                         sum(hi - lo for lo, hi in self.tool.EVIDENCED_RANGES))
+        self.assertTrue(all(address % 4 == 0 for address, _ in plan))
+        self.assertTrue(all(size % 2 == 0 for _, size in plan),
+                        "the opcode counts half-words, so an odd size is a "
+                        "request the device cannot answer")
+        # A range that is not a whole number of pages gets its last partial
+        # page at its real length rather than padded up to the page size.
+        self.assertEqual([(hex(a), s) for a, s in
+                          self.tool.plan_pages([(0x400, 0x406)])],
+                         [("0x400", 6)])
+
+    class _FakeTransport:
+        """Answers opcode-25 reads at a chosen width and records every frame.
+
+        Only what `read_page_live` touches is implemented, so a live path that
+        reaches for anything else fails here rather than on a bench unit.
+        """
+
+        def __init__(self, widest=778, answer_bytes=None):
+            self.selector = 2
+            self.widest = widest
+            self.answer_bytes = answer_bytes
+            self.frames = []
+            self.closed = False
+
+        def get_len(self, selector=None):
+            return 64
+
+        def use_wide_reply(self, min_payload_bytes, max_selector=16):
+            if min_payload_bytes > self.widest:
+                return None
+            return (3, self.widest)
+
+        def transceive(self, frame):
+            self.frames.append(frame)
+            size = 768 if self.answer_bytes is None else self.answer_bytes
+            return {'error': None, 'data': bytes(size), 'declared': size + 8}
+
+        def close(self):
+            self.closed = True
+
+    def test_a_page_too_wide_for_any_control_is_not_read_at_all(self):
+        """A truncated answer looks exactly like a short page, so it is skipped."""
+        transport = self._FakeTransport(widest=64)
+        page = self.tool.read_page_live(transport, 0x400, 768)
+        self.assertEqual(transport.frames, [],
+                         'a page that cannot come back whole must not be '
+                         'attempted - the loss would be silent')
+        self.assertIn('not read at all', ' '.join(page['warnings']))
+
+    def test_the_reply_control_is_widened_before_the_request_goes_out(self):
+        transport = self._FakeTransport(widest=778)
+        page = self.tool.read_page_live(transport, 0x400, 768)
+        self.assertEqual(len(transport.frames), 1)
+        self.assertEqual(page['reply_selector'], 3)
+        self.assertEqual(page['reply_length'], 778)
+        self.assertEqual(len(page['data']), 768)
+
+    def test_a_short_answer_is_reported_and_not_padded_out_to_a_page(self):
+        transport = self._FakeTransport(widest=778, answer_bytes=54)
+        page = self.tool.read_page_live(transport, 0x400, 768)
+        self.assertEqual(len(page['data']), 54)
+        self.assertIn('answered 54 bytes for a 768-byte request',
+                      ' '.join(page['warnings']))
+
+    def test_the_reader_puts_no_write_on_the_wire(self):
+        """The notes call this tool read-only; the source has to agree.
+
+        Opcode 25 has no INIT/FINISH session to open, and the only frame this
+        tool builds is the addressed read. A write here would change a
+        calibration store on a bench unit while the docs say it is being
+        inventoried.
+        """
+        source = (ROOT / "tools" / "pika_param_store.py").read_text()
+        self.assertEqual(self.tool.OPCODE_READ_PARAM_STORE, 25)
+        self.assertIn("build_read_param_store", source)
+        for forbidden in ("build_set_structure", "set_cur(", "SET_CUR"):
+            self.assertNotIn(forbidden, source,
+                             "%s would make this tool a writer" % forbidden)
+
+
 class PikaXuSelectorProbeTests(unittest.TestCase):
     """tools/re_probe/pika_xu_selector_probe.py against a fake that answers
     GET_LEN per selector and truncates replies to the control they are read
@@ -3832,6 +4054,155 @@ class PikaSceneTests(unittest.TestCase):
         self.assertEqual(tracks[0]["ambiguous"], 0)
         self.assertEqual(tracks[0]["weak"], 0)
 
+    def test_a_row_whose_line_was_saturated_is_not_read_as_a_position(self):
+        # A saturated pixel is not merely flat-topped: it is flat-topped on one
+        # side, so the centroid of the profile is built on a shoulder that was
+        # cut away and moves towards the side that kept its top. The difference
+        # survives the subtraction, because the difference of a saturated lit
+        # frame and a dark ambient frame is still a tall number. Only the lit
+        # frame says so, so the lit frame is what refuses the row.
+        import numpy
+        rows, columns = 120, 60
+        frame = numpy.zeros((rows, columns))
+        lit = numpy.zeros((rows, columns))
+        truth = []
+        clipped = set()
+        for row in range(rows):
+            centre = 20.0 + 0.2 * row
+            truth.append(centre)
+            for offset in range(-3, 4):
+                column = int(round(centre)) + offset
+                if 0 <= column < columns:
+                    frame[row, column] = 60.0 * numpy.exp(
+                        -((column - centre) ** 2) / (2 * 1.2 ** 2))
+            if row % 8 < 4:
+                # The left shoulder of the line maxed the sensor out. What the
+                # pattern difference holds there is still large, and it is on
+                # one side of the peak.
+                column = int(round(centre)) - 1
+                frame[row, column] = 240.0
+                lit[row, column] = 255.0
+                clipped.add(row)
+
+        # Read without the lit frame, those rows are believed, and they are
+        # wrong by close to a column - far more than the sub-pixel the fit is
+        # asking for, and wrong in one direction, which is worse than noise.
+        unguarded, _axis = self.scene.trace_lines(frame, min_signal=5.0, band=16)
+        self.assertEqual(unguarded[0]["clipped"], 0)
+        errors = {int(along): position - truth[int(along)]
+                  for along, position in unguarded[0]["rows"]}
+        self.assertGreater(max(abs(errors[row]) for row in clipped & set(errors)),
+                           0.3)
+        self.assertLess(max(abs(errors[row])
+                            for row in set(errors) - clipped), 0.05)
+
+        # With it, the row is refused and counted, and what is left is as
+        # accurate as the rows that were never saturated.
+        guarded, _axis = self.scene.trace_lines(frame, min_signal=5.0, band=16,
+                                                lit=lit)
+        track = guarded[0]
+        self.assertEqual(track["clipped"], len(clipped & set(errors)))
+        self.assertEqual(track["weak"], 0)
+        self.assertEqual(track["ambiguous"], 0)
+        self.assertGreater(len(track["rows"]), 0)
+        for along, position in track["rows"]:
+            self.assertNotIn(int(along), clipped)
+            self.assertLess(abs(position - truth[int(along)]), 0.05)
+        # The line's own position moves when the biased rows stop pulling it,
+        # which is the point: the bias was in the identity of the line, not only
+        # in the depth that comes out of it.
+        self.assertLess(abs(unguarded[0]["mid"] - track["mid"]), 1.0)
+        self.assertGreater(abs(unguarded[0]["mid"] - track["mid"]), 0.3)
+
+    def test_a_saturated_pixel_away_from_the_peak_does_not_refuse_the_row(self):
+        # The check is of the pixels the centroid is actually built on. A
+        # saturated pixel inside the search window but off the line's own top is
+        # not a clipped reading of the line - on a glossy target the ambient
+        # frame is nearly as bright there as the lit one, so the difference
+        # there is small and the line's profile is untouched. Refusing the row
+        # for it would throw away good rows across the whole frame.
+        import numpy
+        rows, columns = 60, 60
+        frame = numpy.zeros((rows, columns))
+        lit = numpy.zeros((rows, columns))
+        for row in range(rows):
+            centre = 20.0 + 0.2 * row
+            for offset in range(-3, 4):
+                column = int(round(centre)) + offset
+                if 0 <= column < columns:
+                    frame[row, column] = 60.0 * numpy.exp(
+                        -((column - centre) ** 2) / (2 * 1.2 ** 2))
+            # Six columns off the peak: inside the tracer's search window, and
+            # maxed out in the lit frame.
+            column = int(round(centre)) + 6
+            lit[row, column] = 255.0
+            frame[row, column] = 3.0
+        tracks, _axis = self.scene.trace_lines(frame, min_signal=5.0, band=16,
+                                               lit=lit)
+        self.assertEqual(tracks[0]["clipped"], 0)
+        self.assertEqual(tracks[0]["ambiguous"], 0)
+        self.assertGreater(len(tracks[0]["rows"]), rows // 4 - 1)
+        for along, position in tracks[0]["rows"]:
+            self.assertLess(abs(position - (20.0 + 0.2 * int(along))), 0.05)
+
+    def test_a_line_saturated_on_part_of_its_length_is_traced_on_the_rest(self):
+        # The tracer is not the only place this matters: the scene analysis is
+        # what hands the tracer its lit frame, and that frame has to be turned
+        # the same way the pattern is - which is a different thing for each of
+        # the two axes the lines can run on. A line whose first half maxes the
+        # sensor out has to be read on its second half and reported as partly
+        # refused, whichever way it runs.
+        def frames(vertical, height, width, at):
+            """One observation: a line at `at`, its first half saturated."""
+            ambient = [[20] * width for _ in range(height)]
+            lit = [[20] * width for _ in range(height)]
+            along_length = height if vertical else width
+            across_length = width if vertical else height
+            for main in range(along_length):
+                for offset, level in ((-1, 4), (0, 30), (1, 4)):
+                    if not 0 <= at + offset < across_length:
+                        continue
+                    if vertical:
+                        lit[main][at + offset] += level
+                    else:
+                        lit[at + offset][main] += level
+            for main in range(along_length // 2):
+                # The difference holds 235 there - a taller line, not a clipped
+                # one, to anything that only looks at the difference.
+                if vertical:
+                    lit[main][at] = 255
+                else:
+                    lit[at][main] = 255
+            pack = lambda grid: bytes(min(255, v) for row in grid for v in row)
+            return pack(ambient), pack(lit)
+
+        for vertical, height, width, at in ((False, 12, 24, 6), (True, 40, 24, 10)):
+            ambient, lit = frames(vertical, height, width, at)
+            result = self.measure([(ambient, lit)], size=(width, height))
+            where = 'top to bottom' if vertical else 'across'
+            self.assertGreater(result['lit_clipped_pixels'], 0, where)
+            self.assertEqual(len(result['tracks']), 1, where)
+            track = result['tracks'][0]
+            self.assertGreater(track['clipped'], 0, where)
+            self.assertTrue(track['rows'], '%s: nothing survived' % where)
+            # What survived is the half that was never clipped. The refinement
+            # reads every `row_step`-th position along the line, so the half
+            # that maxed the sensor out costs that many samples of the line,
+            # and the rest of it is still read at its true position.
+            clipped_from = (height if vertical else width)
+            step = track['row_step']
+            inside = (clipped_from // 2 + step - 1) // step
+            self.assertAlmostEqual(track['clipped'], inside, delta=1,
+                                   msg='%s: %d refused, %d sampled inside'
+                                   % (where, track['clipped'], inside))
+            for along, position in track['rows']:
+                self.assertGreaterEqual(along, clipped_from // 2,
+                                        '%s: row %s read inside the clipped '
+                                        'half' % (where, along))
+                self.assertAlmostEqual(position, float(at), places=3,
+                                       msg='%s: %s' % (where, position))
+
+
     def test_the_band_is_sized_off_the_axis_the_lines_run_along(self):
         # A band has to be short against the direction the lines run along, and
         # which extent that is depends on which way the lines go: the height for
@@ -3854,6 +4225,33 @@ class PikaSceneTests(unittest.TestCase):
             self.assertGreaterEqual(len(track["points"]), 3)
             self.assertGreater(track["span"], 0.7)
             self.assertAlmostEqual(track["width"], 2.0)
+
+    def test_a_wide_line_with_a_bump_in_its_top_is_still_one_line(self):
+        # A line wide enough to cover several columns gives a plateau in the band
+        # profile, and a plateau's top is not perfectly flat: the max over the
+        # rows of a band leaves a wiggle a couple of levels deep. The prominence
+        # of the plateau's peak has to be measured against the deep valley that
+        # separates it from the next line, not against that internal wiggle -
+        # otherwise a line that is unmistakably there (here level 32 against a
+        # threshold of 10) is thrown out for want of a valley, and the whole
+        # track starves. Measured on the bench: flat-150mm-r2 reported six lines
+        # where the same scene reported seven, the missing one a wide line at
+        # column 448 whose top dips 32.1, 29.9, 31.4 across four columns.
+        import numpy
+        rows, columns = 96, 48
+        frame = numpy.zeros((rows, columns))
+        for row in range(rows):
+            # A vertical line at column 20, four columns wide, its top bumped:
+            # 32, then a two-level dip to 29, back up to 31, then away.
+            for column, level in ((19, 12.0), (20, 32.0), (21, 29.0),
+                                  (22, 31.0), (23, 25.0), (24, 10.0)):
+                frame[row, column] = level
+        tracks, axis = self.scene.trace_lines(frame, min_signal=10.0, band=16,
+                                              axis="vertical")
+        self.assertEqual(axis, "vertical")
+        self.assertEqual(len(tracks), 1)
+        self.assertLess(abs(tracks[0]["mid"] - 20.0), 1.5)
+        self.assertGreater(tracks[0]["span"], 0.5)
 
     def test_a_control_run_is_taken_out_of_the_pattern_and_reported(self):
         # A period's two tagged buffers are not the same instrument: a run with
@@ -5850,6 +6248,33 @@ class PikaDepthTests(unittest.TestCase):
             self.assertAlmostEqual(point["depth_mm"], 250.0, places=6)
             self.assertAlmostEqual(point["distance_error_mm"], 0.0, places=6)
             self.assertNotIn("x_mm", point)
+
+    def test_a_scene_with_no_tape_reading_of_its_own_still_comes_back(self):
+        # The tape reading is what a depth is scored against, not what it is
+        # computed from: the inversion asks only where the line was traced and
+        # what that line's fit says about the position. A scene nobody measured
+        # - which is every scene a real scan will ever hold, and every recording
+        # whose distance was never taped - therefore still comes back as depth,
+        # with the error column left empty rather than the whole map.
+        calibration = self.depth.build_calibration(self.sweep())
+        scene = self.capture("unmeasured", 250.0)
+        scene.pop("distance_mm")
+        result = self.depth.reconstruct(scene, calibration)
+        self.assertEqual(result["status"], "reconstructed")
+        self.assertEqual(result["counts"], {})
+        self.assertEqual(result["rejected"], [])
+        self.assertEqual(len(result["points"]), 3 * len(list(self.ROWS)))
+        for point in result["points"]:
+            self.assertAlmostEqual(point["depth_mm"], 250.0, places=6)
+            self.assertNotIn("distance_error_mm", point)
+        # The distance is still what the fit is a line through, so the same
+        # scene stays out of a calibration: a position with no distance on it
+        # cannot be put on the line the fit draws through distances.
+        self.assertEqual(self.depth.line_samples(scene), [])
+        calibration = self.depth.build_calibration(self.sweep() + [scene])
+        self.assertEqual([source["distance_mm"]
+                          for source in calibration["sources"]],
+                         [200.0, 200.0, 300.0, 300.0])
 
     def test_the_shape_order_is_chosen_on_a_capture_the_fit_was_not_shown(self):
         # The distances are fixed by the bench, so the only question the training

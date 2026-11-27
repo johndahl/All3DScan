@@ -41,6 +41,15 @@ What this tool does with that:
     two differences says how much.
   * Refuses saturated columns rather than centroiding them: a clipped peak has no
     centroid, and counting how many were dropped is what makes the rest believable.
+    The same guard runs row by row along a traced line, where a clip is worse than
+    a flat top: a profile with one side of its top flattened centroids to the side
+    that still has a top, so the row returns a position that is wrong by a fraction
+    of a line rather than no position at all. Each track carries the count as
+    `clipped`. Measured on the recordings, what puts a clipped row in the trace is
+    the exposure and not the target distance: the m4 bench set refuses none of its
+    1400 traced rows per capture (0 to 229 clipped lit pixels in 1.2 million, none
+    of them where a line is being read), while the over-exposed cardboard scene of
+    captures/m3-target refuses 0.1% at 400 us, 8% at 1000 us and 24% at 2000 us.
   * Tags the result with the distance the target was actually placed at, so a set
     of runs becomes a dataset, and `--fit` reports how the line position moves
     with that distance - which is the resolution a depth decoder would inherit.
@@ -359,15 +368,35 @@ def pattern_shape(pattern, threshold, width):
 
 
 def _valley(profile, peak, direction, min_separation):
-    """How low the profile falls from `peak` before rising again, in one direction."""
-    lowest = profile[peak]
+    """How low the profile falls from `peak` before reaching higher ground.
+
+    This is the prominence's key col: the lowest point that has to be crossed to
+    get from `peak` to any point taller than it, in one direction. Walking to
+    higher ground rather than stopping at the first rise is what makes the
+    measure survive a wide line whose top is not flat. A line several columns
+    wide gives a plateau, and the max over a band's rows leaves a wiggle a couple
+    of levels deep in that plateau; stopping at the first rise reads that wiggle
+    as the valley beside the peak, so the peak's prominence is measured against
+    its own top and the line is thrown out for want of a valley. Measured on the
+    bench: flat-150mm-r2 reported six lines where the same scene reported seven,
+    the missing one a wide line at column 448 whose top dips 32.1, 29.9, 31.4.
+
+    A shoulder on the flank of a taller line is still refused: walking toward
+    that line reaches ground higher than the shoulder immediately, so the lowest
+    point on the path is the shoulder's own level and its prominence is nothing.
+    Where no taller ground is reached before the step limit, the minimum walked
+    to is the valley - the line is the tallest thing in that direction.
+    """
+    highest = profile[peak]
+    lowest = highest
     index = peak
     limit = len(profile) if direction > 0 else -1
     index += direction
     steps = 0
     while index != limit:
-        if profile[index] > lowest and profile[index] > profile[index - direction]:
-            # Rising again: that is the valley, wherever it was passed.
+        if profile[index] > highest:
+            # Reached ground taller than the peak: the saddle between them is the
+            # lowest point already passed.
             break
         lowest = min(lowest, profile[index])
         index += direction
@@ -632,40 +661,62 @@ def _thickness(row, across, min_signal):
 
 
 def _row_position(row, predict, min_signal, search=TRACE_SEARCH,
-                  ambiguous_ratio=TRACE_AMBIGUOUS_RATIO):
+                  ambiguous_ratio=TRACE_AMBIGUOUS_RATIO, lit=None,
+                  saturated_at=SATURATED_AT):
     """Where the line crossing `row` sits, near `predict`.
 
-    Returns (position, level, ambiguous). `position` is None when nothing in the
-    window reaches `min_signal`; `ambiguous` says the window held a second peak
-    nearly as tall as the first, which is a tie between two lines and not a
-    reading of either.
+    Returns (position, level, ambiguous, clipped). `position` is None when
+    nothing in the window reaches `min_signal`; `ambiguous` says the window held
+    a second peak nearly as tall as the first, which is a tie between two lines
+    and not a reading of either; `clipped` says the window was refused because
+    the lit pixel behind it is at the top of what the sensor can record.
 
     The position is a centroid, not the argmax: a line one column wide lands on
     whichever side of its true position the pixel grid happens to fall, and a
     distance fit asks about movements of a fraction of a column.
+
+    `lit` is the same row of the *lit* frame the difference was taken from, and
+    it is what makes the clip visible: a clipped peak survives the subtraction as
+    a tall number rather than a flat one. A saturated pixel says "255 or more,
+    unknown", so the top of the line's profile is not just coarse there, it is
+    asymmetric - the side of the line that saturates stops contributing whatever
+    it would have contributed had the sensor been able to see it, and the
+    centroid moves towards the side that did not. The row is therefore refused
+    rather than read, which is what `centroid_rows` already does per column; the
+    tracer was the one place a clipped peak could still reach a fit. On the bench
+    captures the guard fires on no traced row at all - the handful of clipped
+    pixels in them sit off the traced lines - so it changes nothing there, and it
+    is a guard rather than a fix for anything already measured.
     """
     centre = int(round(predict))
     low = max(0, centre - search)
     high = min(len(row), centre + search + 1)
     window = np.asarray(row[low:high], dtype=float)
     if not window.size:
-        return None, 0.0, False
+        return None, 0.0, False, False
     peak = int(np.argmax(window))
     level = float(window[peak])
     if level < min_signal:
-        return None, level, False
+        return None, level, False, False
+    first = max(0, peak - 2)
+    last = min(window.size, peak + 3)
+    if lit is not None:
+        # Only the pixels the centroid is actually built from: a neighbour line
+        # clipping four columns away is a rival, not a clipped reading, and the
+        # rival test below is the one that names it.
+        lit_window = np.asarray(lit[low + first:low + last], dtype=float)
+        if lit_window.size and float(lit_window.max()) >= saturated_at:
+            return None, level, False, True
     rival = window.copy()
     rival[max(0, peak - 2):peak + 3] = -np.inf
     if rival.size and float(rival.max()) >= ambiguous_ratio * level:
-        return None, level, True
-    first = max(0, peak - 2)
-    last = min(window.size, peak + 3)
+        return None, level, True, False
     weights = np.clip(window[first:last] - min_signal, 0.0, None)
     total = float(weights.sum())
     if total <= 0.0:
-        return float(low + peak), level, False
+        return float(low + peak), level, False, False
     index = np.arange(first, last, dtype=float)
-    return float(low + float(np.dot(weights, index)) / total), level, False
+    return float(low + float(np.dot(weights, index)) / total), level, False, False
 
 
 def _interpolate(pairs, at):
@@ -688,7 +739,8 @@ def _interpolate(pairs, at):
     return float(pairs[-1][1])
 
 
-def _refine_track(work, points, min_signal, band, row_step):
+def _refine_track(work, points, min_signal, band, row_step, lit=None,
+                  saturated_at=SATURATED_AT):
     """Put a sub-pixel position on each row a coarse track covers.
 
     A band peak says where the line is somewhere inside the band, not where it
@@ -699,38 +751,52 @@ def _refine_track(work, points, min_signal, band, row_step):
     walks forward from what it just read will walk off the line and onto its
     neighbour, which is the failure this has to avoid.
 
-    Returns (positions, weak, ambiguous, peak_level).
+    `lit`, when given, is the lit frame in the same orientation as `work`, and
+    is what lets a row whose centroid pixels are clipped be refused rather than
+    read: see `_row_position`.
+
+    Returns (positions, weak, ambiguous, clipped, peak_level).
     """
     step = max(1, int(row_step))
     first = min(point[0] for point in points) - band // 2
     last = max(point[0] for point in points) + band // 2
-    positions, weak, ambiguous, peak_level = [], 0, 0, 0.0
+    positions, weak, ambiguous, clipped, peak_level = [], 0, 0, 0, 0.0
     for along in range(max(0, first), min(work.shape[0], last + 1), step):
-        position, level, tied = _row_position(work[along],
-                                              _interpolate(points, along),
-                                              min_signal)
+        position, level, tied, cut = _row_position(
+            work[along], _interpolate(points, along), min_signal,
+            lit=None if lit is None else lit[along],
+            saturated_at=saturated_at)
         if position is not None:
             positions.append((int(along), position))
             peak_level = max(peak_level, level)
         elif tied:
             ambiguous += 1
+        elif cut:
+            clipped += 1
         else:
             weak += 1
-    return positions, weak, ambiguous, peak_level
+    return positions, weak, ambiguous, clipped, peak_level
 
 
 def trace_lines(values, min_signal=DEFAULT_MIN_SIGNAL, band=None,
                 max_jump=TRACE_MAX_JUMP, min_span=TRACE_MIN_SPAN, axis=None,
-                row_step=TRACE_ROW_STEP):
+                row_step=TRACE_ROW_STEP, lit=None, saturated_at=SATURATED_AT):
     """Follow each line along the frame, band by band, then row by row.
 
     Returns (tracks, axis). A track is {'id', 'points', 'rows', 'span', 'width',
     'mid', 'mid_along', 'drift', 'slope', 'residual', 'peak', 'weak',
-    'ambiguous'}: 'points' are the band-level positions, 'rows' the refined
-    ones, 'mid' the position at the middle of the run, 'drift' how far it moves
-    along it, 'slope' that drift per row, 'residual' how far the run departs
-    from straight, and 'weak' and 'ambiguous' how many rows were refused and
-    why.
+    'ambiguous', 'clipped'}: 'points' are the band-level positions, 'rows' the
+    refined ones, 'mid' the position at the middle of the run, 'drift' how far
+    it moves along it, 'slope' that drift per row, 'residual' how far the run
+    departs from straight, and 'weak', 'ambiguous' and 'clipped' how many rows
+    were refused and why.
+
+    `lit`, when given, is the lit frame the difference in `values` was taken
+    from, stated in the same orientation as `values`. It is what lets a row
+    whose centroid pixels are clipped be refused instead of read: a clipped
+    peak survives the subtraction as a tall number, and the centroid of a
+    profile with its top flattened is pulled away from the side that clipped.
+    Without it the tracer cannot tell a tall peak from a clipped one.
 
     `band` is how far along the line one band covers. Left None it is sized off
     the frame - TRACE_BAND, or a quarter of the frame's extent along the axis the
@@ -763,6 +829,14 @@ def trace_lines(values, min_signal=DEFAULT_MIN_SIGNAL, band=None,
     # work, `across` is a position within that row, and a track is a sequence of
     # (along, across) pairs whichever way the frame is turned.
     work = values if axis == 'vertical' else values.T
+    lit_work = None
+    if lit is not None:
+        lit_work = np.asarray(lit, dtype=float)
+        lit_work = lit_work if axis == 'vertical' else lit_work.T
+        if lit_work.shape != work.shape:
+            raise ValueError('the lit frame is %s and the frame being traced is '
+                             '%s: the clip check has to compare the same pixel '
+                             'of each' % (lit_work.shape, work.shape))
     extent = work.shape[0]
     if band is None:
         # Sized off the extent the lines run along, which is a row count for
@@ -832,10 +906,11 @@ def trace_lines(values, min_signal=DEFAULT_MIN_SIGNAL, band=None,
                 track['missed'] += 1
 
     return _finish_tracks(work, tracks, min_signal, band, min_span, row_step,
-                          extent), axis
+                          extent, lit_work, saturated_at), axis
 
 
-def _finish_tracks(work, tracks, min_signal, band, min_span, row_step, extent):
+def _finish_tracks(work, tracks, min_signal, band, min_span, row_step, extent,
+                   lit=None, saturated_at=SATURATED_AT):
     """Throw out the stubs, refine what is left, and put a number on each.
 
     A track has to appear in at least min_span of the bands to be a line at
@@ -851,8 +926,8 @@ def _finish_tracks(work, tracks, min_signal, band, min_span, row_step, extent):
             continue
         points = sorted((int(along), float(across))
                         for along, across in track['points'])
-        refined, weak, ambiguous, _level = _refine_track(
-            work, points, min_signal, band, step)
+        refined, weak, ambiguous, clipped, _level = _refine_track(
+            work, points, min_signal, band, step, lit, saturated_at)
         # A track whose every row was refused is not a line that moved: it is a
         # band peak with nothing holding it up, and the row-by-row reading is
         # what says so. It stays in the count with its refusals named.
@@ -880,6 +955,7 @@ def _finish_tracks(work, tracks, min_signal, band, min_span, row_step, extent):
             'peak': max(levels) if levels else 0.0,
             'weak': int(weak),
             'ambiguous': int(ambiguous),
+            'clipped': int(clipped),
         })
     kept.sort(key=lambda track: track['mid'])
     for number, track in enumerate(kept):
@@ -900,22 +976,32 @@ def _straightness(samples):
     return float(fitted['slope']), float(fitted['max_residual'])
 
 
-def track_repeat(patterns, track, axis, min_signal):
+def track_repeat(patterns, track, axis, min_signal, lit_frames=None,
+                 saturated_at=SATURATED_AT):
     """How still one track's middle sits across the observations of a run.
 
     The number that says whether a line position is a measurement or one lucky
     frame: the same position, read again on each observation of the same scene.
+    A row whose centroid pixels are clipped in that observation is not a reading
+    of it, so it is left out of the spread rather than counted as agreement -
+    clipped rows agree with themselves, which is the least informative kind of
+    agreement there is.
     """
     positions = []
     along = int(round(track['mid_along']))
-    for pattern in patterns:
+    for index, pattern in enumerate(patterns):
         # The same orientation the tracer worked in: for lines running top to
         # bottom that is the frame as it stands, and `along` is a row of it.
         work = pattern if axis == 'vertical' else pattern.T
         if along >= len(work):
             continue
-        position, _level, _tied = _row_position(work[along], track['mid'],
-                                                min_signal)
+        lit = None
+        if lit_frames is not None and index < len(lit_frames):
+            frame = np.asarray(lit_frames[index], dtype=float)
+            lit = frame[along] if axis == 'vertical' else frame.T[along]
+        position, _level, _tied, _cut = _row_position(
+            work[along], track['mid'], min_signal, lit=lit,
+            saturated_at=saturated_at)
         if position is not None:
             positions.append(position)
     return {'observations': len(positions),
@@ -1143,10 +1229,21 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
         # along. The picture and the measurement have to band the frame the same
         # way, or a line count and a traced picture disagree for reasons that are
         # about the finder rather than the scene.
+        #
+        # The clip guard is the brightest lit pixel any observation put at each
+        # position, not the mean: one clipped observation contaminates that
+        # position's mean, and the mean is what is being traced. It goes in the
+        # same orientation the mean pattern goes in - the tracer turns it the
+        # same way it turns the pattern.
+        lit_guard = (np.max(np.stack(lit_frames), axis=0) if lit_frames
+                     else None)
         tracks, _track_axis = trace_lines(mean_pattern, min_signal=threshold,
-                                          axis=axis)
+                                          axis=axis, lit=lit_guard,
+                                          saturated_at=saturated_at)
         for track in tracks:
-            track['repeat'] = track_repeat(patterns, track, axis, threshold)
+            track['repeat'] = track_repeat(patterns, track, axis, threshold,
+                                           lit_frames=lit_frames,
+                                           saturated_at=saturated_at)
     # The shape of the profile, which is what says whether this scene is a
     # set of separated lines at all. A scene whose median row spans a third of
     # the frame has no separated lines to find, and the line count below is then
@@ -1802,11 +1899,11 @@ def format_report(result, log=print):
                'resid', 'repeat', 'refused'))
         for track in tracks:
             log('  %-5d %-10.3f %-8.2f %-7.2f %-6.1f %-6.1f %-6d %-8.2f %-8.3f '
-                '%d weak, %d amb'
+                '%d weak, %d amb, %d clip'
                 % (track['id'], track['mid'], track['drift'], track['span'],
                    track['width'], track['peak'], len(track['rows']),
                    track['residual'], track['repeat']['std'],
-                   track['weak'], track['ambiguous']))
+                   track['weak'], track['ambiguous'], track['clipped']))
         log('  the line positions across the frame: %s'
             % ', '.join('%.2f' % track['mid'] for track in tracks))
         spacings = [b['mid'] - a['mid'] for a, b in zip(tracks, tracks[1:])]

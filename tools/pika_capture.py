@@ -748,8 +748,9 @@ def bimodality(means):
     jump between neighbours finds the split if there is one; the noise is the
     largest of the remaining jumps. This is the statistic that separates a lit
     run from an unlit one: measured, a lit run sits in two clusters 3.7 apart
-    whose own spread is 0.02, while an unlit run drifts over 0.3 with no jump
-    larger than its own spread.
+    whose own spread is 0.02; a flat scene with the projector driven alternates
+    by about 0.45; an unlit run drifts over 0.3 with no jump larger than its own
+    spread.
 
     It exists because counting "one bright and one dim per period" is not
     evidence on its own - splitting a band of pure noise at its midpoint also
@@ -768,7 +769,7 @@ def bimodality(means):
     noise = max(rest)
     split = jumps.index(gap)
     balanced = min(split + 1, len(s) - split - 1) >= max(2, len(s) // 4)
-    return round(gap, 3), round(noise, 3), (gap > 4 * noise and gap > 0.5 and balanced)
+    return round(gap, 3), round(noise, 3), (gap > 4 * noise and gap > 0.2 and balanced)
 
 
 def report_pairs(entries, raw, fps):

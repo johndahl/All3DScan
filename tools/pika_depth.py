@@ -198,22 +198,20 @@ def _finite(*values):
     return all(value is not None and math.isfinite(value) for value in values)
 
 
-def line_samples(summary):
-    """Every traced position of one scene summary, with its line and distance.
+def traced_positions(summary):
+    """Every traced position of one scene summary, with no distance asked of it.
 
-    Returns [(identity, distance_mm, along, across, source)]. `along`/`across`
-    are the tracer's own axes, so they mean row/column for lines running top to
-    bottom and column/row for lines running left to right; the reconstruction
-    does not care which, the reader of the output does, and the axis is carried
-    through to it.
+    Returns [(identity, along, across, source)]. This is what a reconstruction
+    needs and nothing more: the depth of a position comes out of that line's fit
+    and the position itself, so a scene nobody ever put a tape against is still a
+    scene that can be reconstructed. The distance a scene was taped at is what a
+    reconstruction is *scored* against, and it is passed in separately for that.
 
-    A summary with no `distance_mm` contributes nothing: the distance is what
-    the fit is a line through, and a position with no distance attached to it
-    cannot be put on that line.
+    `along`/`across` are the tracer's own axes, so they mean row/column for lines
+    running top to bottom and column/row for lines running left to right; the
+    reconstruction does not care which, the reader of the output does, and the
+    axis is carried through to it.
     """
-    distance = _usable_distance(summary.get('distance_mm'))
-    if distance is None:
-        return []
     source = str(summary.get('recording') or summary.get('source') or '?')
     out = []
     for track in summary.get('tracks') or []:
@@ -221,9 +219,24 @@ def line_samples(summary):
         for along, across in track.get('rows') or []:
             if not _finite(float(along), float(across)):
                 continue
-            out.append((identity, distance, float(along), float(across),
-                        source))
+            out.append((identity, float(along), float(across), source))
     return out
+
+
+def line_samples(summary):
+    """Every traced position of one scene summary, with its line and distance.
+
+    Returns [(identity, distance_mm, along, across, source)]. This is the form a
+    *fit* is built from: the distance is what the fit is a line through, so a
+    summary with no `distance_mm` contributes nothing - a position with no
+    distance attached to it cannot be put on that line. A reconstruction wants
+    `traced_positions` instead, which asks no distance at all.
+    """
+    distance = _usable_distance(summary.get('distance_mm'))
+    if distance is None:
+        return []
+    return [(identity, distance, along, across, source)
+            for identity, along, across, source in traced_positions(summary)]
 
 
 def identity_sets(summaries):
@@ -970,7 +983,12 @@ def reconstruct(summary, calibration, distance_mm=None):
 
     `distance_mm` is the tape reading for this scene, when there is one. It is
     not used to reconstruct anything; it is what the per-point error is measured
-    against.
+    against. A scene with no tape reading at all - which is what a scan holds,
+    and what any recording whose distance was never taped holds - still
+    reconstructs: the depth of a traced position comes out of the position and
+    that line's fit, and the scene's own distance is not one of the inputs. Its
+    points then carry no `distance_error_mm`, which is the difference between
+    "not measured" and "measured and exact".
     """
     lines = _lines_by_identity(calibration)
     problems = []
@@ -1006,7 +1024,7 @@ def reconstruct(summary, calibration, distance_mm=None):
                 'counts': {}, 'problems': problems}
     limits = supported_range(calibration)
     points, rejected = [], []
-    for identity, distance, along, across, source in line_samples(summary):
+    for identity, along, across, source in traced_positions(summary):
         fit = lines.get(identity)
         if fit is None:
             rejected.append({'identity': identity, 'along': along,
@@ -1809,8 +1827,12 @@ def reconstruct_main(args):
         sys.stderr.write('pika_depth.py: %s\n' % error)
         return 1
     summary = summaries[0]
-    distance = (args.distance_mm if args.distance_mm is not None
-                else summary.get('distance_mm'))
+    # The tape reading is only ever a score to measure against, so a scene
+    # without one - or with one that is not a number a tape could have said -
+    # still reconstructs, and the error column of its report stays empty.
+    distance = _usable_distance(args.distance_mm
+                                if args.distance_mm is not None
+                                else summary.get('distance_mm'))
     result = reconstruct(summary, calibration, distance_mm=distance)
     if args.out:
         if not os.path.isdir(args.out):

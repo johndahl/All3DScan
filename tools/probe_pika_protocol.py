@@ -96,6 +96,11 @@ OPCODE_INIT_READ_STRUCT_DATA_LIST_V1_1 = 29
 OPCODE_READ_STRUCT_DATA_LIST_V1_1 = 30
 OPCODE_FINISH_READ_STRUCT_DATA_LIST_V1_1 = 31
 OPCODE_GET_PROTOCOL_VERSION = 0xFE
+# The device-side parameter window. The SDK's opcode table has no entry for it,
+# so this name is ours, taken from what the capture shows it does: a request
+# carrying an address and a length, answered with exactly that many bytes. See
+# tools/pika_param_store.py and docs/protocol/RE_NOTES.md.
+OPCODE_READ_PARAM_STORE = 25
 
 PROP_LASER = 3
 PROP_FLOOD = 6
@@ -341,6 +346,36 @@ def build_read_raw(prop_id, offset, size):
 
 def build_finish_read_raw(prop_id):
     return req_header(OPCODE_FINISH_READ_RAW_DATA, 2) + struct.pack('<I', prop_id)
+
+
+# --- the device-side parameter window (opcode 25) ---------------------------
+#
+# Measured on the laser capture: the request payload is `address:u32,
+# sizeInHalfWords:u16` (6 bytes = 3 half-words) and the reply is exactly
+# sizeInHalfWords*2 bytes. There is no INIT/FINISH session around it and no
+# property id in it, which is why the property table never showed it. The
+# vendor app asks for 768-byte pages (384 half-words) except six of 512, and
+# takes the reply off the 1024-byte control - on the 64-byte control the page
+# would come back silently cut at 54 bytes.
+PARAM_STORE_PAGE_HALF_WORDS = 384
+PARAM_STORE_MIN_HALF_WORDS = 1
+PARAM_STORE_MAX_HALF_WORDS = 0xFFFF
+
+
+def build_read_param_store(address, size_half_words=PARAM_STORE_PAGE_HALF_WORDS):
+    """READ_PARAM_STORE (25): read sizeInHalfWords*2 bytes at a device address.
+
+    Read-only by construction: the request carries an address and a length and
+    the device answers with bytes. There is no write form of this opcode in the
+    captured traffic, and this project builds none.
+    """
+    if not 0 <= address <= 0xFFFFFFFF:
+        raise ValueError('param-store address %#x does not fit a u32' % address)
+    if not PARAM_STORE_MIN_HALF_WORDS <= size_half_words <= PARAM_STORE_MAX_HALF_WORDS:
+        raise ValueError('param-store size %d half-words is outside 1..%d'
+                         % (size_half_words, PARAM_STORE_MAX_HALF_WORDS))
+    return (req_header(OPCODE_READ_PARAM_STORE, 3)
+            + struct.pack('<IH', address, size_half_words))
 
 
 def parse_response(data):

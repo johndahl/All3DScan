@@ -667,6 +667,10 @@ HP_OPCODE_NAMES = {
     29: 'INIT_READ_STRUCT_DATA_LIST_V1_1',
     30: 'READ_STRUCT_DATA_LIST_V1_1', 31: 'FINISH_READ_STRUCT_DATA_LIST_V1_1',
     0xFE: 'GET_PROTOCOL_VERSION',
+    # Not an SDK name: the SDK's opcode table has no entry for 25. The name is
+    # ours, from what the capture shows it doing - an addressed read of a
+    # device-side parameter window. See _hp_frame_summary below.
+    25: 'READ_PARAM_STORE',
 }
 
 
