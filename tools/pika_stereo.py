@@ -560,16 +560,26 @@ def calibration_from_param_store(pages):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[1])
-    ap.add_argument('--left', required=True, help='Left IR image (raw uint8 or .npy)')
-    ap.add_argument('--right', required=True, help='Right IR image (raw uint8 or .npy)')
-    ap.add_argument('--cal', required=True, help='Calibration JSON (from pika_param_store)')
+    ap.add_argument('--left', help='Left IR image (raw uint8 or .npy)')
+    ap.add_argument('--right', help='Right IR image (raw uint8 or .npy)')
+    ap.add_argument('--cal', help='Calibration JSON (from pika_param_store)')
     ap.add_argument('--out', default='depth.npy', help='Output depth .npy')
     ap.add_argument('--width', type=int, default=1280)
     ap.add_argument('--height', type=int, default=960)
     ap.add_argument('--min-disp', type=int, default=0)
     ap.add_argument('--max-disp', type=int, default=128)
     ap.add_argument('--window', type=int, default=9)
+    ap.add_argument('--export-cal', metavar='PCAPNG',
+                    help='Export calibration JSON from a param-store pcapng and exit')
     args = ap.parse_args()
+
+    # Calibration export mode
+    if args.export_cal:
+        from pika_param_store import pages_from_capture
+        pages = pages_from_capture(args.export_cal)
+        cal = calibration_from_param_store(pages)
+        print(json.dumps(cal.to_dict(), indent=2))
+        return
 
     # Load images
     if args.left.endswith('.npy'):
