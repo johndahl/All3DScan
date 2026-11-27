@@ -7947,6 +7947,52 @@ class TestPikaStereo(unittest.TestCase):
         self.assertAlmostEqual(float(mx[400, 300]), 299.26608, delta=2e-3)
         self.assertAlmostEqual(float(my[400, 300]), 393.12256, delta=2e-3)
 
+    def test_synthetic_stereo_pipeline(self):
+        """End-to-end: synthetic stereo pair -> match -> depth.
+
+        Generates a random texture, shifts it by a known disparity (simulating
+        a plane at known depth), and verifies the pipeline recovers that depth.
+        Uses a depth that gives a disparity fitting in the small test image.
+        """
+        cal = self._make_cal()
+        fx = (cal.fx_l + cal.fx_r) / 2.0
+        B = cal.baseline_mm
+
+        # Use a depth that gives disparity ~20 px (fits in 128-wide image)
+        target_depth = fx * B / 20.0  # ~5080 mm
+        expected_disp = 20.0
+
+        # Generate a random texture (left image)
+        rng = np.random.default_rng(42)
+        h, w = 96, 128  # small for speed
+        left = rng.integers(20, 235, (h, w), dtype=np.uint8)
+
+        # Create right image by shifting left by expected_disp pixels
+        # (simulates a fronto-parallel plane at target_depth)
+        right = np.zeros((h, w), dtype=np.uint8)
+        shift = int(round(expected_disp))
+        right[:, shift:] = left[:, :w - shift]
+
+        # Run block matching on the small images
+        disp, conf = self.stereo.compute_disparity(
+            left, right, min_disparity=shift - 3,
+            max_disparity=shift + 3, window_size=5)
+
+        # Most pixels in the interior should have the correct disparity
+        interior = disp[10:h-10, shift+10:w-10]
+        valid = np.isfinite(interior)
+        self.assertGreater(valid.sum(), 0, "No valid matches in interior")
+        median_disp = np.nanmedian(interior)
+        self.assertAlmostEqual(median_disp, expected_disp, delta=2.0,
+                               msg=f"Median disparity {median_disp} != expected {expected_disp}")
+
+        # Triangulate and check depth
+        depth, xyz = self.stereo.triangulate(disp, cal)
+        valid_depth = np.isfinite(depth[10:h-10, shift+10:w-10])
+        median_depth = np.nanmedian(depth[10:h-10, shift+10:w-10][valid_depth])
+        self.assertAlmostEqual(median_depth, target_depth, delta=target_depth * 0.1,
+                               msg=f"Median depth {median_depth} != expected {target_depth}")
+
 
 if __name__ == "__main__":
     unittest.main()
