@@ -2536,30 +2536,30 @@ What the calibration actually describes:
   cx/cy and RGB cx/cy are **absent**, the IR->RGB tz is **absent**; only the IR fx
   and RGB fx/fy echo inside config records. No clean intrinsic quadruple and no
   baseline hide in the store.
-- The De stream's **two buffers per period** are *not* two viewpoints and *not*
-  cleanly lit/ambient. A live `line-mode-0` capture in **Laser Lines Scan** mode
-  (192=0, gate 3=1, exposure 2000) put real laser lines on the sensor (max 255,
-  ~1400-1500 bright px/frame) and showed the two buffers of every period carry
-  **two different projected line patterns**, not one pattern shifted:
-  pattern **A** = lines at columns {392, 473, 576, 680} (4 lines), pattern **B** =
-  {514, 535, 551, 651, 742} (5 lines), each rock-stable across its own buffers and
-  **alternating** A,B,B,A,A,B down the stream. Two IR imagers looking at one
-  static projected pattern would show the *same* line set shifted by a disparity;
-  the set itself changes (4 vs 5 lines, non-rigid), which is what **one projector
-  cycling two states** in front of **one IR sensor** produces - structured-light
-  coding, exactly the per-stripe model in `tools/pika_depth.py`. An earlier
-  `speckle-lit` run decorrelated for the same reason (two different patterns, not
-  two views). A projector-off run was inconclusive only because the desk scene is
-  IR-black (exposure 3000 still mean 16, max 20).
+- The De stream's **two buffers per period** are *not* two viewpoints. A live
+  `line-mode-0` capture in **Laser Lines Scan** mode (192=0, gate 3=1, exposure
+  2000) put real laser lines on the sensor (max 255, ~3600 bright px/frame at
+  threshold 80). The projector emits a **sequence of line patterns**, and the two
+  buffers of each period are **two consecutive frames of that sequence** - never
+  one pattern shifted by a disparity. Two repeat runs showed this two ways:
+  run 1 alternated two *different lit* patterns (X = lines at columns 220-726,
+  ~26 lines; Y = lines at 473-982, ~22 lines - disjoint sets, not a rigid shift);
+  run 2 alternated pattern X (lit) with a *dark* buffer (max 18, ambient). Pattern
+  X was identical across both runs. Two IR imagers on one static projector would
+  show the *same* line set shifted by a disparity; instead the buffers carry
+  different patterns or lit/dark, which only **one projector cycling states in
+  front of one IR sensor** explains - structured-light coding, exactly the
+  per-stripe model in `tools/pika_depth.py`. A projector-off run was inconclusive
+  only because the desk scene is IR-black (exposure 3000 still mean 16, max 20).
 
 Conclusion (corrected, then resolved by the laser-lines capture): **the Pika has
 one IR imager and one RGB imager - two physical cameras - and their stereo pair
 (IR<->RGB) is fully readable in 4027.** The De stream's two buffers per period are
-**two states of one projected pattern seen by one IR sensor**, not two IR
-viewpoints: with the laser lines on they carry two *different* line patterns
-(A/B) that alternate, which only one projector + one sensor explains. So there is
-**no IR-IR stereo**; the device's real stereo pair is **IR + RGB**. The decisive
-evidence:
+**two consecutive frames of one projector's pattern sequence seen by one IR
+sensor**, not two IR viewpoints: with the laser lines on they carry different
+patterns (or lit/dark), never one pattern at two disparities, which only one
+projector + one sensor explains. So there is **no IR-IR stereo**; the device's
+real stereo pair is **IR + RGB**. The decisive evidence:
 
 - The device enumerates as exactly **two UVC functions** - "Creality Pika De"
   (the infrared camera, GREY/MJPG 1280x960) and "Creality Pika RG" (the colour
@@ -2613,11 +2613,11 @@ projected pattern between the IR and RGB views using the 19.3 mm baseline.
 How the IR-IR question was settled: the passive parallax test the IR-black desk
 scene had blocked was run properly by switching the unit into **Laser Lines Scan**
 mode (`pika_session.py --mode laser --lit line-mode-0 --exposure 2000`) so the
-projector actually throws lines. The two buffers of a period then carried two
-*different* line patterns (A/B) rather than one pattern at two disparities, which
-is the one-projector/one-sensor signature. A physical lens-occlusion check (cover
-each IR lens, watch which slot goes dark) remains available as belt-and-braces
-confirmation but is no longer needed to answer the question.
+projector actually throws lines. The two buffers of a period then carried
+*different* patterns (or lit/dark) rather than one pattern at two disparities,
+which is the one-projector/one-sensor signature. A physical lens-occlusion check
+(cover each IR lens, watch which slot goes dark) remains available as
+belt-and-braces confirmation but is no longer needed to answer the question.
 
 
 Note: `src/decoder/StereoRig.{h,cpp}` is a complete stereo rig (KL, KR, DL, DR,
