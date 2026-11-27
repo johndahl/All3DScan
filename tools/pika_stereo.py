@@ -172,7 +172,7 @@ def build_rectify_map(K, D, Rrect, P, width, height):
     """Per-pixel source coordinates for undistort+rectify.
 
     K: 3x3 camera matrix (original)
-    D: distortion [k1, k2, k3] (radial only, p1=p2=0)
+    D: distortion [k1, k2, p1, p2, k3] (OpenCV order) or [k1, k2, k3] (radial only)
     Rrect: 3x3 rectification rotation for this camera
     P: 3x4 rectified projection matrix
     width, height: output image size
@@ -189,7 +189,12 @@ def build_rectify_map(K, D, Rrect, P, width, height):
     pfx, pfy = P[0, 0], P[1, 1]
     pcx, pcy = P[0, 2], P[1, 2]
 
-    k1, k2, k3 = D[0], D[1], D[2] if len(D) > 2 else 0.0
+    # OpenCV order: [k1, k2, p1, p2, k3]; Pika uses [k1, k2, k3] (p1=p2=0)
+    if len(D) >= 5:
+        k1, k2, p1, p2, k3 = D[0], D[1], D[2], D[3], D[4]
+    else:
+        k1, k2, k3 = D[0], D[1], D[2] if len(D) > 2 else 0.0
+        p1 = p2 = 0.0
 
     Ri = Rrect.T  # rectified ray -> camera ray
 
@@ -210,8 +215,8 @@ def build_rectify_map(K, D, Rrect, P, width, height):
 
     r2 = x * x + y * y
     radial = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2
-    xd = x * radial
-    yd = y * radial
+    xd = x * radial + 2 * p1 * x * y + p2 * (r2 + 2 * x * x)
+    yd = y * radial + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y
 
     map_x = (fx * xd + cx).astype(np.float32)
     map_y = (fy * yd + cy).astype(np.float32)

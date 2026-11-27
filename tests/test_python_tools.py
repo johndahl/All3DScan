@@ -7897,6 +7897,56 @@ class TestPikaStereo(unittest.TestCase):
         self.assertAlmostEqual(cal.fx_l, 1498.6, delta=2.0)
         self.assertAlmostEqual(cal.fx_r, 1498.9, delta=2.0)
 
+    def test_rectify_matches_opencv_expected(self):
+        """Cross-validate against OpenCV 5.0 cv::stereoRectify expected values.
+
+        Same inputs and expected outputs as tests/test_stereo_rig.cpp.
+        """
+        # Inputs from the C++ test fixture
+        R = np.array([0.9393609728855362, 0.0066306273346100975, 0.3428658591937792,
+                      -0.003166247087303454, 0.9999381360670124, -0.010662969483740212,
+                      -0.3429153503401693, 0.00893077936008689, 0.9393238545257436]).reshape(3, 3)
+        T = np.array([-117.0, 0.7, 20.0])
+
+        R1, R2 = self.stereo.stereo_rectify_rotations(R, T)
+
+        # Expected R1 (OpenCV 5.0, alpha=-1)
+        expR1 = np.array([0.9837117603041781, -0.0008659613634429915, 0.17975100208391767,
+                          0.0017057393484470745, 0.9999883417723305, -0.004517385604524318,
+                          -0.1797449946244143, 0.004750413702176699, 0.983701769072887]).reshape(3, 3)
+        expR2 = np.array([0.9856851761016341, -0.005897261737369028, -0.16849319249599257,
+                          0.0066839977104885834, 0.9999692465131703, 0.004102462978345214,
+                          0.16846381744486505, -0.005169945056136764, 0.9856942801295032]).reshape(3, 3)
+
+        self.assertTrue(np.allclose(R1, expR1, atol=1e-9),
+                        "R1 does not match OpenCV expected")
+        self.assertTrue(np.allclose(R2, expR2, atol=1e-9),
+                        "R2 does not match OpenCV expected")
+
+        # Rectification map test (scaled: sx=0.25, sy=0.5, output 320x512)
+        KL = np.array([1500., 0., 640., 0., 1500., 512., 0., 0., 1.]).reshape(3, 3)
+        DL = np.array([0.06, -0.1, 0.0, 3.0e-04, -0.02])  # k1,k2,p1,p2,k3
+        PL = np.array([1497.5, 0., 315.8496627807617, 0.,
+                       0., 1497.5, 510.3926544189453, 0.,
+                       0., 0., 1., 0.]).reshape(3, 4)
+
+        # Pre-scale K and P by (sx, sy) as the C++ buildRectifyMap does internally
+        sx, sy = 0.25, 0.5
+        K_scaled = KL.copy()
+        K_scaled[0, 0] *= sx; K_scaled[0, 2] *= sx
+        K_scaled[1, 1] *= sy; K_scaled[1, 2] *= sy
+        P_scaled = PL.copy()
+        P_scaled[0, 0] *= sx; P_scaled[0, 2] *= sx
+        P_scaled[1, 1] *= sy; P_scaled[1, 2] *= sy
+
+        mx, my = self.stereo.build_rectify_map(K_scaled, DL, R1, P_scaled, 320, 512)
+
+        # Expected values from the C++ test (tolerance 2e-3)
+        self.assertAlmostEqual(float(mx[100, 40]), 49.705677, delta=2e-3)
+        self.assertAlmostEqual(float(my[100, 40]), 97.8989, delta=2e-3)
+        self.assertAlmostEqual(float(mx[400, 300]), 299.26608, delta=2e-3)
+        self.assertAlmostEqual(float(my[400, 300]), 393.12256, delta=2e-3)
+
 
 if __name__ == "__main__":
     unittest.main()
