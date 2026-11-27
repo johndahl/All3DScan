@@ -543,15 +543,47 @@ fn settings_signature(summary: &Value) -> Option<String> {
 }
 
 fn same_settings(left: Option<&String>, right: Option<&String>) -> bool {
-    match (left, right) {
-        (Some(left), Some(right)) => {
-            let left = serde_json::from_str::<Value>(left);
-            let right = serde_json::from_str::<Value>(right);
-            left.is_ok() && right.is_ok() && left.unwrap() == right.unwrap()
-        }
-        (None, None) => true,
-        _ => false,
+    // A live read-back carries only the properties this session wrote or probed,
+    // so it is a strict subset of the full property dump a recorded calibration
+    // carries. Exact equality would refuse every live stream for a difference
+    // that is only how much was probed, not how the device was set. The two agree
+    // when the preset matches and every property both sides report agrees; a
+    // property only one side reports is one the other never looked at. This
+    // mirrors `pika_scene.settings_match` on the Python side.
+    let (left_text, right_text) = match (left, right) {
+        (Some(left), Some(right)) => (left.as_str(), right.as_str()),
+        (None, None) => return true,
+        _ => return false,
+    };
+    let (left, right) = match (
+        serde_json::from_str::<Value>(left_text),
+        serde_json::from_str::<Value>(right_text),
+    ) {
+        (Ok(left), Ok(right)) => (left, right),
+        _ => return left_text == right_text,
+    };
+    if left.get("preset") != right.get("preset") {
+        return false;
     }
+    let read_back = |value: &Value| -> serde_json::Map<String, Value> {
+        value
+            .get("as_read_back")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let left_read = read_back(&left);
+    let right_read = read_back(&right);
+    let shared: Vec<&String> = left_read
+        .keys()
+        .filter(|key| right_read.contains_key(key.as_str()))
+        .collect();
+    if shared.is_empty() {
+        return left_read.is_empty() && right_read.is_empty();
+    }
+    shared
+        .iter()
+        .all(|key| left_read[key.as_str()] == right_read[key.as_str()])
 }
 
 fn ordered_settings(illumination: &serde_json::Map<String, Value>) -> BTreeMap<String, Value> {

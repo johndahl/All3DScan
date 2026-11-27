@@ -143,9 +143,18 @@ LINE_MATCH_ROWS = 6
 # Pattern signal, in levels above the ambient buffer, for a pixel to count. The
 # measured pattern contribution over the whole frame runs 0.79 to 7.19 levels
 # across the exposure sweep, while the per-buffer level noise is 0.02-0.03, so a
-# threshold of 2 sits far above the noise and well below the signal. This is the
+# threshold of 1 sits far above the noise and well below the signal. This is the
 # floor, not the answer: see `auto_signal` for why the answer moves with scene.
-DEFAULT_MIN_SIGNAL = 2.0
+#
+# The floor is what a dark target lives or dies on. When the projected lines are
+# the only thing brighter than the room and they are thin, they are under 1% of
+# the frame, so the 99th-percentile `signal_level` falls back into the background
+# and `threshold_from_level` returns this floor rather than a fraction of the
+# scene. A floor of 2 then throws out a line whose peak difference is only 2
+# levels - which is what a dim line on a dark target measures - and the trace
+# comes back empty. 1 still sits ~30x above the measured 0.02-0.03 level noise,
+# so it keeps the flood out while letting a faint line clear the bar.
+DEFAULT_MIN_SIGNAL = 1.0
 
 # The threshold as a multiple of the scene's own 99th-percentile pattern level,
 # used when no --min-signal is given. Measured on captures/m3-exposure - the same
@@ -1390,6 +1399,41 @@ def _settings_signature(result):
         return None
     return json.dumps({'preset': illumination.get('preset'),
                        'as_read_back': read_back}, sort_keys=True)
+
+
+def settings_match(scene, calibration):
+    """Do a scene's settings agree with a calibration's, on what both report?
+
+    A distance fit assumes the only thing that moved between runs is the target,
+    so `reconstruct` refuses a scene taken at different device settings. But a
+    live read-back carries only the properties this session wrote or probed, so
+    it is a strict subset of the full property dump a recorded calibration
+    carries. Exact equality would then refuse every live stream for a difference
+    that is only how much was probed, not how the device was set.
+
+    So the two agree when the preset is the same and every property both of them
+    report carries the same value. A property only one side reports is not a
+    settings change, it is a property the other side never looked at. When
+    neither side reports any property there is nothing to disagree about and the
+    matching preset settles it; when one side reports properties and the other
+    reports none of them, there is nothing in common to confirm the same
+    experiment, so it is not a match.
+    """
+    if scene is None or calibration is None:
+        return scene is None and calibration is None
+    try:
+        scene = json.loads(scene)
+        calibration = json.loads(calibration)
+    except (TypeError, ValueError):
+        return scene == calibration
+    if scene.get('preset') != calibration.get('preset'):
+        return False
+    scene_read = scene.get('as_read_back') or {}
+    calibration_read = calibration.get('as_read_back') or {}
+    shared = scene_read.keys() & calibration_read.keys()
+    if not shared:
+        return not scene_read and not calibration_read
+    return all(scene_read[key] == calibration_read[key] for key in shared)
 
 
 def _fit(xs, ys):

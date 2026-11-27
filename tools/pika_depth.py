@@ -116,7 +116,7 @@ from pika_replay import load_recording  # noqa: E402
 # question with one answer, and a second implementation of it in a second tool
 # is how the two start disagreeing about which captures are comparable.
 from pika_scene import (_settings_signature, _usable_distance,  # noqa: E402
-                        _usable_tolerance, analyze, load_summary)
+                        _usable_tolerance, analyze, load_summary, settings_match)
 
 CALIBRATION_NAME = 'depth_calibration.json'
 POINTS_CSV = 'sparse_depth.csv'
@@ -1003,7 +1003,7 @@ def reconstruct(summary, calibration, distance_mm=None):
                         'calibration was fitted on %s, so along and across are '
                         'each other' % (axis, calibration.get('axis')))
     signature = _settings_signature(summary)
-    if signature != calibration.get('settings_signature'):
+    if not settings_match(signature, calibration.get('settings_signature')):
         problems.append('this scene was taken at different device settings '
                         'than the calibration (%s against %s)'
                         % (signature or 'unreadable',

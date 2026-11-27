@@ -9,6 +9,7 @@ Run from the repository root:
     .venv/bin/python -m unittest discover -s gui_python/tests
 """
 
+import json
 import sys
 import tempfile
 import unittest
@@ -275,6 +276,87 @@ class PatternLevelTests(unittest.TestCase):
         difference = self._lines(+1)
         difference[400:500, 100:200] += 4  # a broad, sub-floor bump
         self.assertGreater(pl.pattern_level_delta(difference), 0.25)
+
+
+class SettingsMatchTests(unittest.TestCase):
+    """The settings guard for a live stream: a subset read-back that agrees.
+
+    A live read-back carries only the properties this session wrote or probed,
+    so it is a subset of the full property dump a recorded calibration carries.
+    The guard has to accept that subset when the properties they share agree,
+    and still refuse a real settings change."""
+
+    match = staticmethod(pp.pika_scene.settings_match)
+
+    @staticmethod
+    def _sig(preset, read_back):
+        return json.dumps({"preset": preset, "as_read_back": read_back},
+                          sort_keys=True)
+
+    def test_a_subset_read_back_that_agrees_is_a_match(self):
+        # The bench calibration carries a full property dump; the live session
+        # probed only the preset's gates. Same experiment, subset read-back.
+        calibration = self._sig("line-mode-0",
+                                {"192": 0, "3": 1, "152": 1, "2026": 1000})
+        scene = self._sig("line-mode-0", {"192": 0, "3": 1})
+        self.assertTrue(self.match(scene, calibration))
+
+    def test_a_shared_property_that_disagrees_is_not_a_match(self):
+        calibration = self._sig("line-mode-0", {"192": 0, "3": 1})
+        scene = self._sig("line-mode-0", {"192": 0, "3": 0})
+        self.assertFalse(self.match(scene, calibration))
+
+    def test_a_different_preset_is_not_a_match(self):
+        calibration = self._sig("line-mode-0", {"192": 0, "3": 1})
+        scene = self._sig("line-mode-6", {"192": 0, "3": 1})
+        self.assertFalse(self.match(scene, calibration))
+
+    def test_both_empty_read_backs_match_on_the_preset(self):
+        self.assertTrue(self.match(self._sig("line-mode-0", {}),
+                                   self._sig("line-mode-0", {})))
+
+    def test_one_side_reporting_properties_the_other_omits_is_not_a_match(self):
+        self.assertFalse(self.match(self._sig("line-mode-0", {}),
+                                    self._sig("line-mode-0", {"192": 0})))
+
+    def test_missing_settings_on_one_side_is_not_a_match(self):
+        self.assertFalse(self.match(None, self._sig("line-mode-0", {"192": 0})))
+        self.assertTrue(self.match(None, None))
+
+
+class DarkTargetLiveTests(CaptureFixture):
+    """A dark target: thin dim lines, no spill, must still trace and fit.
+
+    The bench failure: line-mode-0 on a dark target puts only thin lines whose
+    peak difference is a couple of levels, and the scene's 99th-percentile level
+    falls back into the background, so the signal threshold sits at its floor. A
+    floor of 2 threw a 2-level line out and the trace came back empty; the floor
+    is now 1, so a faint line clears it and the calibration's ranks get traced."""
+
+    def _dark_periods(self, distance=250.0, peak=2):
+        # No spill: the target is dark, so the only thing the lit buffer adds is
+        # the line itself - a 2-level peak with 1-level wings on a flat floor.
+        ambient = np.full((fx.HEIGHT, fx.WIDTH), fx.BACKGROUND, np.uint8)
+        lit = np.full((fx.HEIGHT, fx.WIDTH), fx.BACKGROUND, np.uint8)
+        rows = np.arange(fx.HEIGHT)
+        for line in sorted(fx.BASE):
+            columns = np.round(fx.across(line, distance, rows)).astype(int)
+            for offset, wing in ((-1, 1), (0, peak), (1, 1)):
+                hit = columns + offset
+                inside = (hit >= 0) & (hit < fx.WIDTH)
+                lit[rows[inside], hit[inside]] = fx.BACKGROUND + wing
+        return [(ambient, lit), (ambient, lit)]
+
+    def test_a_dark_dim_target_still_traces_and_reconstructs(self):
+        placement = write_capture(self.root)
+        calibration = pp.find_calibration(placement)
+        out = pp.preview_for_periods(self._dark_periods(), calibration,
+                                     illumination=ILLUMINATION)
+        self.assertEqual(out["status"], "preview", str(out["problems"]))
+        self.assertEqual(out["problems"], [])
+        self.assertIsNotNone(out["cloud"])
+        xyz, _colors, _normals, _fit = out["cloud"]
+        np.testing.assert_allclose(xyz[:, 2], 250.0, atol=1.0)
 
 
 if __name__ == "__main__":
