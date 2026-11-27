@@ -929,6 +929,7 @@ class MainWindow(QMainWindow):
         self._live_recon_active = False
         self._live_recon_busy = False
         self._live_periods: deque = deque(maxlen=self.LIVE_PERIOD_WINDOW)
+        self._live_seen = 0  # periods arrived since live started, usable or not
         self._last_live_recon = 0.0
         self._live_token = 0
         self._live_calibration: Path | None = None
@@ -1869,6 +1870,7 @@ class MainWindow(QMainWindow):
                 return
             self._live_recon_active = True
             self._live_periods.clear()
+            self._live_seen = 0
             self._live_recon_busy = False
             self._live_framed = False
             self._last_live_recon = 0.0
@@ -1882,6 +1884,7 @@ class MainWindow(QMainWindow):
         kept as a model."""
         self._live_recon_active = False
         self._live_periods.clear()
+        self._live_seen = 0
         self._live_token += 1
         if keep:
             self._keep_live_frame()
@@ -1932,8 +1935,10 @@ class MainWindow(QMainWindow):
         next, never queued behind it."""
         if not self._live_recon_active or self._live_calibration is None:
             return
+        self._live_seen += 1
         left, right, _difference, ordering = self._stable_pika_pair(shot)
         if ordering != "level" or not shot.levels_differ:
+            self._note_live_rejected(shot, ordering)
             return
         self._live_periods.append((left.copy(), right.copy()))
         if self._live_recon_busy or len(self._live_periods) < self.LIVE_RECON_MIN_PERIODS:
@@ -1947,6 +1952,28 @@ class MainWindow(QMainWindow):
         self.live_reconstruct_requested.emit(
             self._live_token, list(self._live_periods), str(self._live_calibration),
             self._live_illumination(), None)
+
+    def _note_live_rejected(self, shot, ordering: str) -> None:
+        """Says, while still gathering, why the arriving periods are not being
+        used — so a stream that will never reconstruct says so instead of sitting
+        on "gathering periods…". A period is only usable when its darker half is
+        known ("level") and its two halves actually differ; both need the
+        projector to be putting real light on one half. Only spoken while there
+        is nothing to show yet, so it never overwrites a cloud or a real result.
+        """
+        if self._live_periods:
+            return
+        if not shot.levels_differ:
+            why = ("the two halves of each frame are the same brightness — is the "
+                   "projector on, and on the calibration's preset?")
+        elif ordering == "slot":
+            why = ("the lit frame is not clearly brighter than the ambient one — "
+                   "check the exposure and that the preset matches the calibration")
+        else:
+            why = "cannot tell the ambient frame from the lit one"
+        self.camera_panel.show_pika_live(
+            f"gathering periods… {len(self._live_periods)}/"
+            f"{self.LIVE_RECON_MIN_PERIODS} usable of {self._live_seen} seen — {why}")
 
     def _on_live_reconstructed(self, token, preview, seconds: float) -> None:
         """A reconstruction came back. If it is for the stream still showing,
