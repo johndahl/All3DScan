@@ -945,7 +945,10 @@ def main():
         print(f'Saved depth visualization to {png_path}')
         if args.save_ply:
             _, xyz = triangulate(depth, cal)
-            n = save_point_cloud_ply(xyz, args.ply_out, confidence=valid)
+            # Use scene IR intensity as grayscale color
+            intensity = np.clip(scene_pattern, 0, 255).astype(np.uint8)
+            rgb = np.stack([intensity, intensity, intensity], axis=-1)
+            n = save_point_cloud_ply(xyz, args.ply_out, colors=rgb, confidence=valid)
             print(f'Wrote {n} points to {args.ply_out}')
         return
 
