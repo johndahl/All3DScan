@@ -2380,3 +2380,27 @@ Manual trial steps (needs Qt + a Pika):
    "N points from M periods in X s" as clouds replace each other in the 3D view.
 5. Toggle off to keep the last cloud as a model for inspection/export.
 
+## Live reconstruction: settings guard + dark-target sensitivity (2026-11-27)
+
+With lit/ambient pairing fixed (status reads "level"), live reconstruct was still
+refused for two independent reasons. Both fixed in commit b8d6a31:
+
+- **Settings signature.** `reconstruct` required the scene's `as_read_back` to
+  equal the calibration's exactly. A live read-back carries only the properties
+  this session wrote/probed, so it is a strict subset of the recorded
+  calibration's full dump and could never be equal. New
+  `pika_scene.settings_match` (preset equal + agreement over the shared
+  read-back keys) is used in `pika_depth.reconstruct`; mirrored in the Rust
+  engine's `same_settings`. A subset that agrees now passes; a shared property
+  that disagrees, or a different preset, still refuses.
+- **Traced nothing.** On a dark target the thin lines are <1% of the frame, so
+  the 99th-percentile `signal_level` falls into the background and the threshold
+  sits at its `DEFAULT_MIN_SIGNAL` floor. Floor lowered 2.0 -> 1.0 (still ~30x
+  the 0.02-0.03 level noise) so a faint line clears it and the ranks get traced.
+
+Tests: 6 `SettingsMatchTests` + 1 `DarkTargetLiveTests` (confirmed refused at
+floor 2.0, preview at 1.0). 26 preview tests, 358 tool tests, and the Rust
+calibration unit + replay tests all pass. Bench still required to confirm on
+real dark-target pixels; if lines appear in both buffers (no true ambient frame)
+that is a stream/preset issue, not this statistic.
+
