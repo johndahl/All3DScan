@@ -2563,6 +2563,18 @@ What the calibration actually describes:
   projector **pattern boundary** (seq13=X, seq14=Y) - it is the X-vs-Y pattern
   difference, not camera disparity.) To measure the IR-IR baseline cleanly, capture
   with a **near textured target** so the lines show clear per-line disparity.
+- **Near-target capture confirms a real, depth-dependent IR-IR baseline.** Captured
+  `/tmp/pika_near` (`--camera de --frames 40 --lit line-mode-0 --exposure 2000`) with
+  a hand held ~150-250 mm in front. Matching each laser line's x-position between the
+  two buffers of a period (slot 3084 vs 3340, same projector sub-pattern) gives
+  **large offsets that vary with image row (depth)**, e.g. seq14/15: ~53 px at rows
+  300-360, ~114 px at rows 450-510, ~51 px at rows 600-660; seq20/21, 26/27, 32/33
+  reproduce the same row-dependent pattern. A co-located sensor pair would give a
+  constant ~0 offset; instead the disparity is tens-to-~130 px and changes with depth
+  (the hand presents two depth planes -> two offset clusters ~20 px and ~115 px).
+  So the two IR cameras have a **genuine, usable baseline**. A precise baseline in mm
+  needs the IR intrinsics + rectification (not yet calibrated); the px disparity is
+  confirmed. Scripts: `/tmp/near.py`, `/tmp/lines_match.py`.
 
 Conclusion (corrected by the lens-occlusion + finger-parallax tests): **the Pika has
 two physical IR imagers (De stream slots 3340 = left, 3084 = right) plus one RGB
