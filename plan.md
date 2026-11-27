@@ -60,8 +60,10 @@ Self-calibration approach implemented:
 - `pattern_reference_from_plane()`: builds camera→projector mapping from a
   flat-surface capture at known distance
 - `depth_from_pattern_reference()`: matches observed speckle to reference,
-  triangulates depth via grid-based spatial index
-- Validated on real speckle capture: 23k points, 1.4s runtime
+  triangulates depth via vectorized 2D lookup (115x faster than grid approach)
+- Validated on real speckle capture: 23k points, 0.012s runtime
+- CLI: `--self-calibrate REF_DIR SCENE_DIR --pcapng CAL --z-ref 200 --out depth.npy --save-ply`
+- Outputs: depth.npy, depth.png (16-bit), cloud.ply (binary LE with IR colors)
 - Needs: a capture of a flat target at known distance (bench task)
 
 ## Milestone 4: Wire into pika_preview.py
