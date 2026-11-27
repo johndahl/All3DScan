@@ -539,6 +539,21 @@ def depth_from_known_disparity(disparity, cal, zmin_mm=100.0, zmax_mm=2000.0):
     return depth, xyz, valid
 
 
+def calibration_from_param_store(pages):
+    """Build a StereoCalibration from pika_param_store pages.
+
+    Args:
+        pages: the list of page dicts from pika_param_store.pages_from_capture()
+
+    Returns:
+        StereoCalibration instance
+    """
+    from pika_param_store import camera_models, extrinsics
+    cams = camera_models(pages)
+    exts = extrinsics(pages)
+    return StereoCalibration.from_param_store(cams, exts)
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------

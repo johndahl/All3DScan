@@ -7874,6 +7874,29 @@ class TestPikaStereo(unittest.TestCase):
         self.assertTrue(valid.all())
         self.assertAlmostEqual(depth[5, 5], 400.0, delta=0.1)
 
+    def test_calibration_from_param_store_fixture(self):
+        """The param store fixture produces a valid StereoCalibration."""
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tools'))
+        from pika_param_store import pages_from_capture
+        fixture = os.path.join(os.path.dirname(__file__), '..',
+                               'tests', 'fixtures', 'pika',
+                               'laser-param-store.pcapng')
+        pages = pages_from_capture(fixture)
+        cal = self.stereo.calibration_from_param_store(pages)
+        # Baseline should be ~67.8 mm (the IR_L->IR_R projector-camera distance)
+        self.assertAlmostEqual(cal.baseline_mm, 67.96, delta=0.5)
+        # Both cameras should have plausible intrinsics for 1280x960
+        self.assertAlmostEqual(cal.cx_l, 644.7, delta=5.0)
+        self.assertAlmostEqual(cal.cy_l, 484.4, delta=5.0)
+        self.assertAlmostEqual(cal.cx_r, 648.3, delta=5.0)
+        self.assertAlmostEqual(cal.cy_r, 491.4, delta=5.0)
+        # Rotation must be proper (det=+1, orthonormal)
+        self.assertAlmostEqual(np.linalg.det(cal.R), 1.0, places=5)
+        self.assertTrue(np.allclose(cal.R @ cal.R.T, np.eye(3), atol=1e-6))
+        # Focal lengths should be ~1499 px (cross-validated with prop 4027)
+        self.assertAlmostEqual(cal.fx_l, 1498.6, delta=2.0)
+        self.assertAlmostEqual(cal.fx_r, 1498.9, delta=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()
