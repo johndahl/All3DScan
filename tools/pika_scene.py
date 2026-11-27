@@ -1178,22 +1178,61 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
                                 dtype=np.uint8).reshape(height, width)
         lit_frames.append(lit)
         patterns.append(pattern_difference(lit, ambient))
+    control_mean = None
     control_note = None
     if control is not None:
-        # Taken out of every observation before anything is measured, not just
-        # off the mean: the standing difference between the two tagged buffers
-        # is in each of them, and a threshold or a track computed on top of it
-        # is set by the sensor rather than by the projector.
+        # The control is a recording, so it is read here; its mean is taken out
+        # of the patterns inside `summarize_patterns`, where the correlation and
+        # the subtraction happen on the patterns themselves.
         control_mean, control_note = _control_difference(control, width, height)
-        if patterns:
-            # Correlated before anything is removed: the number worth reporting
-            # is how much of this run's difference the control accounts for, and
-            # after the subtraction that is zero by construction.
-            control_note['correlation'] = _correlation(
-                np.mean(patterns, axis=0), control_mean)
-            patterns = [pattern - control_mean for pattern in patterns]
-            control_note['pattern_mean_after'] = float(
-                np.mean([float(pattern.mean()) for pattern in patterns]))
+    meta = {
+        # Recording-derived fields the measurement cannot know on its own. They
+        # ride along into `summarize_patterns` so the summary reports them.
+        'recording': str(recording['directory']),
+        'fourcc': recording['fourcc'],
+        'width': width, 'height': height,
+        'fps': negotiated.get('fps'),
+        'buffers': summary['buffers'],
+        'observations': len(labelled),
+        'unlabelled_observations': len(found) - len(labelled),
+        'rejects': summary['rejects'],
+        'cluster_gap': summary['cluster_gap'],
+        'cluster_noise': summary['cluster_noise'],
+        'illumination': recording['manifest'].get('illumination') or {},
+    }
+    return summarize_patterns(patterns, lit_frames, width, height, meta=meta,
+                              min_signal=min_signal, saturated_at=saturated_at,
+                              min_prominence=min_prominence,
+                              min_separation=min_separation,
+                              control_mean=control_mean, control_note=control_note,
+                              trace=trace)
+
+
+def summarize_patterns(patterns, lit_frames, width, height, *, meta,
+                       min_signal=None, saturated_at=SATURATED_AT,
+                       min_prominence=MIN_LINE_PROMINENCE,
+                       min_separation=MIN_LINE_SEPARATION,
+                       control_mean=None, control_note=None, trace=True):
+    """The scene measurement for a set of difference patterns and their lit frames.
+
+    The recording-format work - reading buffers, grouping them into periods,
+    labelling lit against ambient - lives in `analyze`; everything from here on
+    depends only on the patterns and the frames they came from, so a live stream
+    that already holds lit/ambient pairs can be measured without being written to
+    disk first. `meta` carries the recording-derived fields (directory, fourcc,
+    observation counts) that the summary reports but this function cannot know.
+    """
+    if control_mean is not None and patterns:
+        if control_note is None:
+            control_note = {}
+        # Correlated before anything is removed: the number worth reporting is
+        # how much of this run's difference the control accounts for, and after
+        # the subtraction that is zero by construction.
+        control_note['correlation'] = _correlation(
+            np.mean(patterns, axis=0), control_mean)
+        patterns = [pattern - control_mean for pattern in patterns]
+        control_note['pattern_mean_after'] = float(
+            np.mean([float(pattern.mean()) for pattern in patterns]))
     level = signal_level(patterns, lit_frames, saturated_at=saturated_at)
     threshold = (threshold_from_level(level) if min_signal is None
                  else float(min_signal))
@@ -1256,19 +1295,7 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
     sweep = profile_sweep([along(pattern) for pattern in patterns], level,
                           min_prominence=min_prominence,
                           min_separation=min_separation)
-    return {
-        # A string, not whatever the caller handed `load_recording`: this dict is
-        # written to scene.json, and a Path is not JSON.
-        'recording': str(recording['directory']),
-        'fourcc': recording['fourcc'],
-        'width': width, 'height': height,
-        'fps': negotiated.get('fps'),
-        'buffers': summary['buffers'],
-        'observations': len(labelled),
-        'unlabelled_observations': len(found) - len(labelled),
-        'rejects': summary['rejects'],
-        'cluster_gap': summary['cluster_gap'],
-        'cluster_noise': summary['cluster_noise'],
+    result = {
         'min_signal': threshold,
         'min_signal_given': min_signal is not None,
         'saturated_at': saturated_at,
@@ -1302,7 +1329,6 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
         'profile_widest': float(profile.max()),
         'threshold_sweep': sweep,
         'lines_per_observation': counts,
-        'illumination': recording['manifest'].get('illumination') or {},
         # What was taken out of the pattern, and how much of the pattern the
         # control accounted for. None when no control was given: the difference
         # is then the whole difference, standing offsets included, and the
@@ -1314,6 +1340,8 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
         # rather than one number for the whole line.
         'tracks': tracks,
     }
+    result.update(meta)
+    return result
 
 
 def _usable_distance(distance):

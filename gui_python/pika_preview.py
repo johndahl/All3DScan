@@ -23,6 +23,7 @@ if str(TOOLS) not in sys.path:
 import pika_depth  # noqa: E402
 import pika_look  # noqa: E402
 import pika_replay  # noqa: E402
+import pika_scene  # noqa: E402
 
 CALIBRATION_NAME = "depth_calibration.json"
 PREVIEW_WARNING = "Experimental Pika preview — metric scale unverified."
@@ -219,4 +220,93 @@ def preview_for_directory(directory: str | Path,
         "warning": _warning(calibration, problems,
                             cloud is not None and len(cloud[0]) > 0),
         "properties": properties,
+    }
+
+
+def preview_for_periods(periods, calibration_path, *, illumination=None,
+                        distance_mm=None, label="live"):
+    """Reconstruct a live stream of lit/ambient periods into a cloud.
+
+    This is the live counterpart of `preview_for_directory`. `periods` is an
+    iterable of (ambient, lit) frame pairs - the two buffers of a Pika period
+    the engine already separates, held in memory rather than read back off
+    disk. It runs the identical tracing (`pika_scene.summarize_patterns`) and
+    the identical calibration (`pika_depth.reconstruct`) the offline preview
+    runs, so a cloud built here is built the same way the offline preview
+    builds one from the same frames. There is no fusion and no tracking here:
+    it is one reconstruction of the periods handed to it, which is the whole
+    of what a live preview can honestly claim before tracking is qualified.
+
+    `illumination` is the device's current settings, as a summary reports
+    them. `reconstruct` refuses a scene whose settings differ from the
+    calibration's, so passing them through is what makes that refusal happen
+    for a live stream too, rather than reconstructing geometry the calibration
+    was never fitted for. A live stream whose settings are not the
+    calibration's comes back with no cloud and the reason in `problems`.
+    """
+    patterns, lit_frames = [], []
+    width = height = None
+    for ambient, lit in periods:
+        lit = np.asarray(lit, dtype=np.uint8)
+        ambient = np.asarray(ambient, dtype=np.uint8)
+        if lit.shape != ambient.shape:
+            raise ValueError("a period has a lit frame of %s over an ambient "
+                             "frame of %s" % (lit.shape, ambient.shape))
+        if width is None:
+            height, width = lit.shape
+        elif lit.shape != (height, width):
+            raise ValueError("a period is %dx%d, not the %dx%d the others are"
+                             % (lit.shape[1], lit.shape[0], width, height))
+        lit_frames.append(lit)
+        patterns.append(pika_scene.pattern_difference(lit, ambient))
+
+    problems = []
+    calibration = None
+    if calibration_path is None:
+        problems.append("no %s given" % CALIBRATION_NAME)
+    else:
+        try:
+            calibration = pika_depth.load_calibration(calibration_path)
+        except (OSError, ValueError) as exc:
+            problems.append(str(exc))
+
+    summary = result = cloud = None
+    if not patterns:
+        status = "no-periods"
+        problems.append("no lit/ambient periods to reconstruct")
+    else:
+        meta = {
+            "recording": label,
+            "fourcc": "GREY",
+            "width": width, "height": height,
+            "fps": None,
+            "buffers": 2 * len(patterns),
+            "observations": len(patterns),
+            "unlabelled_observations": 0,
+            "rejects": 0,
+            "cluster_gap": 0,
+            "cluster_noise": 0,
+            "illumination": illumination or {},
+        }
+        summary = pika_scene.summarize_patterns(patterns, lit_frames, width,
+                                                height, meta=meta)
+        if calibration is not None:
+            result = pika_depth.reconstruct(summary, calibration,
+                                            distance_mm=distance_mm)
+            problems.extend(result.get("problems") or [])
+            cloud = cloud_from_points(result.get("points") or [])
+        status = ("preview" if cloud
+                  else (result or {}).get("status") or "no-preview")
+
+    return {
+        "status": status,
+        "label": label,
+        "calibration_path": str(calibration_path) if calibration_path else None,
+        "summary": summary,
+        "calibration": calibration,
+        "result": result,
+        "cloud": cloud,
+        "problems": problems,
+        "warning": _warning(calibration, problems,
+                            cloud is not None and len(cloud[0]) > 0),
     }

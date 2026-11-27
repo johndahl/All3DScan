@@ -2288,3 +2288,42 @@ Open items:
   now reports more precise reasons (`same-exposure-slot`, `no-partner`) where
   Python reports generic `incomplete-period`. Counts match; reasons diverge.
 - Live-path metadata flow (FFI vs direct Rust) in `hw.rs` not yet finalized.
+
+## Live reconstructed-frame core (in-memory periods -> calibrated cloud)
+
+First slice of the live-preview milestone: the reconstruction that the offline
+preview runs on a recording can now run on lit/ambient periods held in memory,
+with no recording on disk. No fusion, no tracking - one reconstruction of the
+periods handed to it.
+
+Changes:
+- `tools/pika_scene.py`: split `analyze` into recording-loading plus a new
+  `summarize_patterns(patterns, lit_frames, width, height, *, meta, ...)` that
+  does the measurement (axis, line finder, tracer, sweep) from difference
+  patterns and their lit frames alone. `analyze` reads the recording into
+  patterns/lit_frames and a `meta` dict of recording-derived fields, then calls
+  it. Behavior-preserving: `analyze` on `captures/m4/flat-250mm` reproduces the
+  same summary and the same 1568-point cloud (xyz hash unchanged) as before.
+- `gui_python/pika_preview.py`: `preview_for_periods(periods, calibration_path,
+  *, illumination, distance_mm, label)` - the live counterpart of
+  `preview_for_directory`. Takes (ambient, lit) pairs, runs the identical
+  `summarize_patterns` + `pika_depth.reconstruct`, returns the same
+  status/summary/result/cloud/warning shape. `illumination` is carried into the
+  summary so `reconstruct`'s settings-signature refusal still fires for a live
+  stream (a stream at different device settings comes back with no cloud).
+
+Validation:
+- `tests/test_python_tools.py`: 358 tests, OK (skipped=2) - refactor is
+  behavior-preserving.
+- `gui_python/tests/test_pika_preview.py`: 14 tests OK (10 existing + 4 new
+  `LiveReconstructionTests`): live periods recover the fixture's known geometry
+  (z=250, flat, three lines); live refuses on settings mismatch; live with no
+  calibration / no periods reports rather than raises.
+- Real hardware pixels (`captures/m4/flat-250mm`, 16 periods): live path gives
+  `preview`, 1563 points, z 241.7-262.8 mm against a 250 mm target.
+
+Open for the GUI wiring (next slice, needs Qt + hardware to test):
+- lit/ambient labelling of a live `PikaPreview` (engine `exposure_slots` when
+  validated, level fallback otherwise) feeding `preview_for_periods`.
+- where a live session's `depth_calibration.json` comes from (no recording dir
+  to search upward), and feeding the cloud to the 3D viewport.

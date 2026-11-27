@@ -22,7 +22,8 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))  # gui_python itself
 
 import pika_preview as pp  # noqa: E402
-from pika_fixture import write_capture  # noqa: E402
+import pika_fixture as fx  # noqa: E402
+from pika_fixture import ILLUMINATION, write_capture  # noqa: E402
 
 
 class CaptureFixture(unittest.TestCase):
@@ -134,6 +135,75 @@ class PreviewTests(CaptureFixture):
         # The properties still describe what was asked for, so the window has
         # something to show beside the warning.
         self.assertEqual(out["properties"]["Model name"], self.root.name)
+
+
+class LiveReconstructionTests(CaptureFixture):
+    """The live path: in-memory periods, no recording on disk.
+
+    `preview_for_periods` is the live counterpart of `preview_for_directory`.
+    What has to hold is that it recovers the same known geometry the offline
+    preview recovers, from the same frames held in memory rather than read
+    back off disk - and that it refuses, rather than guessing, when the
+    stream is not the scene the calibration was fitted on.
+    """
+
+    def _periods(self, distance=250.0):
+        # The two buffers of a period as the engine hands them to the live path:
+        # ambient and lit share the target's base brightness, so their
+        # difference is the projector's lines and nothing else. (The fixture's
+        # on-disk recording makes the lit buffer globally brighter instead, so
+        # `pika_replay` can label the pair by level - but the live path is
+        # handed the pair already labelled and needs no such pedestal.)
+        ambient = np.full((fx.HEIGHT, fx.WIDTH), fx.BACKGROUND + fx.SPILL,
+                          np.uint8)
+        lit = fx.frame(distance, lit=True)
+        return [(ambient, lit), (ambient, lit)]
+
+    def test_live_periods_recover_the_known_geometry(self):
+        placement = write_capture(self.root)
+        calibration = pp.find_calibration(placement)
+        out = pp.preview_for_periods(self._periods(), calibration,
+                                     illumination=ILLUMINATION)
+        self.assertEqual(out["status"], "preview")
+        self.assertEqual(out["problems"], [])
+        xyz, colors, normals, fit = out["cloud"]
+        # The target stands at 250 mm and the fit was built at 200 and 300, so
+        # this is depth the calibration was never shown - reached from live
+        # frames with no scene.json and no recording on disk.
+        np.testing.assert_allclose(xyz[:, 2], 250.0, atol=1.0)
+        self.assertLess(fit["rms_mm"], 1.0, "a flat target came back unflat")
+        self.assertEqual(len({tuple(int(v) for v in row) for row in colors}), 3,
+                         "the three traced lines did not come back as three")
+
+    def test_live_refuses_when_the_settings_are_not_the_calibration(self):
+        # A live stream at different device settings is a different experiment;
+        # reconstructing it against this calibration would be geometry the fit
+        # was never made for. The refusal is the safe answer, not a cloud.
+        placement = write_capture(self.root)
+        calibration = pp.find_calibration(placement)
+        out = pp.preview_for_periods(self._periods(), calibration,
+                                     illumination={"preset": "other-mode",
+                                                   "as_read_back": {}})
+        self.assertIsNone(out["cloud"])
+        self.assertNotEqual(out["status"], "preview")
+        self.assertTrue(any("settings" in problem for problem in out["problems"]))
+
+    def test_live_without_a_calibration_says_so_rather_than_guessing(self):
+        placement = write_capture(self.root)
+        out = pp.preview_for_periods(self._periods(), None,
+                                     illumination=ILLUMINATION)
+        self.assertIsNone(out["cloud"])
+        self.assertEqual(out["status"], "no-preview")
+        self.assertTrue(any(pp.CALIBRATION_NAME in problem
+                            for problem in out["problems"]))
+
+    def test_live_with_no_periods_is_reported_not_raised(self):
+        placement = write_capture(self.root)
+        calibration = pp.find_calibration(placement)
+        out = pp.preview_for_periods([], calibration, illumination=ILLUMINATION)
+        self.assertEqual(out["status"], "no-periods")
+        self.assertIsNone(out["cloud"])
+        self.assertTrue(out["problems"])
 
 
 if __name__ == "__main__":
