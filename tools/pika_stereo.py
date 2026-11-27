@@ -939,6 +939,10 @@ def main():
             print(f'  median={np.median(depth[valid]):.1f}mm std={np.std(depth[valid]):.1f}mm')
         np.save(args.out, depth)
         print(f'Saved depth to {args.out}')
+        # Also save a PNG visualization
+        png_path = args.out.rsplit('.', 1)[0] + '.png'
+        save_depth_png(depth, png_path)
+        print(f'Saved depth visualization to {png_path}')
         if args.save_ply:
             _, xyz = triangulate(depth, cal)
             n = save_point_cloud_ply(xyz, args.ply_out, confidence=valid)
