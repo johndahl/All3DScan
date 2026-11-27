@@ -2813,4 +2813,44 @@ Next: with IR_L/IR_R intrinsics + distortion + the 67.8 mm baseline + relative
 pose in hand, an IR-IR stereo depth path is now buildable offline from the
 captured calibration; decide whether to pursue it against the laser-plane path.
 
+## Stereo reconstruction module (2026-11-27)
+
+**Done:** `tools/pika_stereo.py` — a complete stereo reconstruction pipeline:
+- `StereoCalibration` container with `from_param_store()` and JSON round-trip
+- Bouguet rectification (`stereo_rectify_rotations`, `build_rectify_map`)
+- Block-matching disparity with uniqueness and left-right consistency checks
+- Triangulation to metric depth/XYZ (float32 mm)
+- Structured-light helpers (`pattern_contribution`, `disparity_range_for_depth`,
+  `depth_from_known_disparity`)
+- CLI: `--export-cal` dumps calibration JSON from a param-store pcapng
+- **Cross-validated against OpenCV 5.0**: rectification rotations match to 1e-9,
+  map values match to 2e-3 (same test as `tests/test_stereo_rig.cpp`)
+- Integration test validates against the `laser-param-store.pcapng` fixture
+- 14 tests in `TestPikaStereo`; full suite: 378 tests, OK (skipped=2)
+
+**Key finding:** The Pika uses **structured light**, not passive stereo. The
+two buffers per frame period are ambient (mean 18.5, max 38) and pattern-lit
+(mean 26.2, max 255, 43k bright pixels). The 67.8 mm baseline is
+projector-to-camera. The param store's "IR_R" is the projector model. The
+second streaming interface (IF3) is the colour camera (YUY2/NV21/MJPEG), not
+a second IR camera. Properties 4045-4047 (DUAL_CAMERA_PARAMS) are refused.
+
+**Blocker for dense stereo:** The Pika exposes only one greyscale IR camera
+via V4L2 (IF1, the "De" node). A second IR view is not accessible in the
+current firmware. The "Factory Calibration" work mode might enable both
+cameras (untested — needs device on bench).
+
+**What works now:** The stereo geometry is correct and validated. For the
+Pika's speckle mode, the same triangulation formula applies (Z = fx*B/d) but
+disparity comes from pattern matching (camera vs known projector pattern),
+not from matching two camera images. The projected pattern is stored in the
+device firmware and not yet extracted.
+
+**Next steps:**
+1. Test "Factory Calibration" mode on the bench — does it expose both IR cameras?
+2. If yes: capture stereo pairs, validate rectification on real data
+3. If no: extract the projected speckle pattern from firmware, build a
+   structured-light matcher that feeds disparity into `triangulate()`
+4. Integrate into `pika_preview.py` as an alternative to the laser-line path
+
 
