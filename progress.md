@@ -2664,6 +2664,65 @@ applicable to the Pika laser path. No code changed this round; live dumps are in
 /tmp/cal_live and /tmp/store_live (scratch, not committed).
 
 
+
+## 2026-11-27 — Has anyone published a decoder for `XIR_R`? (external search)
+
+Searched the web and public code for anyone who has decoded the opcode-25
+parameter store / `XIR_R`. Result: **no public decoder exists**, and the
+reason is now clear.
+
+The Pika's control protocol and property naming are **Orbbec SDK / ObSense**
+(Creality's ObSense is an Orbbec-derived SDK). Confirmed against the public
+`orbbec/OrbbecSDK` header `include/libobsensor/h/Property.h`, which uses the
+exact `OB_RAW_DATA_*` naming and shows `OB_RAW_DATA_CAMERA_CALIB_JSON_FILE =
+4029` — the same 40xx band as our 4026/4027/4034/4037/4045.
+
+But the decoder is **not in that repo**:
+
+- The internal calibration structs we already decode (`OBCameraParam_Internal_V0`,
+  `OBDepthCalibrationParam`) and `InternalProperty.h` are **not shipped** in the
+  public repo — they exist only under `#ifdef OB_SENSOR_SDK_DEVELOPER` and are
+  closed-source.
+- The public repo has **no `src/` at all**: top level is `include/` (public
+  headers) + `lib/` (a **prebuilt binary**). So the parameter-store parser —
+  the thing that turns the `sDF`/`aDF` records into `XIR_R` etc. — is only ever
+  distributed as compiled machine code, in `lib/` and in the ObSense SDK that
+  ships inside Creality Scan.
+
+So `XIR_R` is a **firmware/SDK-internal** name (the store's other names —
+`LAS_L_SCAN_CE`, `spot_mode`, `rclose_mode`, build tag `B2608221623` — are
+Pika-firmware-specific, not generic Orbbec). Nobody has published its layout.
+
+Re-checked the record framing from the captured pages (read-only):
+
+```
+0x400:  12 73 44 46  fa e6 3e 15  30 3f 00 00  00 04 00 00  02 00 00 00  b3 5c 89 6a
+        magic "sDF"  ????          len 0x3f30   addr 0x400   count 2      datestamp
+0x030:  0f 61 44 46  ...            inner record magic "aDF"
+0x14000: 11 73 44 46 ... 0e 61 44 46 ...   same sDF/aDF framing, len 0x14000
+```
+
+The framing (magic tag, total length, address, count, datestamp) is what
+`pika_param_store.py` already locates; the **payload past the framing stays
+encoded** and is the open question.
+
+Search tooling notes (for next time): DuckDuckGo and Bing HTML/RSS were
+bot-blocked or proxy-mangled; grep.app (literal-string code search) returned
+HTTP 429 throughout; GitHub repo-search for "ObSense"/"CrealityCRScan" found no
+official Creality SDK repo (Creality ships ObSense as a binary download).
+
+**Two real paths to crack `XIR_R`, both grounded:**
+1. **Disassemble the SDK binary** — `lib/libOrbbecSDK.so` in the public repo, or
+   the ObSense `.so`/`.dll` inside the user's Creality Scan install. The
+   parameter-store parser is in there; find the function that reads the `sDF`
+   records and the `XIR_R` key, and read its decode (likely a simple XOR/length
+   scheme, not strong crypto).
+2. **Keep RE-ing the captured bytes** — compare the `sDF`/`aDF` records across
+   pages (we have several) to identify the transform, then check whether
+   `XIR_R` holds a second IR camera's intrinsics/extrinsics.
+
+Either way: **read-only**. Do not write device calibration.
+
 ## Persistent on-device calibration - confirmed (2026-11-27)
 
 The user reports Creality Scan runs **no inline calibration on PC**: it reads a
