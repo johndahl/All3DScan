@@ -1642,3 +1642,649 @@ the decision's reasons free of it. `captures/m4/depth_calibration_geometry.json`
 is untouched.
 
 before that date should be read as though the C++ baselines had been run here.
+
+## The Pika reaches the engine: a V4L2 backend, a cxx bridge, and a Python sensor (2026-11-23)
+
+Milestone 4's live half started: the Pika can now be opened and read from the
+engine rather than only from `tools/pika_capture.py`.
+
+**The split.** `hw_cpp/src/PikaSensor.cpp` owns what cannot be tested without a
+scanner: finding the depth node by the "De" in its name, opening it at
+1280x960 GREY with four buffers, asking for a rate with `S_PARM` and reading
+back what the camera agreed to with `G_PARM`, and handing over one buffer at a
+time with its kernel timestamp. `engine_rust/src/pika.rs` owns the arithmetic —
+grouping buffers into exposure periods on the timestamp gap, calling the
+brighter one lit, deciding whether the run's levels really sit in two clusters
+before that claim is made, and counting the buffers that could not be paired.
+The threshold between "same period" and "next period" is half the negotiated
+period, so it follows the camera rather than a constant: 8333 us at 60 fps.
+
+**What the bridge cost.** `V4l2Capture::open` gained an `fps` argument (default
+still 15, so the POP 4 path is untouched). cxx reaches functions and not
+`constexpr`s, so `kPikaDefaultFps` is handed over as `pikaDefaultFps()`. The
+no-libusb build was broken in a way compiling does not catch: the Pika stub
+built, the module linked, and importing it failed with `undefined symbol:
+revoscan::usb::V4l2Capture::~V4l2Capture` — the stub held a `unique_ptr` into a
+type its header only forward-declares, and a destructor cannot be instantiated
+against an incomplete type. Including the header was the wrong fix, because the
+premise was wrong: the Pika needs no libusb at all. Finding the depth node is a
+sysfs match against the vendor/product pair, and reading it is the kernel's
+video API; only the POP 4's protocol backend needs the library.
+`hw_cpp/src/PikaSensorStub.cpp` is gone, and `build.rs` compiles
+`PikaSensor.cpp` together with `src/usb/V4l2Capture.cpp` on a target of its own
+(`all3dscan_pika`) whether libusb is found or not.
+
+**Two pika.rs tests were wrong, not the pairing.** `a_buffer_of_the_wrong_size_is_dropped`
+fed a buffer of exactly the right size, and `a_dropped_buffer_costs_one_period_and_not_the_rest`
+spaced its buffers 6.9 ms apart and expected a new period at an 8.3 ms
+threshold. The crate had never compiled, so neither had ever run. The fixtures
+now say what the names claim; the assertions are the ones that were written.
+
+**Measured on the unit on the bus, through the engine** (`ALL3DSCAN_PIKA_TESTS=1
+.venv/bin/python -m unittest gui_python/tests/test_pika_hardware.py`, 7 tests,
+OK with 1 skipped): opens at (1280, 960) at 60 fps with backend `V4L2`; the two
+buffers of a period arrive 2981-3149 us apart against an 8333 us threshold;
+**60.0 periods/s steady state** (59.7 on the repeat run) from a node that had
+agreed to 60. That corrected what the code had assumed: a period is one frame
+period, not two buffers' worth of time, so the rate periods arrive at is the
+node's own rate. The earlier reading — 21.4/s, and the "a period is two buffers,
+so expect half the node's rate" the test asserted — were both measuring the
+six-period warm-up inside the window and the wrong physics at once. The
+projector's 0.2 s settling is therefore waited out as a span on the stream's own
+clock (`pika.rs`'s `settled()` against `PROJECTOR_SETTLE_US`, twelve periods at
+60 fps) rather than as a count of periods, which skips half the ramp whenever
+the node runs at half the rate it was asked for, and a period inside the ramp is
+the spin-up dip that pairs cleanly and says nothing was projected.
+`difference()` is a (960, 1280) int16 array whose largest excursion is 3 with
+nothing projected, and `levels_alternate` is False — it refuses to call a split
+of the noise a pattern, which is why test_3 skips until the projector is driven.
+Before the first capture `difference()` and `ambient()` both answer a (0, 0)
+array of the dtype a real one uses; after `close()` — idempotent, because a
+`finally:` calls it behind the error that matters — `capture()`, `ambient()`,
+`difference()` and `last_error()` all raise `ValueError`. `available_sensors()`
+returns `['mock', 'pika']` on this machine.
+
+The same suite against a build with libusb hidden from pkg-config
+(`PKG_CONFIG_LIBDIR=/tmp/empty_pkgconfig`, `ldd` free of it): 7 tests, OK with 1
+skipped, `available_sensors()` `['mock', 'pika']`, `pika_present()` True and
+`pop4_present()` False. A machine without libusb loses the POP 4 and keeps a
+working Pika. Rust side: `cargo test --lib` 106 passed, `cargo check
+--all-targets` and `cargo fmt --check` clean.
+
+**Left.** The projector-lit half of that check — `difference()` lighting up —
+needed the gates driven, which the engine did not do for the Pika then; it does
+now, and the section below is what driving them turned out to mean. The GUI's
+device list still offers only mock and POP 4: the engine now answers
+`pika_present()` and `available_sensors()`, but `gui_python/panels.py` has to
+gain the entry and `app.py` the worker before a user can pick it. And there is
+no laser decoder, so a Pika frame is an infrared image, not a range image.
+
+**The projector, driven and read back — 2026-11-24.** The engine drives the
+emitters itself now: `illuminate(preset)`, `dark()`, `set_exposure(value)`,
+`probe_illumination()`, the getters `lit`, `lit_gates`, `illumination`,
+`unrestored_illumination` and `illumination_refusals`, and
+`pika_illumination_presets()`. `probe_illumination()` reads every illumination
+property and writes none of them, which is the only way a program learns what it
+inherited: `lit` before anything has been written is vacuously false, so the
+close test that exists to catch a light left shining caught nothing until there
+was a read to catch it with. `dark()` also drops from its list whatever the unit
+took, so a second `dark()` — and the `close()` behind it — spends no transceives
+re-asking for values the device already holds, while the ones it did not take
+stay owed.
+
+Measured through the engine, on the unit on the bus:
+
+  - `probe_illumination()` at open answers all thirteen properties plus the
+    exposure: every gate and modifier 0, the exposure 1000.
+  - `set_exposure(2000)` is held at 2000, and the next program to open the
+    scanner reads 1000 back — the exposure goes home with the light.
+  - `laser1`, `line-mode-6` and `mixed-blue` take every gate they ask for;
+    `mixed-blue` leaves [3, 152, 158] lit with no refusal at all.
+  - `speckle-lit` does not. Gate 152 answers `152=1` with DEVICE_BUSY while
+    modifier 192 holds 6 — six tries spread over 1.5 s, which is what the C++
+    retry budget was raised to in order to find that out, and what it went back
+    to afterwards — and the same write is accepted without a word under 192=4.
+    That is a mode declining a gate, not a queue needing longer, so the wait
+    between tries now grows (100 ms, 200 ms) inside three attempts rather than
+    repeating, and the preset table says which gate this unit will not have. The
+    engine answers Err, records the refusal, lists 152 in
+    `unrestored_illumination`, and leaves gate 3 lit — the light that preset was
+    measured for.
+  - No preset put the two buffers of a period at different levels today: gaps of
+    3.1-4.3 ms, and even/odd frame means identical to 0.01. The bench tooling
+    measures the same thing on the same day — `off` mean 15.96 / max 20,
+    `speckle-lit` mean 16.32 / max 72, `watch` (not one XU write) mean 15.96 /
+    max 18, bimodal False for all three. The writes move the frame maximum and
+    not the means, which is a scene too flat to see the light on rather than a
+    preset that failed to apply. test_3 says that in its skip message.
+
+**Not settled.** `hw_cpp/src/PikaSensor.cpp` sends neither the heartbeat
+(opcode 5) nor `PROP_KEEP_ALIVE` (225) that `tools/pika_capture.py` sends — the
+latter five times, 200 ms apart, after the preset — and it has no opcode-5 path
+to send one with. The tooling has both and still measures no alternation today,
+so nothing here blames the flat scene on a missing keep-alive. It is the next
+thing to ask, with a target in front of the scanner.
+
+Rust: `cargo test --lib pika::` 24 passed, three of them new — the survey finds
+an inherited light without touching it, an exposure this engine raised goes back
+with the light, and an exposure the unit refuses is reported rather than
+believed. Python: `ALL3DSCAN_PIKA_TESTS=1 .venv/bin/python -m unittest
+gui_python/tests/test_pika_hardware.py` 9 tests, OK with 1 skipped (test_3, for
+the scene reason above). `cargo fmt --check` clean.
+
+## The Pika in the window: picked, opened, watched — and never scanned with (2026-11-24)
+
+The device list stopped being POP 4-only. A Pika on the bus is now offered, and
+picking it does something — which is the whole of what milestone 8's device
+selection was waiting for, taken a step early because the engine can already open
+the unit even though it cannot yet decode it.
+
+**The distinction is in the data, not in a flag.** `gui_python/scanners.py` gains
+`PREVIEWABLE = {("2bc5", "0c0b"): ("Creality Pika", "pika")}` alongside
+`DRIVABLE`, and `Scanner.previewable` / `Scanner.item_key` follow it. The Pika is
+still not `drivable`, so nothing that asks "can this be scanned with" changes its
+answer; `item_key` is what lets a previewable scanner reach the same
+`device.currentData()` path as "pop4" and "mock" instead of being listed under its
+own USB id and going nowhere. Its label says what picking it does —
+`Creality Pika (infrared preview)` — and `why_not()` says what works (the camera,
+the projector, `tools/pika_capture.py`, File → Open Pika capture…) and what does
+not (nothing decodes the laser lines).
+
+**Preview is a different capture, not a scan with the points missing.**
+`ScanWorker` gains `open_pika`, a `_pika` flag, and `_capture_pika()`, which
+returns a `PikaPreview` — `lit`, `ambient`, `difference`, `gap_us`, `alternates`,
+`dropped` — over its own `pika_frame_ready` signal rather than `frame_ready`.
+That separation is the engine's, not a convenience: `capture()` hands back the lit
+buffer and the other two halves are read off the sensor afterwards, so a Pika
+frame is three arrays and no points, and routing it through the scan path would
+put a `Frame` with an empty point cloud in front of the viewport.
+`_previewing()` returns True for a Pika at IDLE and nothing else, and
+`scan_panel.set_ready(False)` keeps **Scan** out of reach for as long as one is
+open.
+
+**The illumination is read back before it is touched, and after every write.**
+`_pika_settings()` surveys `illumination`, `lit`, `lit_gates`,
+`illumination_refusals` and `unrestored_illumination` and emits them on
+`sensor_changed`, both at open and after each control. Two reasons, both measured
+on the bench yesterday:
+
+  - A gate the previous program left lit is invisible otherwise — `lit` before
+    anything has been written is vacuously false — so the app would show a dark
+    projector over a unit that is shining.
+  - A write the firmware refused looks exactly like a write it took from here.
+    `gate 152` answering `152=1` with DEVICE_BUSY under `speckle-lit` is only
+    knowable by asking the unit afterwards.
+
+The unit gives no exposure back at all, so `exposure` in that dict is what *this
+app* asked for, `None` until it asked — deliberately not a 0 that would read as
+"the exposure is zero". `pika_illumination_note()` prints the lit gates, the
+exposure, the refusals with their reasons, and the properties left off target,
+naming property numbers because the hardware issues ask for them.
+
+**The pattern feed is honest about being noise.** `pika_alternation_note()` says
+whether the two halves of a period really sit at different levels. Yesterday's
+measurement — every preset leaving even/odd frame means identical to 0.01 — is
+exactly the case where a pane captioned "the pattern" would be showing sensor
+noise and calling it the projector's work. So the caption and that line are
+decided together, from `levels_alternate`, on every frame.
+
+**Nothing is left shining.** `close()` on the worker puts the emitters out, and
+the engine does it again as the sensor goes away. Choosing another scanner,
+closing the window, and the Pika leaving the bus all reach it. The last of those
+is noticed from the device list rather than from a failed capture:
+`scan_panel.device.findData("pika") < 0` while a Pika is selected and not
+connecting means the entry the user picked has gone away, which is what an unplug
+looks like when no capture is in flight to notice it. `_on_sensor_lost()` splits
+for the two scanners: the Pika's panel comes down, its feed captions go back to
+"Depth camera"/"RGB camera", and the warning says the projector was put out on
+the way out.
+
+**Two bugs the writing of this turned up, both pre-existing.** The status bar's
+`showMessage` draws *over* the bar's own widgets, so a Pika status message was
+hiding the FPS and distance readouts it sits beside; the period and the
+alternation now live in the panel instead. And `_on_frame` had a `now` that was no
+longer bound — a `NameError` on the first frame of every streamed scan, which no
+test reached because they drive `_on_frame` through the signal rather than through
+the timer that arms it. Fixed, and the suite walks that path now.
+
+`test_app.py` gains `FakePika` (answers the way the engine does — `capture()`
+gives the lit buffer, `ambient()`/`difference()` are read afterwards, every call
+recorded) and `PikaPreviewTests`, five tests: picking the Pika opens the camera
+and reads the illumination back without offering a scan; a period lands in both
+feeds and the button switches them without asking the scanner for anything; the
+projector controls reach the unit and its answer comes back; choosing another
+scanner closes the Pika and leaves the gates dark; and a Pika that leaves the bus
+stops the preview, says so, and closes itself.
+
+`ScannerListTests` had to stop using `0c0b` as its example of a scanner the app
+cannot name — it can name that one now, and offer it — so the unknown-model case
+uses `0712`.
+
+Verified: `.venv/bin/python -m unittest discover -s gui_python/tests` — 259 tests,
+OK with 13 skipped (those need a real scanner, a display, or the `rea` tool).
+`gui_python/README.md`'s Pika section was rewritten for the same reason: it said
+the Pika never appears in the scanner list, which stopped being true today.
+
+**Still open.** The Pika is not in `DRIVABLE` and no scan is offered with it,
+which is milestone 10's decision and unchanged. The heartbeat (opcode 5) and
+`PROP_KEEP_ALIVE` (225) that `tools/pika_capture.py` sends are still not sent by
+`hw_cpp/src/PikaSensor.cpp`, and whether they are what makes the lit/ambient
+alternation real is still unmeasured — the window will now show the answer, which
+is the point of having it.
+
+## The Pika's buffers are named for arrival order, and the driver's own numbers come with them (2026-11-24)
+
+The pairing was written up as a lit buffer and an ambient one. Nothing measured
+that, and the one measurement that bears on it says the opposite of what the words
+assume: on 2026-11-24 the lit gates moved the frame maximum from 18 to 72 and the
+frame means not at all. Which of the two buffers the light lands in is a fact about
+the scene in front of the scanner, so a backend that has decided in advance reads
+the wrong half the day the scene changes — and a test that asserts the decision
+cannot tell a broken pairing from a dark bench. The words are out of the API.
+
+**The pair is now described by arrival order.** `capture()` hands back the period's
+first buffer — the one the driver gave up first — and `second()` and
+`difference()` the rest of it, with `difference()` defined as the second minus the
+first *in that order*. The sign is therefore part of the answer the device gives
+rather than a conclusion the backend reached by sorting the pair, and
+`test_4_the_two_buffers_of_a_period_are_the_same_scene_twice` asserts exactly that
+identity (`difference() == second - first`) while printing the two means instead of
+asserting which is brighter: a run that puts the light in the second buffer is a
+finding about the unit, not a failure of the pairing. `levels_alternate` says only
+that the buffers sit at different levels over the run. The engine still hands the
+pair over in arrival order; the window orders its display panes by the device's
+own exposure labels when it has them, and falls back to putting the darker buffer
+first when it does not. Captions then say `darker buffer`, `brighter buffer` and
+`brighter minus darker`, or `exposure 0` / `exposure 1` when the labels are known
+but the light has not settled onto one of the two slots — and never lit/unlit.
+`panels.pika_alternation_note()` says they differ and how many milliseconds
+apart, names the exposures only when the device said so for that period, and says
+when the panes do not follow the arrival order that sentence describes.
+
+**What the driver said, kept apart from what can be computed from the pixels.**
+`src/usb/V4l2Capture.cpp` already carried the kernel's own `buffer.sequence` and
+`buffer.flags` into its `Frame` (and `frame.error` out of `V4L2_BUF_FLAG_ERROR`);
+`hw_cpp/include/all3dscan/PikaSensor.h` now publishes them as `bufferSequence()`,
+`bufferFlags()` and `bufferError()`, `engine_rust/src/hw.rs` bridges all three, and
+the `Pairer` in `engine_rust/src/pika.rs` reads the numbering for every buffer —
+including the ones it refuses, because a refusal that hid the number would hide the
+hole the number is reporting. Four numbers come out, and they mean four different
+things:
+
+- `dropped_buffers` — this reader could not pair it;
+- `errored_buffers` — the device said the pixels came through damaged, and the
+  buffer is refused before it is compared with its neighbour;
+- `sequence_gaps` — the node's own numbering says buffers were delivered and never
+  reached this reader, across the whole run;
+- `missing_buffers` (`Period::missing_between()`) — how many the numbering says are
+  missing between the two that made up the newest period, which is the case
+  timestamps cannot see: two buffers 3 ms apart are not one exposure period if a
+  third arrived between them and was not taken.
+
+`last_buffer_flags` hands over the raw stamp as well, because when `errored_buffers`
+moves the question is which bit the driver set. The chain is checked end to end:
+`V4l2Capture.cpp` → `PikaSensor.h` → `hw.rs` → `lib.rs` getters →
+`all3dscan_engine.pyi`, and `.venv/bin/python -c 'dir(all3dscan_engine.PikaSensor)'`
+answers with all of them. `test_5_the_driver_says_what_it_delivered` prints the four
+counts and the flags in hex, and refuses a newest buffer that was paired with the
+driver's corrupted-data bit still set. `FakePika` in `gui_python/tests/test_app.py`
+carries `last_buffer_flags` too, so the fake stays the same shape as the sensor.
+
+**Verified.** `cargo test` in `engine_rust`: 123 lib tests and 4 integration tests,
+0 failed, 1 ignored, and `cargo fmt --check` clean. Python:
+`unittest discover -s gui_python/tests` — 260 tests, 14 skipped, and two failures,
+both in `FusionTests` and neither reaching the Pika:
+`test_fusion_runs_off_the_gui_thread` (the GUI thread measured stalling 0.245 s
+against a 0.1 s limit while `cargo test` was running on the same machine) and
+`test_completing_takes_the_stray_points_out`, whose `len(model.points) >
+fused * 0.99` holds in some runs and not in others: `remove_speckle` took 17,087 of
+37,187 points in the runs where it fails and 169 of 37,400 in the runs where it
+passes. `remove_speckle` has not
+been touched since `4bacaa5`, and nothing in this change reaches it — the mock
+cloud's density sits close enough to the `radius_mm=3.0, share=0.2` threshold that
+the two runs land on opposite sides of it. That is a flaky test worth its own look,
+not something this change fixed or broke.
+
+The hardware suite ran against a real Pika three times: 10 tests, OK, one skipped
+(`test_3`, the flat-scene skip). `test_4` passed on the identity rather than on the
+levels, and the means it printed say the order-neutral wording was the right call —
+21.2 then 20.3, 21.2 then 20.4, and on the third run 20.4 then 21.2. Which buffer
+the light is in moved between runs of the same bench, so an assertion that it is
+always the first would have been a coin flip dressed as a fact.
+
+**Still open.** What the counts are on a unit that is working, which is what the
+next change will be judged against, is now measured rather than assumed: three runs
+of the hardware suite on 2026-11-24 gave `sequence_gaps` 12, 13 and 12,
+`dropped_buffers` 3, 5 and 4, `errored_buffers` 0 every time, `missing_buffers` 0
+for the newest period, and the newest buffer stamped `0x00012001` each time —
+mapped, monotonic timestamps, start-of-exposure source, and the corrupted-data bit
+never set. So the node's numbering does jump by more than one across a run, and
+buffers of the wrong length do arrive, while nothing the driver calls damaged ever
+has. Whether the gaps are the node's own bookkeeping or this reader losing buffers
+is the open half.
+
+Reading the flags also caught a wrong bit in the test as it was first written:
+`V4L2_BUF_FLAG_ERROR` is `0x40` ("buffer is ready, but the data contained within is
+corrupted"), while `0x4` is `V4L2_BUF_FLAG_DONE` and `0x1` that the buffer is
+mapped. The assertion passed on the bench either way, because the DONE bit happened
+not to be set — which is exactly the kind of agreement that means nothing, and the
+constant is spelled out in the test file now with the neighbouring bits named
+beside it.
+
+Whether the heartbeat (opcode 5) and `PROP_KEEP_ALIVE` (225) that
+`tools/pika_capture.py` sends are what makes the two buffers sit at different levels
+is still unmeasured. All three runs said no: `levels_alternate` false, gap about
+3.1 ms, and the two means within a point of each other — the same flat scene the
+illumination test already skips on. With the pairing no longer deciding which half
+is lit, that answer will arrive as `levels_alternate` and the two printed means
+rather than being read past.
+
+
+
+## A clipped row stops being a position, and a reconstruction stops needing a tape (2026-11-24)
+
+**What changed.** Two things, both in the depth path.
+
+`tools/pika_depth.py` no longer refuses to reconstruct a scene that was never
+taped. The tape reading was doing two jobs: it was the input that decided whether
+a scene was allowed to be reconstructed at all, and it was the number the
+per-point error was measured against. Only the second one is what it is for. A
+scene's depth comes out of its traced positions and that line's fitted curve, and
+the scene's own distance is not one of the inputs, so `reconstruct()` now takes
+the distance as a score and nothing more: a scene with no `distance_mm`
+reconstructs, and its points simply carry no `distance_error_mm`, which is the
+difference between "not measured" and "measured and exact". Reconstruction reads
+`traced_positions(summary)` and calibration reads `line_samples(summary)`, so the
+two no longer reach for each other's requirements.
+
+`tools/pika_scene.py` grew the same saturation guard the finder already had per
+column, but row by row along a traced line, where a clip is worse than a flat
+top: a profile with one side of its top flattened centroids to the side that
+still has a top, so the row returns a position that is wrong by a fraction of a
+line rather than no position at all. `_row_position` takes the *lit* frame the
+difference was taken from - the difference of a clipped lit frame and a dark
+ambient frame is still a tall number, so the difference alone cannot see the clip
+- and refuses the row when a pixel inside the centroid's own window is at the
+ceiling. Not the whole search window: a neighbour line clipping four columns
+away is a rival, and the rival test is the one that names it. Each track reports
+the count as `clipped`, and `track_repeat` leaves those rows out of the spread,
+because clipped rows agreeing with themselves is the least informative agreement
+there is.
+
+**A number in the docstring that did not survive being checked.** The guard's
+comment claimed the clip hit "10-20% of the rows of every line" on the bench at
+150 mm and moved the traced position "by a column and a half, which is 15 mm of
+depth". Measured against the recordings, both halves were wrong. `captures/m4`
+holds no saturated lit pixels at all at 150 mm (0 of 1,228,800) and 20 at 300 mm,
+and the guard refuses **none** of the ~1400 traced rows of any capture in that
+set. And the calibration's own sensitivity - `across = A + B/d`, so
+`d(depth)/d(across) = d^2/|B|` with `|B|` between 40.7k and 46.1k - is 0.55
+mm/column at 150 mm and 1.95 mm/column at 300 mm: a column and a half is under a
+millimetre there, not fifteen. What the guard is actually for turned out to be
+the exposure rather than the distance, which the recordings say directly:
+
+| capture | lit pixels at or over 250 | rows read | rows refused | share of what was sampled |
+|---|---|---|---|---|
+| `m4/flat-150mm` | 0 | 1396 | 0 | 0.0% |
+| `m4/flat-300mm` | 20 | 1410 | 0 | 0.0% |
+| `m3-target/cardboard-200-exp400` | 25 | 5630 | 4 | 0.1% |
+| `m3-target/cardboard-200-exp1000` | 2258 | 6182 | 533 | 7.9% |
+| `m3-target/cardboard-200-exp2000` | 19591 | 1862 | 578 | 23.7% |
+
+The over-exposed cardboard scene is where the guard earns its place: at 2000 us a
+quarter of its traced rows are refused, and on its worst line 71 of the 145
+positions sampled along it are. The comment now says that, with those numbers,
+instead of a bench claim that was never measured.
+
+**Depth without a tape, on a real capture.** `captures/m4/flat-250mm/scene.json`
+with its `distance_mm` deleted still reconstructs: 1536 points on 7 lines, the
+same per-line medians (245.5 to 250.6 mm) and the same plane (rms 0.971 mm) as
+the taped run, `problems` empty, and no point carrying `distance_error_mm`. The
+same scene with `--distance-mm 250` puts an error bar on all 1536 points, worst
+8.25 mm - inside the 10 mm the calibration was validated at. The artifact on disk
+is untouched by either run.
+
+**Tests.** Three scene tests and one depth test. A saturated shoulder of a line
+is read without the lit frame and comes back wrong by well over the sub-pixel the
+fit asks for, in one direction, and is refused and counted with it; a saturated
+pixel six columns off the peak - inside the search window, outside the centroid's
+- does not refuse the row; a line saturated over half its length is still traced
+on the other half, and that is checked on **both** line axes, which is also the
+end-to-end check that `analyze()` hands the tracer a lit frame turned the same way
+as the pattern (`trace_lines` turns it itself and raises if the shapes disagree, so
+`analyze()` no longer pre-turns it). The part-length test asserts the refused
+count against the tracer's own `row_step` rather than against a guessed row count:
+the refinement reads every fourth position along the line, so half a 24-column
+line costs 3 samples and half a 40-row line costs 5, and every surviving row is
+asserted to sit in the clean half at the line's true position.
+
+`unittest tests.test_python_tools`: 342 tests, OK, 2 skipped. The stored
+`captures/*/*/scene.json` files predate the `clipped` field and were left as they
+are - nothing reads it back, and rewriting them would move the artifacts the
+recorded calibration numbers were written against.
+
+## Opcode-25 record framing, and what is actually on the unit (2026-11-25)
+
+`tools/pika_param_store.py` now stitches the answered pages into one address
+space and locates the record headers in it. Measured across all six headers in
+the laser fixture, the header is 60 bytes: magic at `+0`, total length `+0x08`,
+an address `+0x0c`, `+0x10`, a stamp `+0x14`, zeros `+0x18`-`+0x2b`, a second
+magic `+0x30`, `+0x34`, inner length `+0x38`, 16 bytes `+0x3c`, an ASCII name
+`+0x4c`, and `total = 60 + blocks x inner` exactly for every one of them. The
+four checks (both magic ranges, the zero block, the length dividing) are what
+keep float32 payloads - which are full of `DF` byte pairs - from being read as
+headers; a page of float noise produces none of the six.
+
+`+0x14` is a timestamp: 1787387059 in four records and 1794230082 in two, and
+the build tag `B2608221623` sitting in the store reads as 2026-08-22 16:23, one
+minute after the first of those in UTC+8. Two independent fields agreeing to a
+minute is why it is called a timestamp. The fields are otherwise reported by
+offset, not by name - `kind`/`sub`/`tag` were renamed to `field_0x10`,
+`field_0x34`, `field_0x3c` because nothing here earns those names.
+
+**The live read changes the inventory.** Read directly off the connected unit,
+all 150 pages of the default plan come back at exactly the requested length - no
+truncation, no refusal - and against the capture, `0x14000`-`0x18000` and
+`0x1e000`-`0x2a000` are byte-identical while the entire remaining difference is
+500 bytes inside `0x8400`-`0x85e3` and `0xa400`-`0xb837`. Those are the two
+records that name another address, and on the idle unit they read as zero. So
+the six-record inventory belongs to the captured laser session, not to the unit
+at rest, and four records are stable across a vendor session and a later direct
+read. Nothing yet says what writes those two.
+
+No payload semantics are claimed. The `0x16000` payload is 128 entries of 40
+bytes with 7 non-zero, three of whose four float32 columns are monotonic - a
+correction-curve shape, and that is where the statement stops.
+
+`unittest tests.test_python_tools`: **357 run, 0 failed, 2 skipped** (was 342).
+The 15 new tests are `PikaParamStoreTests`: capture counts, selector pairing,
+reply length, zero-vs-content, the three runs, the six-record inventory, the two
+non-self references, float-noise false positives, stitch gaps, repeat
+disagreement, page planning, the read-only source guard, and three against a
+fake transport for the live path - including that a page too wide for any XU
+control is not read at all, because a silent truncation is indistinguishable
+from a short page.
+
+## Live reconstruction: calibration replay
+
+Implemented the first native runtime slice in `engine_rust/src/pika_calibration.rs`:
+
+- Strict loading and validation of `captures/m4/depth_calibration_geometry.json`.
+- Compatibility enforcement for line axis, device settings signature, traced line identities, frame size, and intrinsics.
+- Per-line polynomial shape evaluation, inverse-depth reconstruction, supported-range rejection, and metric XYZ conversion.
+- Replay integration test against recorded `captures/m4/flat-250mm/scene.json`.
+
+Validation:
+
+```text
+cargo test --lib pika_calibration::tests
+4 passed; 0 failed
+
+cargo test --test pika_calibration_replay
+1 passed; 0 failed
+```
+
+The replay compares native Rust output with `tools/pika_depth.py` for every reconstructed point. Depth and XYZ agree within `1e-9` millimetres on the recorded M4 scene. This proves the runtime calibration evaluator before live image tracing is connected.
+
+
+## Strict Clippy cleanup and test validation
+
+Validated on 2026-11-25 for the Rust engine crate only. The strict lint gate is
+now clean when scoped to `engine_rust`:
+
+```text
+cargo clippy --manifest-path /home/john/creality_scanner_native/engine_rust/Cargo.toml --lib --tests -- -D warnings
+Finished dev profile
+```
+
+Targeted regression checks passed:
+
+```text
+cargo test --lib -- pika_calibration:: pika_replay:: interchange:: mesh:: pika:: processing::
+99 passed; 0 failed
+
+cargo test --package all3dscan_engine --test pika_calibration_replay
+2 passed; 0 failed
+
+cargo test --package all3dscan_engine --test other_tools
+4 passed; 0 failed
+```
+
+The previously slow fitting case also passed after the final formatting and
+test-helper changes:
+
+```text
+cargo test --lib -- fitting::tests::a_fit_claims_the_noise_tail_beside_its_inliers
+1 passed; 0 failed; finished in 140.40s
+```
+
+Process notes from this pass:
+
+- Some follow-up commands initially ran from the repository root instead of
+  `engine_rust`, which exposed unrelated `rust_core` lint failures and filtered
+  the wrong test binary. Future checks should use `--manifest-path` or keep each
+  command scoped to `engine_rust`.
+- The interchange round-trip helper used a temp directory keyed only by process
+  id and format, so parallel tests could delete each other's files. It now uses
+  an atomic counter for unique directories.
+- The fitting test is not hanging; it is simply slow in debug mode. Future runs
+  should use bounded background logs instead of repeated foreground polling.
+
+## Rust core lint cleanup
+
+Fixed the strict lint failures in the separate `rust_core` crate without changing
+the C ABI:
+
+- Marked exported raw-pointer FFI functions as `unsafe extern "C"` and added
+  safety documentation. The exported symbol names remain unchanged for C++
+  callers.
+- Replaced two index-based pose-graph loops with iterator/slice loops to satisfy
+  `needless_range_loop`.
+- Replaced a default-then-mutate protocol test setup with a struct literal to
+  satisfy `field_reassign_with_default`.
+- Ran `cargo fmt` for `rust_core`, which also normalized existing formatting in
+  `ar.rs`, `exporter.rs`, `lib.rs`, and `posegraph.rs`.
+
+Validation:
+
+```text
+cd /home/john/creality_scanner_native/rust_core
+cargo fmt --check
+cargo clippy --lib --tests -- -D warnings
+cargo test
+11 passed; 0 failed
+```
+
+Process note: the first attempted edit to `rust_core/src/lib.rs` did not apply
+because it lacked enough surrounding context. It was redone against the exact
+current file text and then verified by Clippy and tests.
+
+
+## Pika pairing threshold and signed preview fix
+
+Fixed the live Pika preview path after bench logs showed 60 fps buffers arriving
+with ~3 ms inside a period and ~12-13 ms between periods, while the GUI still
+showed alternating zoom levels.
+
+Changes:
+
+- `engine_rust/src/pika.rs`: adaptive pairer threshold learning now ignores gaps
+  with missing driver sequence numbers, so dropped-buffer gaps caused by preview
+  throttling cannot inflate the threshold to tens of milliseconds. Learned
+  thresholds are kept below observed contiguous period edges using a lower
+  median and margin, preserving closure on exact repeats.
+- `engine_rust/src/hw.rs`: `pair_threshold_us` getter now reports the active
+  `Pairer::threshold_us()` value instead of recomputing the nominal threshold.
+- `gui_python/widgets.py`: added `_visualize_pixels` to normalize signed and
+  integer numeric feeds to `uint8` before Qt display, preventing `int16`
+  difference arrays from being interpreted as half-size grayscale images.
+- `gui_python/app.py`: propagated `pair_threshold_us` through `PikaPreview` into
+  `_pika_state` for live diagnostics.
+- `gui_python/panels.py`: the Pika alternation note now reports the current
+  pairing split point when one is known.
+
+Validation:
+
+```text
+cd /home/john/creality_scanner_native/engine_rust
+cargo test pika
+44 passed; 0 failed
+
+cd /home/john/creality_scanner_native
+QT_QPA_PLATFORM=offscreen timeout 20 .venv/bin/python gui_python/tests/test_app.py VideoPreviewImageTests -v
+2 passed
+
+QT_QPA_PLATFORM=offscreen timeout 60 .venv/bin/python gui_python/tests/test_app.py PikaPreviewTests -v
+5 passed
+
+QT_QPA_PLATFORM=offscreen timeout 30 .venv/bin/python gui_python/tests/test_pika_preview.py -v
+10 passed
+
+maturin develop --release
+built and installed all3dscan extension
+
+.venv/bin/python /tmp/live_pika_gui4.py
+observed threshold after frames: 10253 us (not inflated to 45 ms)
+```
+
+
+
+## Metadata-based left/right routing (milestone)
+
+Replaced heuristic pixel-brightness guessing for lit/ambient routing with the
+device's own V4L2 metadata exposure tags.
+
+- C++ `V4l2Capture` opens and drains the `V4l2_BUF_TYPE_META_CAPTURE` node
+  non-blocking; `PikaSensor` exposes raw `(timestamp, tag)` pairs via
+  `takeMetadata()`. Buffer types use `int` in the header to drop the
+  `videodev2.h` dependency across the FFI boundary.
+- Rust `pika_replay.rs` owns the pairing arithmetic: `exposure_tag`,
+  `buffer_exposure_slot`, and `pair_by_exposure_slots`. When every usable buffer
+  carries a tag, pairing uses tags; otherwise it falls back to timestamp-gap
+  grouping (and brightness only as a last resort for labelling).
+- `pair_by_exposure_slots` follows the bulk path's (`pika_bulk_stream.py`)
+  reject conventions: `no-exposure-tag`, `same-exposure-slot` (rejects the
+  pending buffer, keeps the current one pending), and `no-partner`.
+
+Regression tests added in `pika_replay.rs`:
+- `pairs_and_labels_an_unlit_run_from_tags_alone` - flat scene where brightness
+  cannot separate halves but tags pair/label correctly.
+- `refuses_pairs_whose_tags_do_not_alternate` - same-tag neighbours rejected, not
+  paired on a guess.
+- `refuses_a_buffer_with_no_exposure_tag` - untagged member falls back to gap
+  grouping and is never tag-labelled.
+
+Validation:
+- `cargo clippy --lib --tests`: clean.
+- `cargo test --lib pika_replay`: 6 passed.
+- `cargo test --test pika_calibration_replay`: 2 passed (parity holds).
+- `cargo test --lib`: 139 passed, 0 failed, 1 ignored (~149s; one fitting test
+  runs >60s - poll its log file rather than assuming a hang).
+- C++: `g++ -std=c++17 -Wall -Wextra -I hw_cpp/include -I src -c
+  hw_cpp/src/PikaSensor.cpp`: clean.
+
+Open items:
+- Python/Rust parity of reject *reasons* in edge cases (dropped buffers): Rust
+  now reports more precise reasons (`same-exposure-slot`, `no-partner`) where
+  Python reports generic `incomplete-period`. Counts match; reasons diverge.
+- Live-path metadata flow (FFI vs direct Rust) in `hw.rs` not yet finalized.

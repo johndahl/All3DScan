@@ -10,6 +10,131 @@ the application around it.
 
 ---
 
+## 2026-11-27 — The Pika preview's panes follow the device's exposure labels, not the brightness guess
+
+The preview kept darker and brighter in the same panes by predicting the pair's
+phase: once it had seen the brighter buffer trading arrival slots it expected the
+next period on the opposite phase, and only three consecutive disagreements
+retuned it. That rule was written before the engine could read the device's own
+labels, and the bench run logged below showed it was modelling the wrong thing.
+The phase does not alternate — it wanders, 108 times in 210 periods — so a rule
+built on alternating phases spends the run guessing, and swaps the panes on
+nothing but a gap in the levels.
+
+The window now orders the feeds by the device's own exposure numbers when it has
+them. `slots_validated` and `slots` say which exposure the unit used for which
+buffer, and that number names the same buffer every period; the left pane takes a
+slot rather than the first buffer to arrive, and the difference is negated along
+with the swap so it always reads the right pane minus the left one however the
+pair turned up. Which of the two slots carries the light is still a level
+question, and it is answered the way the measurement says it has to be: each
+labelled period with a real level difference votes for the dimmer of its two
+slots over a sliding window of 30 periods, and a slot has to reach 5 votes and
+lead the other by at least one before the panes call it darker. One odd period
+cannot flip it; a sustained run the other way pushes the older votes off the end
+of the window and does.
+
+The captions now distinguish three states instead of two:
+
+- **darker / brighter** — the window knows which slot carries the light.
+- **exposure 0 / exposure 1** — the device labelled the period but the light has
+  not settled onto one of the slots: a flat scene, or the first fifth of a second
+  after a preset change. The panes still follow the slots, so they do not trade
+  places, and the names are the device's own words rather than a claim about the
+  scene.
+- **buffer 1 / buffer 2** — no label and arrival order, which is all the window
+  can support.
+
+A period that arrives without a label goes back to the old level rule unchanged,
+so the labels stopping mid-run costs the certainty about which buffer is which and
+not the preview's ability to keep the dimmer half in the same pane. A preset or
+exposure change clears the pooled votes along with the learned phase: the device's
+numbers survive that boundary, what the levels meant by them does not.
+
+The alternation note now says when the panes are *not* in the order its own
+sentence describes — "the left one holds exposure 1 and the right exposure 0" —
+because a reader comparing the note with the screen otherwise gets a
+contradiction.
+
+`gui_python/tests/test_app.py` gains five cases in `PikaPreviewTests`: wandering
+arrival order with the panes held and the difference sign held, equal-level
+buffers still told apart by their slots, labels stopping mid-run, a new light
+program relearning the slot, and a sustained reversal being followed. GUI suites
+re-run against this tree: 221 passed across `test_app`, `test_main_window`,
+`test_common` and `test_pika_preview` under `QT_QPA_PLATFORM=offscreen`.
+
+## 2026-11-25 — The Pika's exposure labels reach the engine at all, and the pair's phase is the device's
+
+`exposure_slots` had been `None` for every period of every run, and nothing in
+the app could say whether that was a device that labels nothing or an engine that
+never asked. It was the second one, and the reason was small: the Pika's metadata
+node is a UVC payload-header stream, and it reports a packet size
+(`buffersize` 10,240) with no record width (`bytesperline` 0). `V4l2Capture::openMetadata`
+treated the missing width as an unusable node and refused it, so the node was
+never opened and no record was ever read. It now takes the width when the node
+offers one and leaves it at 0 when it does not, which means "this node streams
+records it does not describe the width of"; `PikaSensor` then splits records with
+the stride it measured (22 bytes) — and the node's own sequence numbering is one
+packet per image buffer, sequence for sequence, over 426 buffers.
+
+Three getters thread through C++ → cxx → Rust → Python so the three failure
+modes can be told apart from the outside rather than by guessing:
+`metadata_streamed` (did the companion node open), `metadata_records` (how many
+records have been parsed out of it) and `metadata_record_bytes` (the stride the
+node itself reported, 0 for this one). `gui_python/tests/test_pika_hardware.py`
+reads the first two before it asserts anything about the labels, so a node that
+never opens fails as "the node never opened".
+
+With the node open, **60 of 60 periods come back labelled**, each holding one of
+each slot. What did not survive the measurement was the test's belief that the
+pair's phase is stable: the slot it names for the first buffer moves 28 times
+over those 60 periods, and read straight off the nodes the same phase moves 108
+times over 210 periods. That is the device, not the association — the bus-side
+capture in `docs/protocol/RE_NOTES.md` counted the lit exposure landing first in
+1,155 of 3,204 periods — so the test no longer requires a constant phase. It
+requires the thing that actually distinguishes a label from a guess: both slots
+have to turn up as a period's first buffer, because a label read off arrival
+order could never produce the other one. `cargo test --lib` in `engine_rust/`
+passes 154, and the hardware class passes 8 with one scene-dependent skip.
+
+## 2026-11-25 — The Pika preview keeps darker and brighter in the same panes
+
+The live Pika preview had been showing the engine's arrival order directly. That
+is the right thing for the engine to preserve, because it is evidence about the
+stream, but it is not what a viewer needs: on the bench unit the brighter buffer
+alternates between arrival slots from one period to the next, so the two panes
+would trade places under the user's eyes.
+
+The window now keeps its own display orientation for the Pika feeds. It reads the
+mean of `difference()` — second minus first in engine order — and, once the
+difference is large enough to be more than noise, remembers whether the raw pair
+or the reversed pair should be shown. The engine still hands over arrival order;
+only the preview reverses it for display. The captions say **darker buffer**,
+**brighter buffer**, and **brighter minus darker** when that ordering is known,
+and fall back to buffer numbering before enough evidence exists. They still do
+not call either buffer lit or unlit, because which exposure is which has not been
+measured.
+
+A hand held in front of the unit then showed the remaining weakness in that rule:
+a single period's mean can be moved by highlights and motion artifacts, so the
+preview could decide the phase had changed and swap the panes again. The window
+now samples the difference with the engine's own stride, trims both ends before
+taking the mean, and — once it has seen the brighter buffer trading arrival slots
+— expects the next period to be on the opposite phase. One disagreeing period is
+treated as scene evidence; only three consecutive disagreements retune the phase.
+A preset or exposure change still clears the learned phase outright, because that
+is a real boundary in what the unit is being shown.
+
+The bimodality floor was lowered from `0.5` to `0.2` in both the Rust engine and
+the Python capture tool. A flat scene with the projector driven alternates by
+about `0.45`, while an unlit run drifts over about `0.3`; the ratio test (`gap >
+4 * noise`) and balance test remain, so this widens detection without calling a
+single drifting band alternating.
+
+Suites re-run against this tree: Rust library tests 136 passed (1 ignored),
+Python tool tests 357 passed (2 skipped), and the GUI app suite 195 passed under
+`QT_QPA_PLATFORM=offscreen`.
+
 ## 2026-11-23 — Simplify thins a cloud on its own thread, and copying the cloud is what the window waits for
 
 The point cloud tab's **Simplify** button was a placeholder. It now thins the

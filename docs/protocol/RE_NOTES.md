@@ -436,6 +436,51 @@ not a whole record is reported rather than invented. Regenerate with
 `python3 tools/re_probe/carve_bulk_fixture.py --records /tmp/pika_rec/manifest.json
 tests/fixtures/pika/laser-meta-records.json`.
 
+### One packet per buffer, every buffer tagged, and the phase is the device's (2026-11-25)
+
+The engine had only just started reading the metadata node at all — its opener
+insisted on a record width and the Pika's metadata node is a UVC payload-header
+stream that reports `bytesperline == 0` with a `buffersize` of 10,240, so the
+node was refused and every period went unlabelled. With the opener fixed, a run
+straight off the two nodes (`/dev/video2` capture, `/dev/video3` metadata, GREY
+1280x960 at 60 fps, 4 s) says how regular the pairing actually is:
+
+1. **One metadata packet per image buffer, sequence for sequence.** 426 buffers
+   and 426 packets, both numbered 0..425. The sequence is a sound ownership key
+   at this rate, and the record clock is only the sanity check the associator
+   takes it for.
+2. **19 records in every one of the 426 packets** — the same group length the
+   bus-side entry counts (a steady group is 19 headers), arriving here whole
+   rather than as the partial runs the 24-buffer recording carried.
+3. **No packet disagrees with itself.** All 19 records of a packet carry one
+   state word, so `tags.len() == 1` is not a near-miss condition in practice:
+   0 of 426 packets were refused for conflicting tags.
+4. **The window is not the limit at 60 fps.** Over 8,075 records the clock sits
+   0 to 5,174 µs after its buffer's kernel stamp (median 1,496, p99 3,148), and
+   none fell outside the 8,333 µs window the half-period at 60 fps gives. The
+   3,518 µs floor in `MIN_ASSOCIATION_WINDOW_US` is what keeps 30 fps safe, not
+   60.
+5. **The state word is still exactly two values** — 50082 and 50083 — and its
+   low bit splits **210 of 210** two-buffer periods into two different
+   exposures. Cutting those periods by arrival gap gave 210 groups of two, 2 of
+   one and 1 of four, over the same 426 buffers.
+6. **The phase wanders, and that is the device.** The first buffer of a period
+   carries slot 0 or slot 1 with no persistence: the slot changes 108 times over
+   those 210 periods. This is the same thing the bus-side entry measured — the
+   lit exposure lands first in 1,155 of 3,204 periods — now seen after the UVC
+   layer instead of before it, and it is why nothing downstream may assume a
+   stable first slot. `gui_python/tests/test_pika_hardware.py` used to assert
+   that the phase could only move when a buffer was dropped; that premise is
+   false, and the test now asserts the opposite face of the same fact — that
+   both slots appear as a period's first buffer, which is what a label read off
+   arrival order instead of off the device could not produce.
+
+Field 4 is confirmed as the tag and field 1 is confirmed as not one: at 60 fps
+field 1 alternates 3340/3084 (0x0c0d/0x0c0c, the kind byte) in lockstep with
+buffer parity, which makes it look like the better discriminator over a short
+run and is exactly the kind bit the entry above shows says nothing about which
+exposure is which.
+
 ### Reading the calibration back (2026-11-21): the paging that works is a big enough control IN, not the offset field
 
 `tools/pika_calibration.py` reads the factory calibration off the device. It is
@@ -706,10 +751,11 @@ session doing the same thing.
 `sizeInHalfWords*2` bytes.** It carries no property id, which is why the
 property table never showed it - and why reading its first word as one invents
 151 properties that are really byte addresses. In the laser session the 162
-requests touch 151 distinct pages in three contiguous runs: `0x400`-`0xc500`
-(65 pages), `0x14000`-`0x18100` (22), `0x1e000`-`0x2a000` (64). They are 768
-bytes each except six of 512. 111 replies come back all zero; 50 pages carry
-content, and those 50 payloads are all different.
+requests touch 151 distinct pages in three contiguous runs: `0x400`-`0xc400`
+(65 pages), `0x14000`-`0x18000` (22), `0x1e000`-`0x2a000` (64). They are 768
+bytes each except six of 512, and the three runs cover 114,688 bytes with no
+gap. 111 of the 162 reads come back all zero; 51 carry content, over 50
+distinct addresses, and those 50 payloads are all different.
 
 **The region is a parameter store, not an opaque blob.** ASCII names sit at
 fixed page offsets: `spot_mode` at +76 in pages `0x400` and `0x1e000`,
@@ -728,8 +774,89 @@ identical.
 page appears verbatim inside the pages fetched for 4024, 4026, 4027 and 4035 by
 opcodes 29/30/31, so this is a second window onto the device, not a copy of what
 the structure reads return. What the region physically is - flash, RAM, a
-parameter block - a passive capture cannot say, and the record layout past "a
-name near +76" is not decoded here.
+parameter block - a passive capture cannot say. What *is* decoded now is the
+framing around each record, below; what is not is the meaning of any field in
+it, and no byte here has been turned into a depth equation.
+
+**The store is six records in the captured session, and their framing is located.** `tools/pika_param_store.py`
+joins the answered pages into one address space and reads a header wherever a
+u32 in `0x46447000`-`0x46447fff` (its third and fourth bytes are `DF`) is
+followed 48 bytes later by a second magic in `0x46446000`-`0x46446fff`, with
+`+0x18`-`+0x2b` zero and a total length that is a whole number of the inner
+length past a 60-byte header. Six qualify. No page of float32 tables produces a
+seventh - `DF` pairs are common in those payloads, which is why all four checks
+are needed and why the count is stated as six rather than "at least six".
+
+| address | magic | total | inner | × | name at +0x4c | 16 bytes at +0x3c |
+| --- | --- | --- | --- | --- | --- | --- |
+| `0x400` | `46447312` | 16176 | 8058 | 2 | `spot_mode` | `f799a35a…e2e6b6cc` |
+| `0x8400` | `46447311` | 484 | 424 | 1 | `LAS_L_SCAN_CE` | `ccb405ac…fa1b14499` |
+| `0xa400` | `46447314` | 5180 | 5120 | 1 | — | `bc68a6b9…79871442` |
+| `0x14000` | `46447311` | 484 | 424 | 1 | `LAS_L_SCAN_CE` | `ccb405ac…fa1b14499` |
+| `0x16000` | `46447314` | 5180 | 5120 | 1 | — | `68309db9…12d31142` |
+| `0x1e000` | `46447317` | 24160 | 12050 | 2 | `spot_mode` | `f799a35a…e2e6b6cc` |
+
+The offsets are measured across all six and are named here by position, because
+the device's names for them are not known: magic at `+0`, a u32 at `+0x08` equal
+to the record's total length, a u32 at `+0x0c` holding an address, `2` at
+`+0x10`, a u32 at `+0x14`, zeros at `+0x18`-`+0x2b`, the second magic at `+0x30`,
+`1` or `2` at `+0x34`, a u32 at `+0x38`, 16 bytes at `+0x3c`, the ASCII name at
+`+0x4c`. The header is 60 bytes and `total = 60 + n x inner` exactly, for all
+six - which is what makes `+0x08` and `+0x38` lengths rather than two numbers
+that happen to divide.
+
+Four of the six hold their own address at `+0x0c`. `0x8400` holds `0x14000` and
+`0xa400` holds `0x16000`; each of those pairs shares a name and an inner length
+but not bytes - the payloads differ in 191 of their first 520 bytes and 78
+respectively, and the two headers of a pair differ only at `+0x04` and `+0x14`.
+So they are not copies, and "backup" would be a guess: the tool reports the
+address each header names and stops there. The 16 bytes at `+0x3c` do not track
+the payload either - they match between `0x400` and `0x1e000` (different
+lengths, different magic) and between `0x8400` and `0x14000`, but differ between
+`0xa400` and `0x16000` - so calling them a payload hash would also be wrong.
+
+**Four of the six are on the unit; the two that name another address were only in the session.** Read
+directly over the XU control on the unit now connected, all 150 pages of the
+default plan are answered at exactly the length asked for - 150 requests, 150
+answered, no truncation, no refusal - in 150 uniform 768-byte pages spanning the
+same 171,008-byte address range as the app's 151 mixed-size pages. The live plan
+covers 115,200 bytes; the captured plan covers 114,688 bytes. Comparing the two
+address spaces byte for byte: `0x14000`-`0x18000` and `0x1e000`-`0x2a000` are
+**identical**, and the whole difference between the capture and the live read is
+500 bytes, every one of them inside `0x8400`-`0x85e3` and `0xa400`-`0xb837` - the
+two records that name another address. On the idle unit those two ranges read as
+zero.
+
+That much identity across 171,008 bytes is itself the evidence that the capture
+and this unit are the same device, or provisioned identically; nothing in the
+capture labels the serial. Taking that as settled, the six-record inventory is a
+property of the captured laser session, not of the unit at rest, and the four
+that survive are byte-stable across a vendor session and a later direct read - a
+stronger statement than the capture's own repeat pass made, since that only
+showed the region static within 18 seconds. What writes `0x8400` and `0xa400`,
+and whether they are cleared or were never there before the app ran, is not
+established: the capture has them and an idle read does not, and that is the
+whole of it.
+
+**The `+0x14` u32 is a timestamp, corroborated by a name in the store.** It is
+1787387059 in four records and 1794230082 in the other two, 79.2 days apart, and
+both parse as plausible UTC instants: 2026-08-22 08:24:19 and 2026-11-09
+13:14:42. The name `B2608221623`, at `0x400`+138, reads as 2026-08-22 16:23 -
+one minute after the first of those in UTC+8, the vendor's own zone. Two
+independent fields agreeing to a minute is why this is recorded as a timestamp
+and not another u32; it also means the 4-records/2-records split is two write
+events rather than two devices, and the `0x14000`/`0x16000` pair is the later
+of them.
+
+**One payload has a shape worth recording, and no more.** The `0x16000`
+record's 5120 bytes are 128 entries of 40 bytes, of which 7 are non-zero, and
+each of those 7 carries four float32 in its first 16 bytes. Across the 7, three
+of the four columns are monotonic (the fourth runs 36.4561, 36.3802, 36.2414 …
+35.9759, 35.8496, 35.6731) and one is not. A table with a monotonic axis is what
+a correction curve looks like, and that is as far as this goes: nothing here
+says which axis it is, which of the six records the device reads for a depth
+calculation, or what the values get applied to. Mapping the named records to
+payload ranges has to come before any calibration claim.
 
 **The reads are one sweep, and they bracket the mode switch.** 151 of the 162
 requests land in a 1.05 s burst, t+38.720 to t+39.770; the other 11 are a second
