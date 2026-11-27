@@ -8032,6 +8032,82 @@ class TestPikaStereo(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_pattern_reference_from_plane_synthetic(self):
+        """pattern_reference_from_plane maps camera pixels to projector pixels."""
+        import tempfile
+        import json as _json
+        cal = self.stereo.StereoCalibration(
+            fx_l=1000, fy_l=1000, cx_l=320, cy_l=240, dist_l=[0, 0, 0],
+            fx_r=1000, fy_r=1000, cx_r=320, cy_r=240, dist_r=[0, 0, 0],
+            R=np.eye(3), T=np.array([-50.0, 0.0, 0.0]),
+            width=640, height=480,
+        )
+        # Create a synthetic capture with known pattern
+        fw, fh = 640, 480
+        fb = fw * fh
+        nframes = 4
+        rng = np.random.default_rng(42)
+        frames = np.zeros((nframes, fb), dtype=np.uint8)
+        # Ambient frames (dark)
+        frames[0] = rng.integers(5, 15, size=fb, dtype=np.uint8)
+        frames[2] = rng.integers(5, 15, size=fb, dtype=np.uint8)
+        # Pattern frames (ambient + bright spots)
+        pattern = np.zeros((fh, fw), dtype=np.float32)
+        spots_u = rng.integers(50, fw - 50, size=200)
+        spots_v = rng.integers(50, fh - 50, size=200)
+        for u, v in zip(spots_u, spots_v):
+            pattern[v, u] = 150
+        pat_frame = frames[0].reshape(fh, fw).astype(np.float32) + pattern
+        frames[1] = np.clip(pat_frame, 0, 255).astype(np.uint8).flatten()
+        frames[3] = frames[1]  # same pattern
+
+        with tempfile.TemporaryDirectory() as td:
+            np.save(os.path.join(td, 'dummy.npy'), frames)
+            manifest = {'negotiated': {'width': fw, 'height': fh, 'frame_bytes': fb}}
+            with open(os.path.join(td, 'manifest.json'), 'w') as f:
+                _json.dump(manifest, f)
+            frames.tofile(os.path.join(td, 'frames.raw'))
+
+            ref = self.stereo.pattern_reference_from_plane(td, cal, z_ref_mm=500.0)
+            self.assertGreater(ref['n_points'], 100)
+            self.assertEqual(ref['camera_pixels'].shape[1], 2)
+            self.assertEqual(ref['projector_pixels'].shape[1], 2)
+            # Projector pixels should be shifted by baseline (50mm at 500mm depth)
+            # Expected shift: fx * B / Z = 1000 * 50 / 500 = 100 pixels
+            shifts = ref['camera_pixels'][:, 0].astype(np.float64) - ref['projector_pixels'][:, 0]
+            median_shift = np.median(shifts)
+            self.assertAlmostEqual(median_shift, 100.0, delta=5.0)
+
+    def test_depth_from_pattern_reference_synthetic(self):
+        """depth_from_pattern_reference recovers depth from shifted speckle."""
+        cal = self.stereo.StereoCalibration(
+            fx_l=1000, fy_l=1000, cx_l=320, cy_l=240, dist_l=[0, 0, 0],
+            fx_r=1000, fy_r=1000, cx_r=320, cy_r=240, dist_r=[0, 0, 0],
+            R=np.eye(3), T=np.array([50.0, 0.0, 0.0]),
+            width=640, height=480,
+        )
+        # Reference at 500mm: disparity = fx*B/Z = 1000*50/500 = 100
+        rng = np.random.default_rng(7)
+        n_pts = 500
+        cam_u = rng.integers(50, 590, size=n_pts).astype(np.int32)
+        cam_v = rng.integers(50, 430, size=n_pts).astype(np.int32)
+        ref = {
+            'camera_pixels': np.stack([cam_u, cam_v], axis=1),
+            'projector_pixels': np.stack([cam_u - 100, cam_v], axis=1).astype(np.float32),
+            'pattern_ref': np.zeros((480, 640), dtype=np.float32),
+            'n_points': n_pts,
+            'z_ref_mm': 500.0,
+        }
+        # Observed pattern at same depth (no shift from reference)
+        observed = np.zeros((480, 640), dtype=np.float32)
+        observed[cam_v, cam_u] = 150
+
+        depth = self.stereo.depth_from_pattern_reference(observed, ref, cal)
+        valid = ~np.isnan(depth)
+        self.assertGreater(valid.sum(), 200)
+        # Should recover ~500mm
+        self.assertAlmostEqual(np.median(depth[valid]), 500.0, delta=10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

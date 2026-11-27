@@ -560,6 +560,180 @@ def calibration_from_param_store(pages):
 
 
 # ---------------------------------------------------------------------------
+# Structured light self-calibration: reference plane -> projector mapping
+# ---------------------------------------------------------------------------
+
+def pattern_reference_from_plane(capture_dir, cal, z_ref_mm, bright_thresh=50):
+    """Build a camera-pixel -> projector-pixel mapping from a reference capture.
+
+    Captures the speckle pattern projected onto a flat surface at known distance.
+    For each bright speckle spot in the camera image, computes the corresponding
+    projector pixel using the known camera-projector geometry.
+
+    Args:
+        capture_dir: directory with manifest.json + frames.raw (speckle mode)
+        cal: StereoCalibration instance (camera-projector extrinsics)
+        z_ref_mm: distance to the flat reference surface in mm
+        bright_thresh: threshold for "bright" speckle pixels
+
+    Returns:
+        dict with:
+            'camera_pixels': (N, 2) int - camera pixel coords of bright spots
+            'projector_pixels': (N, 2) float32 - corresponding projector pixel coords
+            'pattern_ref': float32 (H, W) - averaged pattern contribution image
+            'n_points': int - number of matched points
+    """
+    import json as _json
+
+    manifest_path = os.path.join(capture_dir, 'manifest.json')
+    with open(manifest_path) as f:
+        manifest = _json.load(f)
+    nf = manifest['negotiated']
+    fw, fh, fb = nf['width'], nf['height'], nf['frame_bytes']
+
+    raw_path = os.path.join(capture_dir, 'frames.raw')
+    raw = np.fromfile(raw_path, dtype=np.uint8)
+    nframes = len(raw) // fb
+    frames = raw[:nframes * fb].reshape(nframes, fb)
+
+    # Separate ambient and pattern frames
+    maxes = frames.max(axis=1)
+    ambient_idx = [i for i in range(nframes) if maxes[i] < 50]
+    pattern_idx = [i for i in range(nframes) if maxes[i] >= 50]
+
+    if not ambient_idx or not pattern_idx:
+        raise ValueError("Capture has no ambient/pattern frame pairs")
+
+    # Average pattern contribution
+    n_pairs = min(len(ambient_idx), len(pattern_idx))
+    contribs = []
+    for i in range(n_pairs):
+        amb = frames[ambient_idx[i]].reshape(fh, fw).astype(np.float32)
+        pat = frames[pattern_idx[i]].reshape(fh, fw).astype(np.float32)
+        contribs.append(pat - amb)
+    pattern_ref = np.mean(contribs, axis=0)
+
+    # Find bright speckle spots
+    bright_mask = pattern_ref > bright_thresh
+    cam_v, cam_u = np.where(bright_mask)
+    n_points = len(cam_u)
+
+    if n_points == 0:
+        raise ValueError("No bright speckle spots found above threshold")
+
+    # For each bright camera pixel, compute 3D point on reference plane,
+    # then project into the projector's coordinate system
+    fx_l, fy_l = cal.fx_l, cal.fy_l
+    cx_l, cy_l = cal.cx_l, cal.cy_l
+    fx_r, fy_r = cal.fx_r, cal.fy_r
+    cx_r, cy_r = cal.cx_r, cal.cy_r
+
+    X = (cam_u - cx_l) * z_ref_mm / fx_l
+    Y = (cam_v - cy_l) * z_ref_mm / fy_l
+    Z = np.full(n_points, z_ref_mm, dtype=np.float64)
+
+    # Transform to projector coordinates: P_r = R @ P_l + T
+    R = cal.R
+    T = cal.T
+    pts_cam = np.stack([X, Y, Z], axis=1)
+    pts_proj = (R @ pts_cam.T).T + T
+
+    # Project into projector pixel coordinates
+    z_proj = pts_proj[:, 2]
+    valid_z = z_proj > 1.0
+    u_proj = np.full(n_points, np.nan, dtype=np.float64)
+    v_proj = np.full(n_points, np.nan, dtype=np.float64)
+    u_proj[valid_z] = fx_r * pts_proj[valid_z, 0] / z_proj[valid_z] + cx_r
+    v_proj[valid_z] = fy_r * pts_proj[valid_z, 1] / z_proj[valid_z] + cy_r
+
+    # Filter to valid projector pixels within image bounds
+    valid = valid_z & (u_proj >= 0) & (u_proj < fw) & (v_proj >= 0) & (v_proj < fh)
+
+    return {
+        'camera_pixels': np.stack([cam_u[valid], cam_v[valid]], axis=1).astype(np.int32),
+        'projector_pixels': np.stack([u_proj[valid], v_proj[valid]], axis=1).astype(np.float32),
+        'pattern_ref': pattern_ref,
+        'n_points': int(valid.sum()),
+        'z_ref_mm': z_ref_mm,
+    }
+
+
+def depth_from_pattern_reference(pattern_observed, reference, cal):
+    """Compute depth by matching observed speckle to a reference mapping.
+
+    For each bright spot in the observed pattern, find the nearest reference
+    spot (by camera pixel proximity), get its projector coordinates, and
+    triangulate using the camera-projector baseline.
+
+    Args:
+        pattern_observed: float32 (H, W) observed pattern contribution
+        reference: dict from pattern_reference_from_plane()
+        cal: StereoCalibration instance
+
+    Returns:
+        depth: float32 (H, W) depth map in mm (NaN where no match)
+    """
+    ref_cam = reference['camera_pixels']  # (N, 2)
+    ref_proj = reference['projector_pixels']  # (N, 2)
+
+    # Find bright spots in the observed pattern
+    bright_mask = pattern_observed > 50
+    obs_v, obs_u = np.where(bright_mask)
+    n_obs = len(obs_u)
+
+    if n_obs == 0:
+        return np.full(pattern_observed.shape, np.nan, dtype=np.float32)
+
+    depth = np.full(pattern_observed.shape, np.nan, dtype=np.float32)
+
+    fx_l = cal.fx_l
+    B = cal.baseline_mm
+
+    # Grid-based spatial index for reference points
+    grid_size = 8
+    fh, fw = pattern_observed.shape
+    grid = {}
+    for i in range(len(ref_cam)):
+        gy = int(ref_cam[i, 1]) // grid_size
+        gx = int(ref_cam[i, 0]) // grid_size
+        key = (gy, gx)
+        if key not in grid:
+            grid[key] = []
+        grid[key].append(i)
+
+    for idx in range(n_obs):
+        u, v = int(obs_u[idx]), int(obs_v[idx])
+        gy, gx = v // grid_size, u // grid_size
+        best_dist = float('inf')
+        best_i = -1
+        for dy in range(-1, 2):
+            for dx in range(-1, 2):
+                key = (gy + dy, gx + dx)
+                if key in grid:
+                    for i in grid[key]:
+                        d = (int(ref_cam[i, 0]) - u) ** 2 + (int(ref_cam[i, 1]) - v) ** 2
+                        if d < best_dist:
+                            best_dist = d
+                            best_i = i
+
+        if best_i < 0 or best_dist > (grid_size * 2) ** 2:
+            continue
+
+        # Correspondence: camera (u,v) -> projector (up, vp)
+        up, vp = ref_proj[best_i]
+
+        # Triangulate: disparity = u - up
+        disparity = float(u) - float(up)
+        if abs(disparity) < 0.5:
+            continue
+        z = fx_l * B / disparity
+        if 50 < z < 5000:
+            depth[v, u] = z
+
+    return depth
+
+
+# ---------------------------------------------------------------------------
 # Output: depth visualization and point cloud export
 # ---------------------------------------------------------------------------
 
