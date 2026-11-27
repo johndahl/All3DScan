@@ -277,6 +277,20 @@ RIDGE_MAX_OFFSET = 1.0
 # ridge points across its width.
 RIDGE_SUPPRESS_RADIUS = 2
 
+# Two ridge points are the same line, adjacent along it, when they sit this far
+# apart and their tangents agree. The radius is a few pixels - a line gives a
+# ridge point at (near) every pixel along its length, so consecutive points are
+# one or two apart - and it stays well under the spacing between neighbouring
+# lines so a chain cannot jump the gap and merge two of them.
+RIDGE_LINK_RADIUS = 4.0
+# How well two tangents must agree, as the cosine of the angle between them, for
+# the points to be chained. 0.5 (60 degrees) follows a curve through its bend
+# while refusing to link a line to one crossing it near right angles.
+RIDGE_LINK_ALIGN = 0.5
+# A chain shorter than this many points is a speckle fleck, not a line.
+RIDGE_MIN_CHAIN = 6
+
+
 
 
 def pattern_difference(lit, ambient):
@@ -1218,6 +1232,193 @@ def ridge_points(values, min_strength=RIDGE_MIN_STRENGTH, sigma=RIDGE_SIGMA,
             'ty': float(nx[row, col]),
         })
     return points
+
+
+def link_ridges(points, radius=RIDGE_LINK_RADIUS, min_align=RIDGE_LINK_ALIGN,
+                min_chain=RIDGE_MIN_CHAIN):
+    """Chain ridge points into curve fragments that follow each line.
+
+    Returns a list of curves, each a list of the point dicts ordered along the
+    line. Two points are joined when they sit within `radius` and their tangents
+    agree to within `min_align` (a cosine): distance alone would bridge the gap
+    between neighbouring parallel lines, and tangent alone would run a chain
+    across a crossing, so both are required. Each point keeps at most one link in
+    each direction along its own tangent, which is what turns a set of points into
+    chains rather than a blob, and chains shorter than `min_chain` are dropped as
+    speckle.
+
+    This is the step that lets a line that bends toward horizontal stay one line:
+    the chain follows the tangent, so it keeps going where the line runs across
+    the frame and the row-by-row tracer would have lost it.
+    """
+    if len(points) < 2:
+        return [list(points)] if len(points) == 1 and min_chain <= 1 else []
+    rows = np.array([point['row'] for point in points], dtype=float)
+    cols = np.array([point['col'] for point in points], dtype=float)
+    txs = np.array([point['tx'] for point in points], dtype=float)
+    tys = np.array([point['ty'] for point in points], dtype=float)
+    count = len(points)
+
+    adjacency = {index: set() for index in range(count)}
+    for index in range(count):
+        delta_row = rows - rows[index]
+        delta_col = cols - cols[index]
+        distance = np.hypot(delta_row, delta_col)
+        distance[index] = np.inf
+        within = distance <= radius
+        if not within.any():
+            continue
+        inverse = np.where(within, 1.0 / np.maximum(distance, 1e-9), 0.0)
+        unit_row = delta_row * inverse
+        unit_col = delta_col * inverse
+        # Signed alignment of the step to a neighbour with this point's tangent.
+        # The tangent (tx, ty) is stated in (column, row) order, so the column
+        # part of the step pairs with tx and the row part with ty.
+        signed = unit_col * txs[index] + unit_row * tys[index]
+        agree = np.abs(txs * txs[index] + tys * tys[index])
+        ok = within & (np.abs(signed) >= min_align) & (agree >= min_align)
+        for sign in (1.0, -1.0):
+            candidates = np.nonzero(ok & (np.sign(signed) == sign))[0]
+            if not len(candidates):
+                continue
+            nearest = int(candidates[int(np.argmin(distance[candidates]))])
+            adjacency[index].add(nearest)
+            adjacency[nearest].add(index)
+
+    curves = []
+    claimed = set()
+
+    def walk(start):
+        chain = [start]
+        claimed.add(start)
+        current = start
+        while True:
+            nxt = [n for n in adjacency[current] if n not in claimed]
+            if not nxt:
+                break
+            # A clean chain leaves exactly one unclaimed neighbour; where a
+            # junction leaves more, take the nearest so the chain keeps running
+            # along the line rather than turning onto a crossing one.
+            current = min(nxt, key=lambda n: (rows[n] - rows[current]) ** 2
+                          + (cols[n] - cols[current]) ** 2)
+            claimed.add(current)
+            chain.append(current)
+        return chain
+
+    # Endpoints first (degree <= 1) so a chain is walked end to end; a junction
+    # (degree > 1) is left to be reached from an endpoint or, failing that, from
+    # any unclaimed point.
+    for start in sorted(range(count), key=lambda i: len(adjacency[i])):
+        if start in claimed:
+            continue
+        chain = walk(start)
+        if len(chain) >= min_chain:
+            curves.append([points[index] for index in chain])
+    return curves
+
+
+def _sample(work, row, col):
+    """The value of `work` at a sub-pixel (row, col), nearest pixel."""
+    row = int(round(row))
+    col = int(round(col))
+    if not (0 <= row < work.shape[0] and 0 <= col < work.shape[1]):
+        return 0.0
+    return float(work[row, col])
+
+
+def _normal_width(work, point, min_signal):
+    """How thick the line is across itself at a ridge point.
+
+    Measured along the line's own normal, not along a row: for a line running
+    across the frame a row runs *along* it and would report its whole length as
+    its width. The normal is the tangent turned ninety degrees.
+    """
+    peak = _sample(work, point['row'], point['col'])
+    half = max(min_signal + 1.0, peak / 2.0)
+    normal_col = -point['ty']
+    normal_row = point['tx']
+    reach = 1
+    for sign in (-1, 1):
+        step = 1
+        while step <= 6:
+            value = _sample(work, point['row'] + sign * step * normal_row,
+                            point['col'] + sign * step * normal_col)
+            if value < half:
+                break
+            reach += 1
+            step += 1
+    return reach
+
+
+def trace_curves(values, min_signal=DEFAULT_MIN_SIGNAL, axis=None,
+                 min_length=None, sigma=RIDGE_SIGMA, min_strength=None,
+                 row_step=TRACE_ROW_STEP):
+    """Follow each line as a curve, returning tracks in `trace_lines`' form.
+
+    The ridge-and-chain counterpart of `trace_lines`: it returns the same track
+    dicts (so a caller can switch between the two and compare them) but finds
+    the lines by detecting ridges and chaining them along their own tangent.
+    That is what lets a line that bends toward horizontal survive, which is
+    where the band tracer loses lines on a curved object.
+
+    A curve is kept when its arc length reaches `min_length` (a quarter of the
+    frame's along-extent by default) - arc length, not the span along the frame,
+    because a curve that runs across the frame has little of the latter and is
+    still a line. `rows` are the ridge points ordered along the curve, which is
+    the (along, across) sample list a triangulation consumes.
+    """
+    values = np.asarray(values, dtype=float)
+    if axis is None:
+        axis = line_axis(values, min_signal=min_signal)
+    work = values if axis == 'vertical' else values.T
+    extent = work.shape[0]
+    floor = (min_strength if min_strength is not None
+             else max(RIDGE_MIN_STRENGTH, float(min_signal)))
+    points = ridge_points(work, min_strength=floor, sigma=sigma)
+    curves = link_ridges(points)
+    if min_length is None:
+        min_length = max(8.0, 0.25 * extent)
+
+    tracks = []
+    for curve in curves:
+        arc = 0.0
+        for first, second in zip(curve, curve[1:]):
+            arc += math.hypot(second['row'] - first['row'],
+                              second['col'] - first['col'])
+        if arc < min_length:
+            continue
+        samples = sorted((float(point['row']), float(point['col']))
+                         for point in curve)
+        alongs = [sample[0] for sample in samples]
+        acrosses = [sample[1] for sample in samples]
+        mid_along = (min(alongs) + max(alongs)) / 2.0
+        levels = [_sample(work, along, across)
+                  for along, across in samples]
+        slope, residual = _straightness(samples)
+        tracks.append({
+            'points': samples,
+            'rows': samples,
+            'row_step': max(1, int(row_step)),
+            'span': arc / float(extent),
+            'width': float(np.median([_normal_width(work, point, min_signal)
+                                      for point in curve])),
+            'mid': _interpolate(samples, mid_along),
+            'mid_along': mid_along,
+            'drift': float(max(acrosses) - min(acrosses)),
+            'slope': slope,
+            'residual': residual,
+            'peak': max(levels) if levels else 0.0,
+            'weak': 0,
+            'ambiguous': 0,
+            'clipped': 0,
+            'arc': arc,
+        })
+    tracks.sort(key=lambda track: track['mid'])
+    for number, track in enumerate(tracks):
+        track['id'] = number
+    return tracks, axis
+
+
 
 
 

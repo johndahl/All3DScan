@@ -4809,6 +4809,109 @@ class PikaSceneTests(unittest.TestCase):
         self.assertLess(len(band_peaks), 6)
         self.assertGreater(len(rows_covered), 3 * len(band_peaks))
 
+    def two_line_image(self, first, second, horizontal=False, height=60,
+                       width=80, amplitude=40.0, sigma=1.6):
+        """Two parallel lines, vertical (constant column) or horizontal."""
+        image = np.zeros((height, width))
+
+        def paint(fixed, across):
+            for index in range(across):
+                pos = fixed(index)
+                if not np.isfinite(pos):
+                    continue
+                low = max(0, int(pos) - 4)
+                high = min(height if horizontal else width, int(pos) + 5)
+                for other in range(low, high):
+                    if horizontal:
+                        image[other, index] += amplitude * np.exp(
+                            -0.5 * ((other - pos) / sigma) ** 2)
+                    else:
+                        image[index, other] += amplitude * np.exp(
+                            -0.5 * ((other - pos) / sigma) ** 2)
+        paint(first, width if horizontal else height)
+        paint(second, width if horizontal else height)
+        return image
+
+    def test_link_chains_a_curve_into_one_fragment(self):
+        # A single curved line should come back as one chain that follows it the
+        # whole way, including where it runs across the frame.
+        image, _centers = self.curve_image(
+            lambda row: 40.0 + 12.0 * np.sin(row / 60.0 * np.pi))
+        curves = self.scene.link_ridges(self.scene.ridge_points(image))
+        self.assertEqual(len(curves), 1)
+        rows_covered = {int(point["row"]) for point in curves[0]}
+        self.assertGreater(len(rows_covered), 40)
+
+    def test_link_keeps_two_parallel_lines_apart(self):
+        # Distance alone would bridge the gap between two parallel lines; the
+        # tangent requirement is what keeps them two chains, not one.
+        image = self.two_line_image(lambda index: 25.0, lambda index: 55.0)
+        curves = self.scene.link_ridges(self.scene.ridge_points(image))
+        self.assertEqual(len(curves), 2)
+        centers = sorted(round(np.mean([p["col"] for p in curve]))
+                         for curve in curves)
+        self.assertEqual(centers, [25, 55])
+
+    def test_link_follows_two_horizontal_lines(self):
+        # The band tracer cannot follow a line that runs across the frame at all;
+        # the chain follows the tangent and keeps the two of them separate.
+        image = self.two_line_image(lambda index: 20.0, lambda index: 45.0,
+                                    horizontal=True)
+        curves = self.scene.link_ridges(self.scene.ridge_points(image))
+        self.assertEqual(len(curves), 2)
+        rows = sorted(round(np.mean([p["row"] for p in curve]))
+                      for curve in curves)
+        self.assertEqual(rows, [20, 45])
+
+    def quarter_circle(self, height=60, width=80, amplitude=40.0, sigma=1.6):
+        """A line that runs vertical at the top and horizontal at the bottom.
+
+        Returns (image, truth) where truth is the list of (row, column) points
+        the line really passes through, so a test can ask how much of it a
+        tracer actually covered.
+        """
+        image = np.zeros((height, width))
+        truth = []
+        for index in range(400):
+            theta = index / 399.0 * np.pi / 2
+            row = 8.0 + 44.0 * np.sin(theta)
+            col = 8.0 + 44.0 * np.cos(theta)
+            truth.append((row, col))
+            for r in range(max(0, int(row) - 3), min(height, int(row) + 4)):
+                for c in range(max(0, int(col) - 3), min(width, int(col) + 4)):
+                    image[r, c] += amplitude * np.exp(
+                        -0.5 * (((r - row) ** 2 + (c - col) ** 2) / sigma ** 2))
+        return image, truth
+
+    @staticmethod
+    def _coverage(tracks, truth):
+        samples = [sample for track in tracks for sample in track["rows"]]
+        if not samples:
+            return 0.0
+        hits = 0
+        for row, col in truth[::8]:
+            nearest = min((s[0] - row) ** 2 + (s[1] - col) ** 2
+                          for s in samples) ** 0.5
+            if nearest <= 3.0:
+                hits += 1
+        return hits / len(truth[::8])
+
+    def test_trace_curves_follows_a_line_the_band_tracer_loses(self):
+        # The whole point of the curve tracer, as a comparison on one frame: a
+        # line that runs vertical at the top and horizontal at the bottom. The
+        # band tracer, which reads a line as across(along), follows the vertical
+        # part and drops the horizontal one; the curve tracer, chaining ridges
+        # along their own tangent, covers the whole line.
+        image, truth = self.quarter_circle()
+        band, _axis = self.scene.trace_lines(image, min_signal=1.0,
+                                             axis="vertical")
+        curves, _axis = self.scene.trace_curves(image, min_signal=1.0,
+                                                axis="vertical")
+        self.assertEqual(len(curves), 1)
+        self.assertGreaterEqual(self._coverage(curves, truth), 0.9)
+        self.assertGreater(self._coverage(curves, truth),
+                           self._coverage(band, truth))
+
 
 class PikaDistanceSweepTests(unittest.TestCase):
     """The bench driver that walks the distance sweep the scene fit needs.
