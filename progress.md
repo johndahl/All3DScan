@@ -2966,3 +2966,51 @@ the old handler. `PikaDepthTests.test_a_scene_with_nothing_traced_says_so_rather
 in `tests/test_python_tools.py`. Suites: **test_app 205 OK**, **test_python_tools
 385 OK (skipped=2)**.
 
+## 2026-11-27 — position-based line identity, validated on a live curved object
+
+Committed `6b41adc` ("reconstruct: position-based line identity replaces rank").
+A traced identity was the line's rank across the frame, which names one physical
+line only while the same set of lines stays visible; a curved or partly-occluded
+object drops lines and shifts every rank after them, so rank-N named a different
+physical line and its position inverted through the wrong fit. `reconstruct` now
+matches each traced line to a calibration line by position (`match_tracks_to_lines`),
+falling back to rank only when no position interpretation is in range. Mirrored in
+the Rust `pika_calibration::reconstruct` for parity, with a test that drops a line
+and shifts the ranks. The GUI status line reports "Matched N of M lines by
+position/rank". Also fixed a float-in-`range()` crash in `pika_look.paint_tracks`
+that blocked rendering traced pictures of curved lines.
+
+Validated on a live curved object in front of the scanner (`/tmp/curved`, laser
+line-mode-0, exposure 1000 — the m4 calibration's own settings, so the signature
+matches): the recovered tracks were matched to calibration lines **by position,
+not rank** (`matching: {by_position: true}`), exactly the behavior the change is
+for.
+
+### Tracer limitation found (NOT fixed — span floor is the wrong lever)
+
+The reconstruction on the curved object is poor because the **tracer**, not the
+matcher, recovers only part of each line. Diagnosis on `/tmp/curved`:
+
+- The lines are reliably near-vertical only in rows ~448–863 (~0.43 of the frame).
+  Above that they bend toward horizontal, and the band-max profile
+  (`work[start:stop,:].max(axis=0)`) smears a near-horizontal curve into a wide
+  plateau, so `line_centers` finds no localized peak — the line is **not detected
+  at all** in the upper region, not merely mis-joined.
+- Lowering `TRACE_MIN_SPAN` from 0.5 to 0.33 recovers all 7 lines on the curved
+  object (stable window 0.30–0.35) and leaves every flat m4 capture unchanged
+  (flat lines span ~1.0). **But it is not a safe global change**: it breaks the
+  guard `test_a_steeply_slanted_line_stays_one_line`, whose second assertion
+  (`max_jump=12` → 0 tracks) relies on the 0.5 floor to reject the sub-0.5
+  fragments the old narrow-jump join produces. More fundamentally, **span is the
+  wrong discriminator**: in that synthetic slanted frame the fragments span
+  0.45–0.85 while the real (heavily-smeared) lines span only 0.05–0.13. A span
+  floor trades one failure for another. Reverted; `TRACE_MIN_SPAN` stays 0.5.
+
+The proper fix is upstream of the span floor: detect the line where it bends,
+e.g. trace along a curved path (predict position from a local tangent / quadratic
+rather than a per-band linear slope) or use a 2-D ridge detector instead of
+per-band 1-D peaks. That is a substantial change to `pika_scene.trace_lines` and
+its band-max profile, deliberately left as follow-up work.
+
+
+
