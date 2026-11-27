@@ -772,7 +772,7 @@ def save_depth_png(depth, path, zmin=None, zmax=None):
 
 
 def save_point_cloud_ply(xyz, path, colors=None, confidence=None):
-    """Export a point cloud as ASCII PLY.
+    """Export a point cloud as binary little-endian PLY.
 
     Args:
         xyz: float32 (H, W, 3) or (N, 3) points in mm
@@ -794,7 +794,7 @@ def save_point_cloud_ply(xyz, path, colors=None, confidence=None):
             conf = conf.reshape(-1)
         valid &= (conf > 0)
 
-    pts = xyz[valid]
+    pts = xyz[valid].astype(np.float32)
     n = len(pts)
 
     has_colors = colors is not None
@@ -802,26 +802,31 @@ def save_point_cloud_ply(xyz, path, colors=None, confidence=None):
         colors = np.asarray(colors)
         if colors.ndim == 3 and colors.shape[2] == 3:
             colors = colors.reshape(-1, 3)
-        colors = colors[valid]
+        colors = colors[valid].astype(np.uint8)
 
-    with open(path, 'w') as f:
-        f.write('ply\n')
-        f.write('format ascii 1.0\n')
-        f.write(f'element vertex {n}\n')
-        f.write('property float x\n')
-        f.write('property float y\n')
-        f.write('property float z\n')
+    # Write binary little-endian PLY
+    header = 'ply\nformat binary_little_endian 1.0\n'
+    header += f'element vertex {n}\n'
+    header += 'property float x\nproperty float y\nproperty float z\n'
+    if has_colors:
+        header += 'property uchar red\nproperty uchar green\nproperty uchar blue\n'
+    header += 'end_header\n'
+
+    with open(path, 'wb') as f:
+        f.write(header.encode('ascii'))
         if has_colors:
-            f.write('property uchar red\n')
-            f.write('property uchar green\n')
-            f.write('property uchar blue\n')
-        f.write('end_header\n')
-        for i in range(n):
-            if has_colors:
-                f.write(f'{pts[i,0]:.3f} {pts[i,1]:.3f} {pts[i,2]:.3f} '
-                        f'{colors[i,0]} {colors[i,1]} {colors[i,2]}\n')
-            else:
-                f.write(f'{pts[i,0]:.3f} {pts[i,1]:.3f} {pts[i,2]:.3f}\n')
+            # Interleave xyz (float32) and rgb (uint8) per vertex
+            record = np.zeros(n, dtype=np.dtype([('x', '<f4'), ('y', '<f4'), ('z', '<f4'),
+                                                 ('r', 'u1'), ('g', 'u1'), ('b', 'u1')]))
+            record['x'] = pts[:, 0]
+            record['y'] = pts[:, 1]
+            record['z'] = pts[:, 2]
+            record['r'] = colors[:, 0]
+            record['g'] = colors[:, 1]
+            record['b'] = colors[:, 2]
+            f.write(record.tobytes())
+        else:
+            f.write(pts.tobytes())
 
     return n
 

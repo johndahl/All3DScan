@@ -8020,15 +8020,16 @@ class TestPikaStereo(unittest.TestCase):
         xyz[:, :, 2] = 500.0  # all at z=500
         xyz[0, 0] = [np.nan, np.nan, np.nan]  # invalid
         xyz[1, 1] = [0, 0, 0]  # zero -> filtered
-        with tempfile.NamedTemporaryFile(suffix='.ply', delete=False, mode='w') as f:
+        with tempfile.NamedTemporaryFile(suffix='.ply', delete=False) as f:
             path = f.name
         try:
             n = self.stereo.save_point_cloud_ply(xyz, path)
             self.assertEqual(n, 23)  # 25 - 1 NaN - 1 zero
-            with open(path) as f:
-                lines = f.readlines()
-            self.assertIn('ply', lines[0])
-            self.assertIn('element vertex 23', ''.join(lines))
+            with open(path, 'rb') as f:
+                header = f.read(256).decode('ascii', errors='replace')
+            self.assertIn('ply', header)
+            self.assertIn('binary_little_endian', header)
+            self.assertIn('element vertex 23', header)
         finally:
             os.unlink(path)
 
