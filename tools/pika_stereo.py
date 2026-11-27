@@ -662,6 +662,14 @@ def main():
     ap.add_argument('--window', type=int, default=9)
     ap.add_argument('--export-cal', metavar='PCAPNG',
                     help='Export calibration JSON from a param-store pcapng and exit')
+    ap.add_argument('--depth-npy', metavar='DEPTH',
+                    help='Convert a saved depth .npy to PLY and exit')
+    ap.add_argument('--ply-out', default='cloud.ply',
+                    help='PLY output path (with --depth-npy or stereo)')
+    ap.add_argument('--save-ply', action='store_true',
+                    help='Also save PLY after stereo reconstruction')
+    ap.add_argument('--pattern-analysis', metavar='CAPTURE_DIR',
+                    help='Analyze speckle pattern stability in a capture and exit')
     args = ap.parse_args()
 
     # Calibration export mode
@@ -672,7 +680,29 @@ def main():
         print(json.dumps(cal.to_dict(), indent=2))
         return
 
-    # Load images
+    # Depth-to-PLY mode
+    if args.depth_npy:
+        depth = np.load(args.depth_npy)
+        if args.cal:
+            with open(args.cal) as f:
+                cal = StereoCalibration.from_dict(json.load(f))
+            _, xyz = triangulate(depth, cal)
+        else:
+            h, w = depth.shape
+            u, v = np.meshgrid(np.arange(w), np.arange(h))
+            xyz = np.stack([u.astype(np.float32), v.astype(np.float32), depth], axis=-1)
+        n = save_point_cloud_ply(xyz, args.ply_out, confidence=np.isfinite(depth))
+        print(f'Wrote {n} points to {args.ply_out}')
+        return
+
+    # Pattern analysis mode
+    if args.pattern_analysis:
+        analyze_pattern(args.pattern_analysis)
+        return
+
+    # Stereo reconstruction mode (requires --left, --right, --cal)
+    if not args.left or not args.right or not args.cal:
+        ap.error('--left, --right, and --cal are required for stereo reconstruction')
     if args.left.endswith('.npy'):
         left = np.load(args.left)
     else:
@@ -702,6 +732,90 @@ def main():
 
     np.save(args.out, result['depth'])
     print(f'Saved depth to {args.out}')
+
+    if args.save_ply:
+        n = save_point_cloud_ply(result['xyz'], args.ply_out,
+                                 confidence=result['confidence'])
+        print(f'Wrote {n} points to {args.ply_out}')
+
+
+def analyze_pattern(capture_dir):
+    """Analyze speckle pattern stability and structure in a capture directory."""
+    manifest_path = os.path.join(capture_dir, 'manifest.json')
+    with open(manifest_path) as f:
+        manifest = json.load(f)
+    nf = manifest['negotiated']
+    fw, fh, fb = nf['width'], nf['height'], nf['frame_bytes']
+
+    raw_path = os.path.join(capture_dir, 'frames.raw')
+    raw = np.fromfile(raw_path, dtype=np.uint8)
+    nframes = len(raw) // fb
+    frames = raw[:nframes * fb].reshape(nframes, fb)
+
+    # Classify frames
+    maxes = frames.max(axis=1)
+    ambient_idx = [i for i in range(nframes) if maxes[i] < 50]
+    pattern_idx = [i for i in range(nframes) if maxes[i] >= 50]
+
+    print(f'Capture: {capture_dir}')
+    print(f'Frames: {nframes} ({fw}x{fh}), ambient={len(ambient_idx)}, pattern={len(pattern_idx)}')
+
+    if not ambient_idx or not pattern_idx:
+        print('Cannot analyze: need both ambient and pattern frames')
+        return
+
+    # Compute pattern contributions
+    n_pairs = min(len(ambient_idx), len(pattern_idx))
+    contribs = []
+    for i in range(n_pairs):
+        amb = frames[ambient_idx[i]].reshape(fh, fw).astype(np.float32)
+        pat = frames[pattern_idx[i]].reshape(fh, fw).astype(np.float32)
+        contribs.append(pat - amb)
+
+    # Stability
+    all_corrs = []
+    for i in range(len(contribs)):
+        for j in range(i + 1, len(contribs)):
+            c = np.corrcoef(contribs[i].flatten(), contribs[j].flatten())[0, 1]
+            all_corrs.append(c)
+
+    avg = np.mean(contribs, axis=0)
+    bright = avg > 50
+
+    print(f'\nPattern contribution:')
+    print(f'  mean={avg.mean():.2f} max={avg.max():.1f}')
+    print(f'  bright pixels (>50): {bright.sum()} / {fw*fh} ({100*bright.sum()/(fw*fh):.1f}%)')
+    print(f'\nStability (pairwise correlation):')
+    print(f'  min={min(all_corrs):.4f} max={max(all_corrs):.4f} mean={np.mean(all_corrs):.4f}')
+
+    # Bright pixel overlap
+    b0 = contribs[0] > 50
+    b1 = contribs[1] > 50 if len(contribs) > 1 else b0
+    overlap = (b0 & b1).sum() / max(b0.sum(), 1)
+    print(f'  bright overlap (frames 0,1): {overlap:.3f}')
+
+    # Autocorrelation (horizontal slice)
+    mid = avg[fh // 2, :]
+    ac = np.correlate(mid - mid.mean(), mid - mid.mean(), 'full')
+    ac = ac[len(ac)//2:]
+    ac /= ac[0]
+    print(f'\nAutocorrelation (horizontal, mid-row):')
+    print(f'  lag 1-5: {ac[1:6].round(3)}')
+    print(f'  lag 10-15: {ac[10:16].round(3)}')
+    print(f'  lag 20-25: {ac[20:26].round(3)}')
+
+    # Classification
+    if np.mean(all_corrs) > 0.99:
+        print(f'\nVerdict: FIXED pattern (DOE or static mask)')
+    elif np.mean(all_corrs) > 0.9:
+        print(f'\nVerdict: SEMI-STABLE pattern (thermal drift?)')
+    else:
+        print(f'\nVerdict: DYNAMIC pattern (DLP/LCD structured light)')
+
+    if ac[1] > 0.9 and ac[5] < 0.6:
+        print(f'  Structure: random speckle (broadband, no periodicity)')
+    elif np.any(ac[3:10] > 0.7):
+        print(f'  Structure: periodic (phase-shift or Gray code)')
 
 
 if __name__ == '__main__':
