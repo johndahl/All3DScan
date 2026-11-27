@@ -75,6 +75,120 @@ class ScanState(Enum):
     PAUSED = "Paused"
 
 
+#: The Pika's infrared exposure, as the unit reports it: 10..3000 in steps of
+#: 10, held at 1000 until something asks otherwise. This is not the POP 4's
+#: depth exposure, which is a different quantity on a different scanner, so it
+#: gets its own control rather than sharing that slider's range.
+#: (engine_rust/src/pika.rs: PROP_EXPOSURE, EXPOSURE_DEFAULT.)
+PIKA_EXPOSURE_MIN = 10
+PIKA_EXPOSURE_MAX = 3000
+PIKA_EXPOSURE_DEFAULT = 1000
+
+#: The device list's permanent entries, which `show_other_scanners` leaves
+#: alone. Everything else it lists came off the USB bus and goes away with it
+#: — "pika" among them, since the Pika is offered for infrared preview rather
+#: than scanned with, and is only worth offering while it is plugged in.
+OWN_DEVICES = ("pop4", "mock")
+
+
+def pika_illumination_note(state: dict) -> str:
+    """One line on what the unit's emitters are doing, as it answered: which
+    gates are lit, what the exposure settled at, and what it refused.
+
+    A gate that refused is the difference between a lit projector and a preset
+    that did nothing, so it is said first and named: the property numbers are
+    what the hardware issues ask for."""
+    parts: list[str] = []
+    gates = list(state.get("lit_gates", ()))
+    if gates:
+        parts.append("lit: gate " + ", ".join(str(gate) for gate in gates))
+    elif state.get("read_back"):
+        parts.append("nothing is lit")
+    exposure = state.get("exposure")
+    if exposure is not None:
+        parts.append(f"IR exposure {exposure}")
+    refused = list(state.get("refusals", ()))
+    if refused:
+        parts.append("refused: " + ", ".join(
+            f"{gate} ({reason})" for gate, reason in refused))
+    held = list(state.get("unrestored", ()))
+    if held:
+        parts.append("left off target: " + ", ".join(
+            f"{property_}={value}, wanted {wanted}"
+            for property_, value, wanted in held))
+    return "; ".join(parts).capitalize() if parts else "The projector has not been read back yet."
+
+
+def pika_alternation_note(state: dict) -> str:
+    """Whether the two buffers of a frame period differ at all, which is what
+    makes the difference image mean anything.
+
+    The Pika sends two buffers per period. When they come back at the same level
+    the period says nothing beyond itself and the difference is sensor noise —
+    showing it as a pattern would be a lie. What is said is that they differ, how
+    far apart they were stamped, and whether the driver's own numbering says
+    anything is missing between them.
+
+    The last of those matters because timestamps alone cannot see a buffer
+    dropped between two that arrived close together, and a period made that way
+    is not one period.
+
+    Which of the two buffers is which is only claimed when the device itself has
+    said so: it numbers each buffer and reports the exposure it used for it, and
+    a period is labelled only when both of its buffers were matched to their own
+    records. Otherwise the note says the identity is not known, because a guess
+    read out as a fact is how a decoder ends up subtracting the wrong half."""
+    if not state.get("captured"):
+        return ""
+    gap = state.get("gap_us", 0) / 1000.0
+    if state.get("levels_differ"):
+        note = (f"The two buffers of each period arrive {gap:.1f} ms apart at "
+                f"different levels: the difference image is something the "
+                f"scanner did.")
+    else:
+        note = (f"The two buffers of each period come back at the same level "
+                f"({gap:.1f} ms apart), so the difference image is noise. A "
+                f"scene too flat or too far to catch the light looks the same "
+                f"from here.")
+    missing = int(state.get("missing_buffers", 0) or 0)
+    if missing:
+        note += (f" {missing} buffer{'s' if missing != 1 else ''} the driver's "
+                 f"own numbering says are missing between them, so these two "
+                 f"are not neighbours in the stream.")
+    gaps = int(state.get("sequence_gaps", 0) or 0)
+    if gaps:
+        note += f" {gaps} buffer{'s' if gaps != 1 else ''} missing from the stream since opening."
+    errored = int(state.get("errored_buffers", 0) or 0)
+    if errored:
+        note += f" {errored} refused as damaged since opening."
+    dropped = int(state.get("dropped_buffers", 0) or 0)
+    if dropped:
+        note += f" {dropped} could not be paired since opening."
+    threshold = int(state.get("pair_threshold_us", 0) or 0)
+    if threshold:
+        note += f" Pairing splits buffers more than {threshold / 1000.0:.1f} ms apart."
+    if state.get("slots_validated"):
+        first, second = state.get("slots") or (0, 0)
+        note += (f" The device says which is which: the first buffer is "
+                 f"exposure {first}, the second exposure {second}.")
+        shown = state.get("displayed_slots")
+        if shown and tuple(shown) != (first, second):
+            # The panes are not in the order that sentence describes, and a
+            # reader comparing the two needs to be told which one the panes
+            # follow. They follow the device's numbers, which is the part that
+            # does not wander; the order above is the part that does.
+            note += (f" The panes follow those numbers rather than the order "
+                     f"they arrived in: the left one holds exposure {shown[0]} "
+                     f"and the right exposure {shown[1]}.")
+    elif state.get("levels_differ"):
+        # The feed is being read as a pattern, so the order of the two halves
+        # matters, and saying so is the honest half of the note.
+        reason = str(state.get("metadata_error") or "").strip()
+        note += (" Which of the two is which the device has not said"
+                 + (f" ({reason})" if reason else "") + ".")
+    return note
+
+
 def debounced(control: QSlider, emit, ms: int = 250) -> QTimer:
     """Calls emit(value) once a slider settles: on release after a drag, and
     a moment after a change by keyboard or by the program. Stopping the
@@ -96,6 +210,9 @@ class CameraPanel(QWidget):
     exposure_changed = pyqtSignal(int)  # microseconds
     auto_exposure_requested = pyqtSignal()
     ar_toggled = pyqtSignal(bool)  # draw the scan over the colour camera
+    pika_preset_changed = pyqtSignal(str)  # an illumination preset to drive
+    pika_dark_requested = pyqtSignal()  # put the emitters out
+    pika_exposure_changed = pyqtSignal(int)  # the infrared exposure, 10..3000
 
     def __init__(self) -> None:
         super().__init__()
@@ -110,6 +227,7 @@ class CameraPanel(QWidget):
         self.auto_exposure.clicked.connect(self.auto_exposure_requested)
         exposure_row.insertWidget(0, self.auto_exposure)
         self._syncing = False  # while showing the scanner's settings, send nothing
+        self._pika = False  # neither scanner's controls are up until one is chosen
         self._settling = [debounced(
             self.exposure, lambda us: self._syncing or self.exposure_changed.emit(us))]
         self.exposure_box = QWidget()
@@ -145,6 +263,50 @@ class CameraPanel(QWidget):
             lambda level: self.light_level_changed.emit("fill light", level)))
         self.pop4_hint = hint("Exposure and lights need a connected POP 4.")
 
+        # The Pika's projector, as the engine drives it. Its exposure is a
+        # different quantity from the POP 4's: the infrared integration time
+        # the unit itself reports, 10..3000 in steps of 10, held at 1000 until
+        # something asks otherwise (engine_rust/src/pika.rs, PROP_EXPOSURE).
+        self.pika_box = QWidget()
+        form = QFormLayout(self.pika_box)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.pika_preset = QComboBox()
+        self.pika_preset.setToolTip(
+            "Which emitters to drive, and how.\n"
+            "\"speckle-lit\" is the combination measured on the bench to give the "
+            "alternation in level the depth camera's two buffers per period "
+            "show; a unit may refuse "
+            "one of the gates it asks for, and says so below.")
+        self.pika_preset.activated.connect(
+            lambda _index: self._syncing or self._ask_pika_preset())
+        self.pika_dark = QPushButton("Put the light out")
+        self.pika_dark.setToolTip("Gates to 0, then the modifiers and the exposure back "
+                                  "to what this session found them at.")
+        self.pika_dark.clicked.connect(self.pika_dark_requested)
+        self.pika_difference = QPushButton("Show the difference")
+        self.pika_difference.setCheckable(True)
+        self.pika_difference.setToolTip(
+            "The second feed is the newest frame period's second buffer minus "
+            "its first, in the order the driver gave them up. What the two "
+            "buffers are has not been measured, so the sign is part of the "
+            "answer. It is only worth looking at when the two buffers really "
+            "differ, which the line below says.")
+        self.pika_exposure, pika_exposure_row = slider(
+            PIKA_EXPOSURE_MIN, PIKA_EXPOSURE_MAX, PIKA_EXPOSURE_DEFAULT, str)
+        self.pika_exposure.setSingleStep(10)
+        self.pika_exposure.setPageStep(100)
+        self._settling.append(debounced(
+            self.pika_exposure,
+            lambda value: self._syncing or self.pika_exposure_changed.emit(value)))
+        self.pika_status = hint("The projector has not been read back yet.")
+        self.pika_alternation = hint("")
+        form.addRow("Projector", self.pika_preset)
+        form.addRow(self.pika_dark)
+        form.addRow(self.pika_difference)
+        form.addRow("IR exposure", pika_exposure_row)
+        form.addRow(self.pika_status)
+        form.addRow(self.pika_alternation)
+
         self.depth_view = VideoPreview("Depth camera")
         self.rgb_view = ArPreview("RGB camera")
         # Drawing the scan over the colour view: it lands on the object it
@@ -165,6 +327,7 @@ class CameraPanel(QWidget):
         layout.addWidget(self.exposure_box)
         layout.addWidget(self.lights)
         layout.addWidget(self.pop4_hint)
+        layout.addWidget(self.pika_box)
         layout.addWidget(self.depth_view, 1)
         layout.addWidget(self.rgb_view, 1)
         layout.addWidget(self.ar_button)
@@ -172,14 +335,134 @@ class CameraPanel(QWidget):
 
     def set_pop4(self, pop4: bool) -> None:
         # The mock sensor has no exposure or lights; the POP 4 has both.
+        self._pop4 = pop4
         self.exposure_box.setEnabled(pop4)
         self.lights.setEnabled(pop4)
-        self.pop4_hint.setVisible(not pop4)
         # The overlay needs the scanner's own calibration, which comes with
         # the scanner.
         self.ar_button.setEnabled(pop4)
         if not pop4:
             self.ar_button.setChecked(False)
+        self._show_scanner_controls()
+
+    def set_pika(self, pika: bool, presets: tuple = ()) -> None:
+        """Offers the Pika's projector controls, in place of the POP 4's.
+
+        None of these is a scan setting. The Pika has no laser decoder yet, so
+        what driving its emitters changes is what the infrared camera sees;
+        there is nothing here that makes a scan possible."""
+        self._pika = pika
+        if presets:
+            self._refill_pika_presets(presets)
+        self._show_scanner_controls()
+
+    def _refill_pika_presets(self, presets) -> None:
+        """Lists the presets the engine offers, keeping the chosen one."""
+        listed = [self.pika_preset.itemData(i)
+                  for i in range(self.pika_preset.count())]
+        if listed == list(presets):
+            return
+        chosen = self.pika_preset.currentData()
+        was = self._syncing
+        self._syncing = True
+        self.pika_preset.clear()
+        for name in presets:
+            self.pika_preset.addItem(name, name)
+        self.pika_preset.setCurrentIndex(max(self.pika_preset.findData(chosen), 0))
+        self._syncing = was
+
+    def _show_scanner_controls(self) -> None:
+        """One scanner's controls at a time: the POP 4's lights and exposure,
+        or the Pika's projector. The hint is for a scanner with neither."""
+        self.pop4_hint.setVisible(not self._pop4 and not self._pika)
+        self.pika_box.setVisible(self._pika)
+
+    def _ask_pika_preset(self) -> None:
+        self.pika_preset_changed.emit(self.pika_preset.currentData() or "off")
+
+    def show_pika(self, state: dict) -> None:
+        """Shows what the unit's illumination is now: the preset it is at, the
+        exposure it took, what is lit, and what it refused. Sends nothing."""
+        was = self._syncing
+        self._syncing = True
+        self._refill_pika_presets(state.get("presets", ()))
+        index = self.pika_preset.findData(state.get("preset", "off"))
+        if index >= 0:
+            self.pika_preset.setCurrentIndex(index)
+        # None means nothing has been asked of the unit, which is not the same
+        # as an exposure of 0: leave whatever the slider is at in that case.
+        exposure = state.get("exposure")
+        if exposure is not None:
+            self.pika_exposure.setValue(int(exposure))
+        for timer in self._settling:
+            timer.stop()
+        self.pika_status.setText(pika_illumination_note(state))
+        self.pika_alternation.setText(pika_alternation_note(state))
+        self._syncing = was
+
+    def show_pika_alternation(self, state: dict) -> None:
+        """Says whether the newest frame period's two halves really sit at
+        different levels, which is what makes the pattern feed a pattern rather
+        than the sensor's own noise. Sends nothing to the scanner."""
+        self.pika_alternation.setText(pika_alternation_note(state))
+
+    def clear_pika(self) -> None:
+        """The Pika is not in use: its readouts go back to waiting. The preset
+        list stays, being the engine's rather than the unit's."""
+        self.pika_status.setText("The projector has not been read back yet.")
+        self.pika_alternation.setText("")
+
+    def show_pika_feeds(self, left, right) -> None:
+        """The two buffers of what the depth camera is sending, in the order they
+        are being shown: the darker one when the run says which is which, and
+        either the brighter one or brighter minus darker."""
+        self.depth_view.show_image(left)
+        self.rgb_view.show_image(right)
+
+    def set_pika_feed_titles(self, difference: bool, ordering: str = "",
+                             slots: tuple[int, int] | None = None) -> None:
+        """Names the two feeds for what they hold, which is not what they hold
+        for the POP 4.
+
+        They are not called lit and unlit: which of the two is which has not
+        been measured, and a title that says so is a claim the window cannot
+        support.
+
+        Three things the window may actually know, in the order it prefers to
+        say them:
+
+        "level" — the run has pooled enough of the device's own level readings
+        onto its own exposure numbers to say which of them carries the light.
+        Darker and brighter are then facts about the buffers on screen, and
+        naming them keeps the panes from trading places when the projector
+        alternates between periods.
+
+        "slot" — the device labelled this period with the exposure it used for
+        each buffer but the light has not settled onto one of them. The panes
+        still follow those numbers, so they do not trade places, and they are
+        named by them: the device's own words, and no claim about the scene.
+
+        "" — nothing says which is which, so the panes are in arrival order and
+        are called buffer 1 and buffer 2, which is all the window can support.
+        """
+        if ordering == "level":
+            self.depth_view.set_title("Depth camera (darker buffer)")
+            self.rgb_view.set_title("Brighter minus darker" if difference
+                                    else "Depth camera (brighter buffer)")
+        elif ordering == "slot" and slots is not None:
+            left, right = slots
+            self.depth_view.set_title(f"Depth camera (exposure {left})")
+            self.rgb_view.set_title(
+                f"Exposure {right} minus exposure {left}" if difference
+                else f"Depth camera (exposure {right})")
+        else:
+            self.depth_view.set_title("Depth camera (buffer 1)")
+            self.rgb_view.set_title("Buffer 2 minus buffer 1" if difference
+                                    else "Depth camera (buffer 2)")
+
+    def set_pop4_feed_titles(self) -> None:
+        self.depth_view.set_title("Depth camera")
+        self.rgb_view.set_title("RGB camera")
 
     def show_controls(self, lights: dict[str, tuple[bool, int]], exposure_us: int) -> None:
         """Shows the scanner's own settings, without sending them back to it."""
@@ -541,6 +824,11 @@ class ScanPanel(QWidget):
         return self.device.currentData() == "pop4"
 
     @property
+    def pika(self) -> bool:
+        """The Pika, which this app can look through but cannot scan with."""
+        return self.device.currentData() == "pika"
+
+    @property
     def device_key(self) -> str:
         return self.device.currentData() or ""
 
@@ -548,18 +836,27 @@ class ScanPanel(QWidget):
         """Lists the scanners that are plugged in but cannot be scanned from.
 
         Leaving them out would look like the app had not noticed them. They
-        are named instead, and picking one says what can be done with it."""
-        wanted = {scanner.key: scanner.name for scanner in found if not scanner.drivable}
+        are named instead, and picking one says what can be done with it: the
+        Pika's entry leads to its infrared preview, so it is listed under the
+        key the app routes that by rather than under its own."""
+        wanted = {scanner.item_key: scanner.name for scanner in found
+                  if not scanner.drivable}
         listed = {self.device.itemData(i) for i in range(self.device.count())}
+        # The list is being kept in step with the bus, not chosen by anyone:
+        # an entry dropping out must not read as a request to connect to
+        # whatever is left. The app hears about a scanner going away from the
+        # scanner itself.
+        self.device.blockSignals(True)
         for key, name in wanted.items():
             if key not in listed:
                 self.device.addItem(name, key)
         for at in reversed(range(self.device.count())):
             key = self.device.itemData(at)
-            if key not in ("pop4", "mock") and key not in wanted:
+            if key not in OWN_DEVICES and key not in wanted:
                 if at == self.device.currentIndex():
                     self.device.setCurrentIndex(max(self.device.findData("pop4"), 0))
                 self.device.removeItem(at)
+        self.device.blockSignals(False)
 
     def set_connection(self, text: str, ok: bool = True) -> None:
         """What the heading beside the scanner list says: Connected,
@@ -628,7 +925,11 @@ class ScanPanel(QWidget):
         self.state = state
         idle = state is ScanState.IDLE
         paused = state is ScanState.PAUSED
-        self.new_scan_button.setEnabled(idle and self._ready)
+        # The Pika has no laser decoder yet, so there is no scan to take with
+        # it. Its preview is the whole of what it does here, and offering the
+        # button anyway would be the app promising a reconstruction it cannot
+        # make.
+        self.new_scan_button.setEnabled(idle and self._ready and not self.pika)
         self.pause_button.setEnabled(not idle)
         self.pause_button.setText("Resume" if paused else "Pause")
         self.pause_button.setIcon(

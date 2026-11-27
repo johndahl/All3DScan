@@ -1605,15 +1605,17 @@ class ScannerListTests(unittest.TestCase):
     def test_a_model_the_list_does_not_name_is_not_invented(self):
         # The vendor-wide 2bc5 line covers models nobody has confirmed which
         # one is on the bus. Better the bare id than a confident wrong name.
+        # (0c0b would not show this: that one is the Pika, which the app knows
+        # it can open a camera on.)
         listing = {"devices": [
             {"vendor": "Creality", "vendorId": "2bc5", "productId": "*",
              "label": "perhaps a Ferret, perhaps a Raptor"},
         ]}
         path = self.listing()
         path.write_text(json.dumps(listing))
-        found = scanners.plugged_in(sysfs=self.bus(("2bc5", "0c0b")), devices=path)
-        self.assertEqual(found[0].name, "Creality 0c0b — cannot scan yet")
-        self.assertIn("2bc5:0c0b", found[0].why_not())
+        found = scanners.plugged_in(sysfs=self.bus(("2bc5", "0712")), devices=path)
+        self.assertEqual(found[0].name, "Creality 0712 — cannot scan yet")
+        self.assertIn("2bc5:0712", found[0].why_not())
 
     def test_the_ones_it_can_drive_come_first(self):
         found = self.found(("2bc5", "06da"), ("2207", "110c"))
@@ -2144,19 +2146,20 @@ class ShippedTests(unittest.TestCase):
         self.assertEqual(items(window.scan_panel.device), ["Revopoint POP 4 (USB)"])
         self.assertTrue(window.scan_panel.pop4)
 
-    def test_a_pika_on_the_bus_is_named_but_not_offered_as_a_scanner(self):
-        # The unit is on the bus while these run. The app should say what it
-        # is, and say plainly that it cannot scan from it — naming it is what
-        # turns "not supported yet" into something the user can see rather
-        # than a silence — without the unsupported scanner taking the
-        # selection away from the one scanner that can be driven.
+    def test_a_pika_on_the_bus_is_listed_for_preview_without_taking_the_scan(self):
+        # The unit is on the bus while these run. Its camera can be opened and
+        # watched, so it is offered — but named for what picking it does, and
+        # without taking the selection away from the one scanner a scan can
+        # actually be taken with.
         window = self.open_window(on_bus=[self.pika()])
         listed = items(window.scan_panel.device)
         self.assertIn("Revopoint POP 4 (USB)", listed)
-        self.assertIn("Creality Pika — cannot scan yet", listed)
+        self.assertIn("Creality Pika (infrared preview)", listed)
         self.assertTrue(window.scan_panel.pop4,
-                        "a scanner this cannot drive took the selection")
+                        "a scanner this cannot scan with took the selection")
         self.assertFalse(self.pika().drivable)
+        self.assertTrue(self.pika().previewable)
+        self.assertEqual(self.pika().item_key, "pika")
 
     def test_with_no_scanner_it_says_so_and_will_not_scan(self):
         window = self.open_window(present=False)
@@ -2191,6 +2194,580 @@ class ShippedTests(unittest.TestCase):
             window._check_pop4_present()
         wait_until(lambda: "disconnected" in window._connection.text())
         self.assertFalse(window.scan_panel.new_scan_button.isEnabled())
+
+
+class FakePika:
+    """Stands in for engine.PikaSensor, so no test touches a real scanner: the
+    two buffers of a frame period in the order the driver gave them up, and the
+    projector's gates, each call recorded.
+
+    It answers the way the unit does — capture() gives the period's first buffer
+    and the second one is read off the sensor afterwards — because that is what
+    the app has to get right about the engine's API."""
+
+    backend = "Creality Pika (fake)"
+    width = height = 8
+    fps = 10
+    last_error = ""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+        self.closed = False
+        self.connected = True
+        self.frame_index = 0
+        self.gap_us = 3100
+        self.levels_alternate = True
+        # The bench unit alternates which buffer of a period is brighter from
+        # one period to the next. Tests that want that behaviour turn it on;
+        # tests that only need one stable pair leave it off.
+        self.alternate = False
+        self.dropped_buffers = 0
+        self.errored_buffers = 0
+        self.sequence_gaps = 0
+        self.missing_buffers = 0
+        # What the driver stamped the newest buffer with. Nothing here is
+        # damaged, and the app does not read it; it is on the fake because it is
+        # on the sensor.
+        self.last_buffer_flags = 0
+        self.pair_threshold_us = 60_000
+        # What the device itself calls each buffer of the newest period. Nothing
+        # by default: the fake answers the way a unit that reports no metadata
+        # does, which is the case the app has to be honest about rather than
+        # paper over.
+        self.exposure_slots = None
+        self.exposure_slots_validated = False
+        self.metadata_error = ""
+        self.metadata_window_us = 0
+        self.gates: list[tuple[int, int]] = []  # what the unit holds
+        self.refused: list[tuple[int, str]] = []
+        self.left_off: list[tuple[int, int, int]] = []
+        self._first = np.zeros((self.height, self.width), np.uint8)
+        self._second = np.zeros((self.height, self.width), np.uint8)
+        self._difference = np.zeros((self.height, self.width), np.int16)
+
+    def capture(self, timeout_ms: int = 1000):
+        if not self.connected:
+            self.last_error = "the depth node went away"
+            return None
+        self.calls.append(("capture", timeout_ms))
+        self.frame_index += 1
+        if self.alternate and self.frame_index % 2 == 0:
+            self._first = np.full((self.height, self.width), 200, np.uint8)
+            self._second = np.full((self.height, self.width), 20, np.uint8)
+            self._difference = np.full((self.height, self.width), -180, np.int16)
+        else:
+            self._first = np.full((self.height, self.width), 20, np.uint8)
+            self._second = np.full((self.height, self.width), 200, np.uint8)
+            self._difference = np.full((self.height, self.width), 180, np.int16)
+        return self._first
+
+    def second(self):
+        return self._second
+
+    def difference(self):
+        return self._difference
+
+    def probe_illumination(self):
+        """What the last program left behind, which is what the app asks the
+        unit for the moment it has it."""
+        self.calls.append(("probe",))
+        return list(self.gates)
+
+    def illuminate(self, preset: str) -> None:
+        self.calls.append(("illuminate", preset))
+        self.gates = [(1, 0 if preset == "off" else 1)]
+
+    def dark(self) -> None:
+        self.calls.append(("dark",))
+        self.gates = [(prop, 0) for prop, _ in self.gates]
+
+    def set_exposure(self, value: int) -> None:
+        self.calls.append(("set_exposure", value))
+
+    @property
+    def lit(self) -> bool:
+        return any(value for _, value in self.gates)
+
+    @property
+    def lit_gates(self) -> list[int]:
+        return [prop for prop, value in self.gates if value]
+
+    @property
+    def illumination(self) -> list[tuple[int, int]]:
+        return list(self.gates)
+
+    @property
+    def illumination_refusals(self) -> list[tuple[int, str]]:
+        return list(self.refused)
+
+    @property
+    def unrestored_illumination(self) -> list[tuple[int, int, int]]:
+        return list(self.left_off)
+
+    def close(self) -> None:
+        self.dark()
+        self.closed = True
+        self.connected = False
+
+
+class PikaPreviewTests(unittest.TestCase):
+    """The Pika picked from the scanner list: opened, watched, never scanned
+    with.
+
+    Nothing decodes the Pika's laser lines into millimetres, so the whole of
+    what this app may do with one is look through its depth camera and drive
+    its projector. These tests are what keep that from turning into a scan by
+    accident: the two feeds, the illumination read-back, and the scan controls
+    staying out of reach while a Pika is what is open."""
+
+    def pika_on_bus(self) -> scanners.Scanner:
+        """The bench unit as `plugged_in` reports it: previewable, not drivable."""
+        return scanners.Scanner("2bc5", "0c0b", "Creality",
+                                "Creality Pika (Orbbec module, lsusb 2bc5:0c0b)",
+                                "Creality Pika")
+
+    def open_window(self) -> app.MainWindow:
+        self.pika_sensor = FakePika()
+        looking = mock.patch.object(scanners, "plugged_in",
+                                    lambda *args, **kwargs: [self.pika_on_bus()])
+        looking.start()
+        self.addCleanup(looking.stop)
+        window = app.MainWindow(engine.MockDepthSensor(160, 120, seed=1),
+                                open_pop4=lambda: FakePop4(),
+                                pop4_present=lambda: False,
+                                open_pika=lambda: self.pika_sensor)
+        self.addCleanup(window.close)
+        window.show()
+        QTest.qWait(20)
+        return window
+
+    def pick_pika(self, window: app.MainWindow) -> None:
+        at = window.scan_panel.device.findData("pika")
+        self.assertGreaterEqual(at, 0, "the Pika was not offered in the scanner list")
+        window.scan_panel.device.setCurrentIndex(at)
+        wait_until(lambda: window._pika)
+
+    def test_picking_the_pika_opens_its_camera_without_offering_a_scan(self):
+        window = self.open_window()
+        self.pick_pika(window)
+        self.assertIn(("probe",), self.pika_sensor.calls,
+                      "opened but never read back: what it left lit is unknown")
+        self.assertIn("preview only", window._connection.text().lower())
+        self.assertTrue(window.camera_panel.pika_box.isVisible())
+        self.assertFalse(window.camera_panel.exposure_box.isEnabled(),
+                         "the POP 4's exposure was offered over the Pika")
+        self.assertFalse(window.scan_panel.new_scan_button.isEnabled(),
+                         "a scan was offered with a scanner that cannot be scanned with")
+
+    def test_a_period_lands_in_both_feeds_and_the_button_switches_them(self):
+        window = self.open_window()
+        self.pick_pika(window)
+        wait_until(lambda: window._pika_shot is not None)
+        self.assertEqual(window.camera_panel.depth_view.caption.text(),
+                         "Depth camera (darker buffer)")
+        self.assertEqual(window.camera_panel.rgb_view.caption.text(),
+                         "Depth camera (brighter buffer)")
+        left, right, ordered = window._pika_display_images()
+        self.assertTrue(ordered)
+        self.assertEqual(int(left.mean()), 20)
+        self.assertEqual(int(right.mean()), 200)
+        window.camera_panel.pika_difference.click()
+        self.assertEqual(window.camera_panel.rgb_view.caption.text(),
+                         "Brighter minus darker")
+        self.assertTrue(window._pika_shot.difference.any())
+        # Switching feeds asks the scanner for nothing: both halves of the
+        # period were already here.
+        self.assertEqual([call for call in self.pika_sensor.calls
+                          if call[0] != "capture"], [("probe",)])
+
+    def test_pika_feeds_stay_ordered_when_the_buffers_alternate(self):
+        """The preview's job is to keep the same kind of buffer in the same pane.
+
+        The engine still hands over arrival order, and the fake unit alternates
+        which buffer is brighter exactly like the bench scanner does. The window
+        has to absorb that for the viewer without pretending the pair was not
+        reversed underneath."""
+        window = self.open_window()
+        self.pick_pika(window)
+        wait_until(lambda: window._pika_shot is not None)
+
+        self.pika_sensor.alternate = True
+        self.pika_sensor.frame_index = 1  # next capture is the reversed one
+        for _ in range(2):
+            first = self.pika_sensor.capture()
+            shot = app.PikaPreview(
+                first=first,
+                second=self.pika_sensor.second(),
+                difference=self.pika_sensor.difference(),
+                gap_us=self.pika_sensor.gap_us,
+                levels_differ=True,
+                dropped=0,
+            )
+            window._on_pika_frame(shot)
+
+        left, right, ordered = window._pika_display_images()
+        self.assertTrue(ordered)
+        self.assertEqual(int(left.mean()), 20)
+        self.assertEqual(int(right.mean()), 200)
+        self.assertEqual(window.camera_panel.depth_view.caption.text(),
+                         "Depth camera (darker buffer)")
+        self.assertEqual(window.camera_panel.rgb_view.caption.text(),
+                         "Depth camera (brighter buffer)")
+
+    def _pika_shot(self, first: int, second: int, difference: int | None = None):
+        return app.PikaPreview(
+            first=np.full((8, 8), first, np.uint8),
+            second=np.full((8, 8), second, np.uint8),
+            difference=np.full((8, 8),
+                               second - first if difference is None else difference,
+                               np.int16),
+            gap_us=3100,
+            levels_differ=True,
+            dropped=0,
+        )
+
+    def test_a_noisy_period_does_not_move_the_pika_panes(self):
+        """A hand can make one period's difference look reversed.
+
+        The scanner's alternation is the thing that should decide which pane is
+        darker and which is brighter. One bad-looking period must not be allowed
+        to retune that phase, or the preview starts trading places again while
+        the user is holding something still in front of the unit."""
+        window = self.open_window()
+        self.pick_pika(window)
+        wait_until(lambda: window._pika_shot is not None)
+
+        # Establish the alternation: normal, reversed, normal.
+        for first, second in ((20, 200), (200, 20), (20, 200)):
+            window._on_pika_frame(self._pika_shot(first, second))
+        self.assertTrue(window._pika_alternates)
+        self.assertEqual(window._pika_orientation, 1)
+
+        # The next period should be reversed. Its buffers still are, but its
+        # difference has enough bright motion artifacts that a plain mean would
+        # call it normal. The preview must keep the established phase.
+        noisy = np.full((8, 8), -180, np.int16)
+        noisy.flat[:24] = 30_000
+        window._on_pika_frame(app.PikaPreview(
+            first=np.full((8, 8), 200, np.uint8),
+            second=np.full((8, 8), 20, np.uint8),
+            difference=noisy,
+            gap_us=3100,
+            levels_differ=True,
+            dropped=0,
+        ))
+
+        left, right, ordered = window._pika_display_images()
+        self.assertTrue(ordered)
+        self.assertEqual(int(left.mean()), 20)
+        self.assertEqual(int(right.mean()), 200)
+        self.assertEqual(window.camera_panel.depth_view.caption.text(),
+                         "Depth camera (darker buffer)")
+        self.assertEqual(window.camera_panel.rgb_view.caption.text(),
+                         "Depth camera (brighter buffer)")
+
+    def test_a_change_to_the_light_or_exposure_starts_the_ordering_afresh(self):
+        """A new light program can change which buffer is brighter.
+
+        The phase learned under the old one must not be carried across that
+        boundary: doing so would keep the panes still while the stream had
+        genuinely changed underneath them."""
+        window = self.open_window()
+        self.pick_pika(window)
+        wait_until(lambda: window._pika_shot is not None)
+
+        for first, second in ((20, 200), (200, 20), (20, 200)):
+            window._on_pika_frame(self._pika_shot(first, second))
+        self.assertTrue(window._pika_alternates)
+        self.assertIsNotNone(window._pika_orientation)
+
+        # Stop the preview's own frames from relearning while the command lands.
+        window._worker.pika_frame_ready.disconnect(window._on_pika_frame)
+        window.camera_panel.pika_exposure_changed.emit(1500)
+        wait_until(lambda: ("set_exposure", 1500) in self.pika_sensor.calls)
+        wait_until(lambda: (window._pika_orientation is None
+                            and not window._pika_alternates
+                            and window._pika_contradictions == 0))
+
+    def test_the_note_says_which_buffer_is_which_only_when_the_device_said_so(self):
+        """The device numbers its buffers and reports the exposure each one used.
+
+        When the engine has matched both buffers of the newest period to their
+        own records, the window can say which is which. When it has not, the
+        window must not guess: the difference feed looks the same either way, and
+        a reader who takes the wrong half for the lit one subtracts the pattern
+        the wrong way round and never finds out why the result is nonsense.
+        """
+        window = self.open_window()
+        self.pick_pika(window)
+        wait_until(lambda: window._pika_shot is not None)
+        # The preview's own frames would overwrite the note between the setting
+        # of the fake's answer and the reading of it.
+        window._worker.pika_frame_ready.disconnect(window._on_pika_frame)
+
+        def shot(slots, validated, error):
+            return app.PikaPreview(
+                first=np.full((8, 8), 20, np.uint8),
+                second=np.full((8, 8), 200, np.uint8),
+                difference=np.full((8, 8), 180, np.int16),
+                gap_us=3100, levels_differ=True, dropped=0,
+                slots=slots, slots_validated=validated, metadata_error=error)
+
+        window._on_pika_frame(shot(
+            None, False, "no metadata has come from the unit yet"))
+        note = window.camera_panel.pika_alternation.text()
+        self.assertIn("has not said", note)
+        self.assertIn("no metadata has come from the unit yet", note)
+
+        window._on_pika_frame(shot((0, 1), True, ""))
+        note = window.camera_panel.pika_alternation.text()
+        self.assertIn("the first buffer is exposure 0", note)
+        self.assertIn("the second exposure 1", note)
+        self.assertNotIn("has not said", note)
+
+    def test_the_projector_controls_reach_the_unit_and_its_answer_comes_back(self):
+        window = self.open_window()
+        self.pick_pika(window)
+        window.camera_panel.pika_preset_changed.emit("speckle-lit")
+        wait_until(lambda: ("illuminate", "speckle-lit") in self.pika_sensor.calls)
+        self.assertTrue(self.pika_sensor.lit)
+        wait_until(lambda: "lit: gate 1" in
+                   window.camera_panel.pika_status.text().lower())
+        window.camera_panel.pika_exposure_changed.emit(1500)
+        wait_until(lambda: ("set_exposure", 1500) in self.pika_sensor.calls)
+        # The unit gives no exposure back, so what the slider shows is what the
+        # app asked for — and it only gets there once the read-back has come
+        # back over to the GUI thread.
+        wait_until(lambda: window.camera_panel.pika_exposure.value() == 1500)
+        window.camera_panel.pika_dark_requested.emit()
+        wait_until(lambda: ("dark",) in self.pika_sensor.calls)
+        self.assertFalse(self.pika_sensor.lit)
+        wait_until(lambda: window.camera_panel.pika_preset.currentData() == "off")
+
+    def test_choosing_another_scanner_closes_the_pika_and_its_light(self):
+        window = self.open_window()
+        self.pick_pika(window)
+        window.camera_panel.pika_preset_changed.emit("speckle-lit")
+        wait_until(lambda: ("illuminate", "speckle-lit") in self.pika_sensor.calls)
+        window.scan_panel.device.setCurrentIndex(
+            window.scan_panel.device.findData("mock"))
+        # The gate goes dark inside close(), before the worker has said anything
+        # to this thread — so wait for the window to have heard as well, or the
+        # panel checks below race the signal that updates them.
+        wait_until(lambda: self.pika_sensor.closed and not window._pika)
+        self.assertFalse(self.pika_sensor.lit, "the projector was left shining")
+        self.assertFalse(window.camera_panel.pika_box.isVisible())
+        self.assertEqual(window.camera_panel.rgb_view.caption.text(), "RGB camera")
+
+    def test_a_pika_that_leaves_the_bus_says_so_and_stops_the_preview(self):
+        window = self.open_window()
+        self.pick_pika(window)
+        wait_until(lambda: window._pika_shot is not None)
+        self.pika_sensor.connected = False  # what an unplug looks like here
+        wait_until(lambda: not window._pika)
+        self.assertIn("Pika disconnected", window._connection.text())
+        self.assertTrue(self.pika_sensor.closed,
+                        "its gates were left for the next program")
+        self.assertFalse(window.camera_panel.pika_box.isVisible())
+        self.assertFalse(window.scan_panel.new_scan_button.isEnabled())
+
+    def _labelled_shot(self, first: int, second: int, slots: tuple[int, int],
+                       levels_differ: bool = True):
+        """A period the device labelled with the exposure it used for each of
+        its two buffers.
+
+        `slots[0]` names the buffer that arrived first, which is the part that
+        wanders; the number itself names the same buffer every period, which is
+        the part the preview has to hold on to."""
+        return app.PikaPreview(
+            first=np.full((8, 8), first, np.uint8),
+            second=np.full((8, 8), second, np.uint8),
+            difference=np.full((8, 8), second - first, np.int16),
+            gap_us=3100,
+            levels_differ=levels_differ,
+            dropped=0,
+            slots=slots,
+            slots_validated=True,
+        )
+
+    def test_the_device_slots_hold_the_panes_while_arrival_order_wanders(self):
+        """The device's own exposure numbers are what the panes follow.
+
+        Measured over 210 periods on the bench unit, the exposure that arrives
+        first changes 108 times: the stream hands the two halves over in no
+        settled order at all. The number stamped on each half does not move. So
+        the preview puts a slot in a pane and leaves it there, and carries the
+        swap into the difference so it always reads the right pane minus the
+        left one, however the pair happened to turn up."""
+        window = self.open_window()
+        self.pick_pika(window)
+        wait_until(lambda: window._pika_shot is not None)
+        # The preview's own frames come unlabelled from the fake; this run is
+        # the labelled one, and the two must not be allowed to interleave.
+        window._worker.pika_frame_ready.disconnect(window._on_pika_frame)
+        window.camera_panel.pika_difference.click()
+
+        # Slot 1 is the dimmer half of every period here, whichever of the two
+        # arrival slots it turns up in. Enough periods to settle the pooling.
+        for slots in ((0, 1), (1, 0), (0, 1), (1, 0), (0, 1), (1, 0)):
+            first, second = (200, 20) if slots == (0, 1) else (20, 200)
+            window._on_pika_frame(self._labelled_shot(first, second, slots))
+        self.assertEqual(window._pika_dimmer_slot(), 1)
+
+        for slots in ((0, 1), (1, 0), (0, 1), (1, 0), (0, 1)):
+            first, second = (200, 20) if slots == (0, 1) else (20, 200)
+            window._on_pika_frame(self._labelled_shot(first, second, slots))
+            self.assertEqual(window._pika_displayed_slots(), (1, 0),
+                             "a different exposure moved into the left pane")
+            left, difference, ordering = window._pika_display_images()
+            self.assertEqual(ordering, "level")
+            self.assertEqual(int(left.mean()), 20)
+            # Never the arrival difference: the swap is carried into it, so the
+            # pattern is subtracted the same way round every period.
+            self.assertGreater(int(difference.mean()), 0)
+        self.assertEqual(window.camera_panel.depth_view.caption.text(),
+                         "Depth camera (darker buffer)")
+        self.assertEqual(window.camera_panel.rgb_view.caption.text(),
+                         "Brighter minus darker")
+        # The note describes the arrival order and the panes do not follow it,
+        # so the note has to say which of the two the reader is looking at.
+        self.assertIn("The panes follow those numbers",
+                      window.camera_panel.pika_alternation.text())
+
+    def test_buffers_at_the_same_level_are_still_told_apart_by_their_slots(self):
+        """A flat scene says nothing about which half carries the light.
+
+        The levels are then no use for ordering, and the preview could give up
+        and show arrival order — which would trade the panes places every other
+        period. It does not have to: the device's numbers still say which buffer
+        is which, so the panes follow those and are named by them. That claims
+        the device's own words and nothing about the scene, which is what a
+        reader needs when the difference feed is only noise."""
+        window = self.open_window()
+        self.pick_pika(window)
+        wait_until(lambda: window._pika_shot is not None)
+        window._worker.pika_frame_ready.disconnect(window._on_pika_frame)
+
+        for slots in ((0, 1), (1, 0), (0, 1), (1, 0)):
+            window._on_pika_frame(
+                self._labelled_shot(50, 50, slots, levels_differ=False))
+            self.assertIsNone(window._pika_dimmer_slot(),
+                              "a flat scene was read as a level difference")
+            self.assertEqual(window._pika_displayed_slots(), (0, 1),
+                             "the panes traded places on arrival order")
+            left, right, ordering = window._pika_display_images()
+            self.assertEqual(ordering, "slot")
+            self.assertEqual(window.camera_panel.depth_view.caption.text(),
+                             "Depth camera (exposure 0)")
+            self.assertEqual(window.camera_panel.rgb_view.caption.text(),
+                             "Depth camera (exposure 1)")
+        self.assertNotIn("darker",
+                         window.camera_panel.depth_view.caption.text())
+
+    def test_the_labels_stopping_mid_run_does_not_move_the_panes(self):
+        """A period the device did not label is the old problem, not a new one.
+
+        The metadata node goes quiet and the window is back to reading the order
+        off the levels, which it can still do and does the way it always did.
+        What it must not do is keep naming the halves by exposure numbers it no
+        longer has."""
+        window = self.open_window()
+        self.pick_pika(window)
+        wait_until(lambda: window._pika_shot is not None)
+        window._worker.pika_frame_ready.disconnect(window._on_pika_frame)
+
+        for slots in ((0, 1), (1, 0), (0, 1), (1, 0), (0, 1), (1, 0)):
+            first, second = (200, 20) if slots == (0, 1) else (20, 200)
+            window._on_pika_frame(self._labelled_shot(first, second, slots))
+        self.assertEqual(window._pika_dimmer_slot(), 1)
+
+        # The same two halves, arriving with no label and looking reversed.
+        window._on_pika_frame(self._pika_shot(200, 20))
+        left, right, ordering = window._pika_display_images()
+        self.assertEqual(ordering, "level")
+        self.assertEqual(int(left.mean()), 20)
+        self.assertEqual(int(right.mean()), 200)
+        self.assertIsNone(window._pika_displayed_slots())
+        self.assertEqual(window.camera_panel.depth_view.caption.text(),
+                         "Depth camera (darker buffer)")
+        self.assertIn("has not said",
+                      window.camera_panel.pika_alternation.text())
+
+    def test_a_new_light_program_relearns_which_slot_carries_the_light(self):
+        """The device's numbers survive a preset; what the levels meant by them
+        does not.
+
+        A new light program can put the light on the other half of the period,
+        and the pooling that decided the first one must not be carried across
+        that boundary: doing so would keep the panes still while the stream had
+        genuinely changed underneath them."""
+        window = self.open_window()
+        self.pick_pika(window)
+        wait_until(lambda: window._pika_shot is not None)
+        window._worker.pika_frame_ready.disconnect(window._on_pika_frame)
+
+        for slots in ((0, 1), (1, 0), (0, 1), (1, 0), (0, 1), (1, 0)):
+            first, second = (200, 20) if slots == (0, 1) else (20, 200)
+            window._on_pika_frame(self._labelled_shot(first, second, slots))
+        self.assertEqual(window._pika_dimmer_slot(), 1)
+
+        # What an illumination control ends up doing to the window: the same
+        # path, with a preset that has changed coming back over the thread.
+        window._show_pika(dict(window._pika_state, preset="speckle-lit"))
+        self.assertIsNone(window._pika_dimmer_slot())
+        self.assertEqual(len(window._pika_slot_votes), 0)
+
+    def test_the_light_moving_to_the_other_slot_is_followed(self):
+        """A run of periods disagreeing is the stream having changed.
+
+        The pooling is a window, not a tally kept since the unit was opened:
+        once the light is genuinely on the other half of the period, the periods
+        that say so push the older ones out and the panes follow them. One
+        disagreeing period still moves nothing."""
+        window = self.open_window()
+        self.pick_pika(window)
+        wait_until(lambda: window._pika_shot is not None)
+        window._worker.pika_frame_ready.disconnect(window._on_pika_frame)
+
+        def feed(dimmer_on_slot_one: bool, count: int) -> None:
+            for index in range(count):
+                slots = (0, 1) if index % 2 == 0 else (1, 0)
+                first, second = (200, 20) if slots == (0, 1) else (20, 200)
+                if not dimmer_on_slot_one:
+                    first, second = second, first
+                window._on_pika_frame(self._labelled_shot(first, second, slots))
+
+        feed(True, app.MainWindow.PIKA_SLOT_VOTE_WINDOW)
+        self.assertEqual(window._pika_dimmer_slot(), 1)
+        self.assertEqual(window._pika_displayed_slots(), (1, 0))
+
+        # A hand in front of the unit: one period the other way round.
+        feed(False, 1)
+        self.assertEqual(window._pika_dimmer_slot(), 1)
+
+        # A sustained run the other way is the stream, and the panes follow it.
+        feed(False, app.MainWindow.PIKA_SLOT_VOTE_WINDOW)
+        self.assertEqual(window._pika_dimmer_slot(), 0)
+        self.assertEqual(window._pika_displayed_slots(), (0, 1))
+        self.assertEqual(window._pika_display_images()[2], "level")
+
+
+class VideoPreviewImageTests(unittest.TestCase):
+    """Numeric feeds must reach Qt as bytes it can interpret."""
+
+    def test_signed_difference_is_normalized_to_uint8(self):
+        visual = widgets._visualize_pixels(np.array([[-3, 0], [0, 3]], np.int16))
+        self.assertEqual(visual.dtype, np.uint8)
+        self.assertEqual(visual.shape, (2, 2))
+        # Zero stays mid-gray; the two signed extremes land at opposite ends.
+        self.assertEqual(visual[0, 1], 127)
+        self.assertLess(visual[0, 0], visual[0, 1])
+        self.assertGreater(visual[1, 1], visual[0, 1])
+
+    def test_a_signed_feed_keeps_its_full_shape(self):
+        visual = widgets._visualize_pixels(np.zeros((960, 1280), np.int16))
+        self.assertEqual(visual.shape, (960, 1280))
+        self.assertTrue((visual == 128).all())
 
 
 class FusionTests(WindowTestCase):

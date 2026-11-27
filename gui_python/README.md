@@ -143,26 +143,50 @@ shape to the console; the capture window prints one per capture.
 
 ## The Creality Pika
 
-The Pika (`2bc5:0c0b`) cannot be scanned with. It is deliberately left out of the
-scanner list because nothing drives it live. What the window does offer is
-**File → Open Pika capture…**, which shows what one recorded capture reconstructs
-to, and nothing more:
+The Pika (`2bc5:0c0b`) cannot be scanned with, and the window says so wherever it
+offers one. Nothing turns its frames into millimetres yet, so it is not in
+`DRIVABLE`. What it is in is `PREVIEWABLE`: when a Pika is on the bus it appears
+in the scanner list as **"Creality Pika (infrared preview)"**, and picking it
+opens the depth camera and the projector without ever offering a scan.
 
-- The frames were recorded by `tools/pika_capture.py` (or
-  `tools/pika_session.py` / `tools/pika_collect_distance.py`) into a directory of
-  `frames.raw` + `manifest.json`, and the reconstruction is `tools/pika_depth.py`'s,
-  reached through `gui_python/pika_preview.py`. Nothing in this path opens the
-  scanner, and no Pika appears in the scanner list because of it.
-- The cloud carries its warning on screen for exactly as long as it is the model
-  being looked at. The depth of a distance the fit never saw has been measured —
-  4.52 mm worst per line at 250 mm against a 10 mm tolerance fixed before the
-  sweep — the lateral scale has not, so the millimetres across the target are
-  provisional even where the depth is right.
+- Picking it opens the unit, reads its illumination back at once
+  (`probe_illumination()` writes nothing, and a gate the last program left lit is
+  otherwise invisible — `lit` before anything has been written is vacuously
+  false), and starts the infrared feed. When the run alternates between two
+  buffer levels, the panes are captioned **"Depth camera (darker buffer)"** and
+  **"Depth camera (brighter buffer)"**; **Show the projected pattern** switches
+  the second to the newest frame period's brighter-minus-darker difference
+  without asking the scanner anything, because both halves arrived with it. The
+  captions deliberately do not call either buffer lit or unlit: which exposure
+  is which has not been measured, and on the bench unit the brighter buffer
+  alternates between arrival slots from one period to the next.
+- The projector box drives the engine's presets, **Put the light out**, and the
+  infrared exposure (10..3000, in steps of 10). Every write is followed by a
+  read-back, because a write the firmware refused looks exactly like one it took
+  from here: the line under the controls names the lit gates, the exposure the
+  app asked for, any gate that refused and why, and any property the unit did not
+  restore.
+- A line says whether the buffers sit at two distinct levels over the run, not
+  merely in one period. When they do not, the pattern image is the sensor's own
+  noise and is called that rather than shown as a pattern. A scene too flat or
+  too far to catch the light looks the same from here, and the message says so.
+- **Scan** stays disabled the whole time a Pika is open, and so are the POP 4's
+  exposure and lights. Choosing another scanner closes the Pika and puts its
+  projector out on the way out; unplugging it is noticed from the device list,
+  stops the feed, and says the projector was put out rather than leaving a panel
+  up over a scanner that is not there.
+- Recorded captures still work: **File → Open Pika capture…** shows what one
+  capture reconstructs to, through `gui_python/pika_preview.py`, and never opens
+  the scanner. Its cloud carries its warning on screen for exactly as long as it
+  is the model being looked at — the depth of a distance the fit never saw has
+  been measured (4.52 mm worst per line at 250 mm against a 10 mm tolerance fixed
+  before the sweep), the lateral scale has not, so the millimetres across the
+  target are provisional even where the depth is right.
 - A capture whose lines were never traced shows "nothing reconstructed" over the
   3D view rather than a blank one, so a reconstruction that came to nothing is not
   mistaken for an empty scan.
 
-It is a preview of an analysis result and labelled as one, not scanning support.
+Both are previews and labelled as such, not scanning support.
 
 ## Fusion
 

@@ -163,14 +163,48 @@ class DistanceGauge(QWidget):
         p.end()
 
 
+def _visualize_pixels(pixels: np.ndarray) -> np.ndarray:
+    """Return an 8-bit image Qt can display from any numeric array.
+
+    The Pika's difference feed is signed int16 and its excursions are often
+    only a few counts wide; feeding those bytes to QImage as grayscale reads
+    half the samples and makes the picture look cropped or scaled. Normalize
+    signed data around zero and unsigned data over its own range instead.
+    """
+    if pixels.dtype == np.uint8:
+        return pixels
+
+    values = pixels.astype(np.float32)
+    if values.size == 0:
+        return values.astype(np.uint8)
+
+    finite = np.isfinite(values)
+    if not finite.any():
+        return np.full(values.shape, 128, dtype=np.uint8)
+
+    if np.issubdtype(pixels.dtype, np.signedinteger):
+        scale = float(np.max(np.abs(values[finite])))
+        if scale == 0.0:
+            return np.full(values.shape, 128, dtype=np.uint8)
+        visual = values / scale * 127.0 + 127.0
+    else:
+        low = float(np.min(values[finite]))
+        high = float(np.max(values[finite]))
+        if high == low:
+            return np.full(values.shape, 128, dtype=np.uint8)
+        visual = (values - low) * 255.0 / (high - low)
+
+    return np.clip(visual, 0.0, 255.0).astype(np.uint8)
+
+
 class VideoPreview(QFrame):
     """A camera feed: a caption over the image, which scales to fit."""
 
     def __init__(self, title: str) -> None:
         super().__init__()
         self.setObjectName("preview")
-        caption = QLabel(title)
-        caption.setObjectName("previewTitle")
+        self.caption = QLabel(title)
+        self.caption.setObjectName("previewTitle")
         self.image = QLabel("No signal")
         self.image.setObjectName("previewImage")
         self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -180,8 +214,14 @@ class VideoPreview(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
-        layout.addWidget(caption)
+        layout.addWidget(self.caption)
         layout.addWidget(self.image, 1)
+
+    def set_title(self, title: str) -> None:
+        """Renames the feed. One scanner shows its depth camera's infrared in
+        this pane and another shows the two halves of a frame period, and a
+        caption that says the wrong one of those is worse than no caption."""
+        self.caption.setText(title)
 
     def show_image(self, pixels: np.ndarray) -> None:
         """Shows an (h, w) grey or (h, w, 3) RGB uint8 image, scaled to fit.
@@ -192,7 +232,7 @@ class VideoPreview(QFrame):
         # the GUI thread's work stays small whatever the sensor resolution.
         step = max(1, min(pixels.shape[1] // max(self.image.width(), 1),
                           pixels.shape[0] // max(self.image.height(), 1)) // 2)
-        pixels = np.ascontiguousarray(pixels[::step, ::step])
+        pixels = np.ascontiguousarray(_visualize_pixels(pixels)[::step, ::step])
         h, w = pixels.shape[:2]
         if pixels.ndim == 3:
             image = QImage(pixels.data, w, h, 3 * w, QImage.Format.Format_RGB888)

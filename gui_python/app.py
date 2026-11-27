@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import traceback
+from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -91,15 +92,54 @@ def describe(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+@dataclass(frozen=True, eq=False)
+class PikaPreview:
+    """One frame period of the Pika's depth camera, as the engine paired it:
+    the two buffers the driver gave up in the order it gave them up, and what
+    subtracting the first from the second came to.
+
+    They are not called lit and unlit. `levels_differ` says only that the two
+    are not the same, which is what the engine can establish from the buffers
+    alone. The device can do better than that: it numbers each buffer and
+    reports the exposure it used for it, and when that report arrives close
+    enough to the buffer it names to be trusted, `slots` says which of the two
+    the device called which. `slots_validated` is whether it said so for this
+    period; when it did not, `metadata_error` says why.
+
+    There are no points and no distances here, and that is not a simplification
+    on the app's part: nothing decodes the laser lines these buffers are made
+    from yet, so a Pika frame is the whole of what a Pika gives."""
+
+    first: np.ndarray
+    second: np.ndarray
+    difference: np.ndarray
+    gap_us: int  # how far apart the two buffers were stamped
+    levels_differ: bool  # ...and whether they really differ in level
+    dropped: int  # buffers the camera sent faster than we took them
+    errored: int = 0  # buffers the driver said came through damaged
+    missing: int = 0  # buffers the driver's numbering says are absent here
+    pair_threshold_us: int = 0  # what the pairer is splitting on right now
+    slots: tuple[int, int] | None = None  # the exposure the device called each
+    slots_validated: bool = False  # ...and that it said so for this period
+    metadata_error: str = ""  # why it has not, when it has not
+    metadata_window_us: int = 0  # how late a record may be and still count
+
+
 class ScanWorker(QObject):
     """Owns the sensor on the thread it is moved to: captures frames, one per
     request, so that frames never pile up behind a busy window; opens and
     closes the POP 4; and runs its controls between captures, so the window
     never waits on the scanner. Its slots let nothing escape: catching
     BaseException, because a Rust panic arrives as PanicException, which is
-    not an Exception, and anything raised in a slot ends the app."""
+    not an Exception, and anything raised in a slot ends the app.
+
+    The Pika is a different animal and is handled as one. It has no laser
+    decoder, so it is opened for preview only: `capture()` gives the two halves
+    of a frame period rather than a decoded frame, and its illumination controls
+    change what the camera is shown — they do not make a scan possible."""
 
     frame_ready = pyqtSignal(object, float)  # engine.Frame, seconds taken
+    pika_frame_ready = pyqtSignal(object)  # PikaPreview: both halves of a period
     frame_missed = pyqtSignal(str)  # no frame came in time: why
     failed = pyqtSignal(str)
     sensor_changed = pyqtSignal(dict)  # what the sensor now in use is and how it is set
@@ -114,19 +154,31 @@ class ScanWorker(QObject):
     # two with six frames between them were harmless.
     EXPOSURE_GAP_FRAMES = 6
 
-    def __init__(self, sensor, open_pop4) -> None:
-        """sensor is what to scan with until a POP 4 is opened, and None when
-        there is nothing: the window waits for the scanner rather than
-        offering a scan of made-up depth."""
+    def __init__(self, sensor, open_pop4, open_pika=None) -> None:
+        """sensor is what to scan with until a real scanner is opened, and None
+        when there is nothing: the window waits for the scanner rather than
+        offering a scan of made-up depth. open_pop4() opens a POP 4 to scan
+        with; open_pika() opens a Pika to look through, which is not the same
+        thing and is never used for scanning."""
         super().__init__()
         self._mock = self._sensor = sensor
         self._open_pop4 = open_pop4
+        self._open_pika = open_pika
+        self._pika = False  # the Pika is the sensor in use, for preview only
+        self._pika_preset = "off"  # the illumination last asked for
+        # The unit reports no exposure back, so the app keeps its own account of
+        # what it asked for. None means nothing has been asked: the device holds
+        # its own default until something does.
+        self._pika_exposure: int | None = None
         self._since_exposure = 0  # frames since the last exposure write
 
     @pyqtSlot()
     def capture(self) -> None:
         if self._sensor is None:
             self.failed.emit("there is no scanner to capture from")
+            return
+        if self._pika:
+            self._capture_pika()
             return
         start = time.perf_counter()
         try:
@@ -146,8 +198,49 @@ class ScanWorker(QObject):
             self._since_exposure += 1
             self.frame_ready.emit(frame, time.perf_counter() - start)
 
+    def _capture_pika(self) -> None:
+        """One frame period of the Pika's depth camera: its two buffers in the
+        order the driver gave them up, and the second minus the first. Nothing
+        here is decoded into points or millimetres, because nothing decodes the
+        laser lines yet — which is why this is a preview and not a scan."""
+        try:
+            first = self._sensor.capture()
+        except BaseException as exc:
+            if self._gone():
+                self._lost(describe(exc))
+            else:
+                self.failed.emit(describe(exc))
+            return
+        if first is None:
+            if self._gone():
+                self._lost(self._sensor.last_error or "the scanner disconnected")
+            else:
+                self.frame_missed.emit(self._sensor.last_error or "no frame came")
+            return
+        try:
+            # capture() hands over the period's first buffer; its second and
+            # their difference are read off the sensor, which keeps them for the
+            # newest period it paired.
+            preview = PikaPreview(first=first,
+                                  second=self._sensor.second(),
+                                  difference=self._sensor.difference(),
+                                  gap_us=self._sensor.gap_us,
+                                  levels_differ=self._sensor.levels_alternate,
+                                  dropped=self._sensor.dropped_buffers,
+                                  errored=self._sensor.errored_buffers,
+                                  missing=self._sensor.missing_buffers,
+                                  pair_threshold_us=self._sensor.pair_threshold_us,
+                                  slots=self._sensor.exposure_slots,
+                                  slots_validated=self._sensor.exposure_slots_validated,
+                                  metadata_error=self._sensor.metadata_error,
+                                  metadata_window_us=self._sensor.metadata_window_us)
+        except BaseException as exc:  # an engine that cannot say what it paired
+            self.failed.emit(describe(exc))
+            return
+        self.pika_frame_ready.emit(preview)
+
     def _gone(self) -> bool:
-        """Whether the POP 4 in use has unplugged or re-enumerated."""
+        """Whether the scanner in use has unplugged or re-enumerated."""
         try:
             return self._sensor is not self._mock and not self._sensor.connected
         except BaseException:
@@ -171,6 +264,37 @@ class ScanWorker(QObject):
         self.sensor_changed.emit(settings)
 
     @pyqtSlot()
+    def open_pika(self) -> None:
+        """Opens a Pika's depth camera. Preview only: the engine has no laser
+        decoder for its frames, so this is the app looking through the scanner,
+        and the window says as much."""
+        if self._open_pika is None:
+            self.open_failed.emit("this build cannot open a Pika")
+            return
+        try:
+            pika = self._open_pika()
+        except BaseException as exc:
+            self.open_failed.emit(describe(exc))
+            return
+        try:
+            # What the last program left shining. The engine puts the emitters
+            # out when a sensor it lit goes away, but a scanner left lit by
+            # something that died inside has never been read by this one, and
+            # `lit` has nothing to answer with until it is probed.
+            pika.probe_illumination()
+            settings = self._pika_settings(pika)
+        except BaseException as exc:
+            pika.close()
+            self.open_failed.emit(describe(exc))
+            return
+        self.close()
+        self._sensor = pika
+        self._pika = True
+        self._pika_preset = "off"  # a fresh unit has been put out, not lit
+        self._pika_exposure = None
+        self.sensor_changed.emit(settings)
+
+    @pyqtSlot()
     def use_mock(self) -> None:
         if self._mock is None:
             return
@@ -181,18 +305,30 @@ class ScanWorker(QObject):
 
     @pyqtSlot(str, tuple)
     def control(self, name: str, args: tuple) -> None:
-        """Calls the POP 4's method `name` with args, if the POP 4 is in use."""
+        """Calls the scanner in use's method `name` with args, if a real
+        scanner is in use. For the Pika these are the illumination ones, and
+        they are preview controls: what they change is what the depth camera is
+        shown, not what a scan would do."""
         if self._sensor is self._mock:
             return
         try:
-            if name == "set_exposure":
+            if name == "set_exposure" and not self._pika:
                 self._write_exposure(*args)
             else:
                 getattr(self._sensor, name)(*args)
         except BaseException as exc:
             self.control_done.emit(name, describe(exc))
             return
+        if name in ("illuminate", "dark"):
+            self._pika_preset = "off" if name == "dark" else str(args[0])
+        if name == "set_exposure" and self._pika:
+            self._pika_exposure = int(args[0])
         self.control_done.emit(name, "")
+        if self._pika:
+            # The unit's own answer is the only account of what its emitters
+            # are doing. A write the firmware refused looks exactly like a
+            # write it took from here, so the read-back follows every one.
+            self.sensor_changed.emit(self._pika_settings(self._sensor))
 
     def _write_exposure(self, microseconds: int) -> None:
         """Sets the exposure, after letting enough frames pass since the last
@@ -301,14 +437,19 @@ class ScanWorker(QObject):
         return float(low), float(high)
 
     def close(self) -> None:
-        """Lets the POP 4 go, if it is in use. Also called on the GUI thread
-        once this one has stopped."""
+        """Lets the scanner in use go, if it is a real one. Also called on the
+        GUI thread once this one has stopped. Closing a Pika puts its projector
+        out on the way out, which is the point of the hardware issue: a gate
+        left lit stays lit, and the next program to have the unit would find
+        it shining."""
         if self._sensor is not self._mock:
             try:
                 self._sensor.close()
             except BaseException as exc:
-                print(f"closing the POP 4 failed: {describe(exc)}", file=sys.stderr, flush=True)
+                print(f"closing the scanner failed: {describe(exc)}",
+                      file=sys.stderr, flush=True)
             self._sensor = self._mock
+        self._pika = False
 
     @staticmethod
     def _settings(pop4) -> dict:
@@ -319,6 +460,48 @@ class ScanWorker(QObject):
                 "lights": lights, "intrinsics": pop4.intrinsics,
                 # Where the colour camera is, for drawing the scan over it.
                 "color_calibration": getattr(pop4, "color_calibration", None)}
+
+    def _pika_settings(self, pika) -> dict:
+        """What the Pika is, and what its emitters are doing as it answered.
+
+        `exposure` is None until the app has asked for one: the unit gives no
+        exposure back, so the only honest account of it is what was written.
+        Nothing here is a scan setting — there is no scan to take with this
+        scanner yet, and the window says so rather than leaving it to be
+        inferred."""
+        read_back = [tuple(entry) for entry in pika.illumination]
+        return {"kind": "pika", "backend": pika.backend,
+                "presets": list(engine.pika_illumination_presets()),
+                "preset": self._pika_preset,
+                "exposure": self._pika_exposure,
+                "lit": pika.lit,
+                "lit_gates": list(pika.lit_gates),
+                "illumination": read_back,
+                # Whether the unit has been read at all: an unread property is
+                # not a property that reads as nothing.
+                "read_back": bool(read_back),
+                "refusals": [tuple(entry) for entry in pika.illumination_refusals],
+                "unrestored": [tuple(entry)
+                               for entry in pika.unrestored_illumination],
+                "fps": pika.fps, "width": pika.width, "height": pika.height,
+                # The newest frame period, which is what says whether the
+                # difference feed is a pattern or the two buffers cancelling
+                # out — and whether anything at all arrived between them.
+                "captured": pika.frame_index > 0,
+                "levels_differ": pika.levels_alternate,
+                "gap_us": pika.gap_us, "dropped_buffers": pika.dropped_buffers,
+                "errored_buffers": pika.errored_buffers,
+                "sequence_gaps": pika.sequence_gaps,
+                "missing_buffers": pika.missing_buffers,
+                "pair_threshold_us": pika.pair_threshold_us,
+                # The device's own account of which buffer is which exposure.
+                # Nothing is claimed about it here: the window says so only when
+                # the engine matched both buffers of the period to their records,
+                # and metadata_error is why it has not managed that.
+                "slots": pika.exposure_slots,
+                "slots_validated": pika.exposure_slots_validated,
+                "metadata_error": pika.metadata_error,
+                "metadata_window_us": pika.metadata_window_us}
 
 
 @dataclass(frozen=True, eq=False)
@@ -490,10 +673,36 @@ class MainWindow(QMainWindow):
     fusion_stop_requested = pyqtSignal()
     tune_exposure_requested = pyqtSignal(tuple)  # the preset's working distance
     pop4_requested = pyqtSignal()
+    pika_requested = pyqtSignal()
     mock_requested = pyqtSignal()
-    control_requested = pyqtSignal(str, tuple)  # a POP 4 method and its arguments
+    control_requested = pyqtSignal(str, tuple)  # a scanner method and its arguments
     fit_requested = pyqtSignal(object)  # FitJob
     simplify_requested = pyqtSignal(object)  # SimplifyJob
+    #: A level difference (in camera counts) big enough to say which of a Pika
+    #: period's two buffers is the darker one. Below this, the app keeps the
+    #: order it last had rather than letting sensor noise swap the panes.
+    PIKA_LEVEL_MARGIN = 0.25
+    #: Pixels sampled when judging that difference. The engine uses the same
+    #: stride for its buffer-level statistics, so the preview is looking at the
+    #: same kind of evidence the pairing already trusts.
+    PIKA_LEVEL_SAMPLE_STEP = 97
+    #: Periods in a row whose level evidence must disagree with the established
+    #: alternation before the preview follows that new phase. A hand can make
+    #: one period's difference look reversed without changing the stream.
+    PIKA_PHASE_REASSERT_FRAMES = 3
+
+    #: Device-labelled periods that have to agree on which exposure slot is the
+    #: dimmer half before the preview calls it that. One period's difference is
+    #: the scene moving; a run of them agreeing is the projector's doing.
+    PIKA_SLOT_VOTE_MIN = 5
+
+    #: How far back that agreement is measured over. Long enough that a hand in
+    #: front of the unit cannot flip the panes; short enough that when the light
+    #: genuinely moves to the other half of the period, the preview follows it
+    #: inside a fifth of a second instead of having to outvote everything it has
+    #: seen since the unit was opened.
+    PIKA_SLOT_VOTE_WINDOW = 30
+
     TARGET_FPS = 30
     # Between scans the cameras stay live, so the scanner can be aimed and
     # the distance gauge read before a scan is started. Slower than scanning:
@@ -566,14 +775,19 @@ class MainWindow(QMainWindow):
     # captures, and a capture takes that long.
     FLASH_MS = 120
 
-    def __init__(self, sensor=None, open_pop4=None, pop4_present=None) -> None:
-        """The POP 4 is the scanner: the window opens it as soon as one is on
-        the bus, and waits for it when there is none.
+    def __init__(self, sensor=None, open_pop4=None, pop4_present=None,
+                 open_pika=None) -> None:
+        """The POP 4 is the scanner it can take a scan from: the window opens
+        one as soon as it is on the bus, and waits for it when there is none.
+        The Pika is a scanner it can look through and not scan with, and says
+        so: it appears in the scanner list when it is on the bus, and picking
+        it opens its infrared camera and its projector controls.
 
         sensor is a stand-in to scan with instead, for development and the
         tests; passing one adds it to the scanner list. open_pop4() opens a
         POP 4 and pop4_present() says if one is plugged in (engine.Pop4Sensor
-        and engine.pop4_present unless given)."""
+        and engine.pop4_present unless given); open_pika() opens a Pika
+        (engine.PikaSensor unless given)."""
         super().__init__()
         self.setWindowTitle("All3DScan")
         self.resize(1440, 900)
@@ -632,6 +846,27 @@ class MainWindow(QMainWindow):
         self._missed = 0  # captures in a row that brought no frame
         self._low_coverage = 0  # frames in a row with almost no depth
         self._pop4 = False  # whether the POP 4 is the sensor in use
+        self._pika = False  # ...and whether the Pika is, for preview only
+        self._pika_shot = None  # the last frame period it sent
+        self._pika_state: dict = {}  # its illumination, as it last answered
+        # Which way round the Pika feeds are being shown: None until a period's
+        # two buffers are far enough apart to tell, then +1 when the darker one
+        # came first and -1 when it came second. This is display only; the
+        # engine still keeps the pair in arrival order.
+        self._pika_orientation: int | None = None
+        # Whether the run has shown the brighter buffer trading arrival slots.
+        # Once that pattern is established, one period whose difference looks
+        # reversed is treated as scene evidence, not a new phase.
+        self._pika_alternates = False
+        self._pika_contradictions = 0
+        # The device numbers each buffer with the exposure it used, and that
+        # number is the one thing about a period that does not move: measured
+        # over 210 periods on the bench unit the slot arriving first changes
+        # 108 times, while a buffer's own slot never does. So the level
+        # evidence is pooled per slot rather than read one period at a time,
+        # and the panes follow the slot and not the arrival order.
+        self._pika_slot_votes: deque[int] = deque(
+            maxlen=self.PIKA_SLOT_VOTE_WINDOW)
         self._connecting = False  # an open is on its way to the worker
         self._reconnects = 0  # tries since the scanner was lost
         self._present_ticks = 0  # consecutive looks that found a POP 4
@@ -643,14 +878,17 @@ class MainWindow(QMainWindow):
         self._scan_mode = "infrared"  # the POP 4's, as last confirmed
         self._scan_mode_asked = "infrared"
         self._thread = QThread(self)
-        self._worker = ScanWorker(self.sensor, open_pop4 or engine.Pop4Sensor)
+        self._worker = ScanWorker(self.sensor, open_pop4 or engine.Pop4Sensor,
+                                  open_pika or engine.PikaSensor)
         self._worker.moveToThread(self._thread)
         self._thread.finished.connect(self._worker.deleteLater)
         self.frame_requested.connect(self._worker.capture)
         self.pop4_requested.connect(self._worker.open_pop4)
+        self.pika_requested.connect(self._worker.open_pika)
         self.mock_requested.connect(self._worker.use_mock)
         self.control_requested.connect(self._worker.control)
         self._worker.frame_ready.connect(self._on_frame)
+        self._worker.pika_frame_ready.connect(self._on_pika_frame)
         self._worker.frame_missed.connect(self._on_frame_missed)
         self._worker.failed.connect(self._on_failed)
         self._worker.sensor_changed.connect(self._on_sensor_changed)
@@ -732,6 +970,12 @@ class MainWindow(QMainWindow):
             lambda light, level: self._control("set_light_level", light, level))
         camera.exposure_changed.connect(lambda us: self._control("set_exposure", us))
         camera.auto_exposure_requested.connect(self._tune_exposure)
+        # The Pika's own controls. They drive its projector and its depth
+        # camera's integration, and nothing else: there is no scan to set up.
+        camera.pika_preset_changed.connect(self._on_pika_preset)
+        camera.pika_dark_requested.connect(self._on_pika_dark)
+        camera.pika_exposure_changed.connect(self._on_pika_exposure)
+        camera.pika_difference.toggled.connect(self._on_pika_difference)
         self._on_preset(panel.preset)
         self._show_connection(False)
 
@@ -1146,7 +1390,11 @@ class MainWindow(QMainWindow):
         A scanner is aimed before it is used: without this the previews sit
         at "No signal" until New scan is pressed, so there is no way to see
         what the scanner is looking at, whether the object is in range, or
-        what Auto exposure did."""
+        what Auto exposure did. The Pika is previewed this way and only this
+        way: it has no scan to run."""
+        if self._pika:
+            return (self._state is ScanState.IDLE
+                    and not self._connecting and not self._in_flight)
         return (self._pop4 and self._state is ScanState.IDLE
                 and not self._tuning and not self._connecting)
 
@@ -1179,16 +1427,11 @@ class MainWindow(QMainWindow):
         if self._fused is None:
             self.viewport.show_cloud(frame.points, frame.colors, frame.normals)
         self._show_coverage(frame)
-        now = time.perf_counter()
-        if self._last_arrival is not None:
-            rate = 1.0 / max(now - self._last_arrival, 1e-6)
-            self._rate = rate if self._rate == 0 else 0.9 * self._rate + 0.1 * rate
-            self._fps.setText(f"FPS: {self._rate:.0f}")
-        self._last_arrival = now
+        self._note_arrival()
         if self._fused is None:  # fusing, the model's count is the useful one
             self._points.setText(f"Points: {len(frame.points):,}")
         if self._streaming:
-            wait = 1.0 / self.TARGET_FPS - (now - self._requested_at)
+            wait = 1.0 / self.TARGET_FPS - (time.perf_counter() - self._requested_at)
             self._next_frame.start(max(0, int(wait * 1000)))
 
     def _keep_previewing(self) -> None:
@@ -1196,6 +1439,294 @@ class MainWindow(QMainWindow):
         if self._previewing():
             wait = 1.0 / self.PREVIEW_FPS - (time.perf_counter() - self._requested_at)
             self._next_frame.start(max(0, int(wait * 1000)))
+
+    def _note_arrival(self) -> None:
+        """Counts the frames arriving, from either scanner, in the same place
+        on the bar. A scanner that has stopped sending looks the same as one
+        that never started, and the number is what says otherwise."""
+        now = time.perf_counter()
+        if self._last_arrival is not None:
+            rate = 1.0 / max(now - self._last_arrival, 1e-6)
+            self._rate = rate if self._rate == 0 else 0.9 * self._rate + 0.1 * rate
+            self._fps.setText(f"FPS: {self._rate:.0f}")
+        self._last_arrival = now
+
+    def _on_pika_frame(self, shot: PikaPreview) -> None:
+        """One frame period of the Pika's depth camera: its two buffers in the
+        order the driver gave them up, and the second minus the first.
+
+        No points and no millimetres, and that is not the app holding something
+        back: nothing decodes the laser lines these buffers are made from, which
+        is why a Pika is looked through and not scanned with."""
+        self._in_flight = False
+        self._missed = 0
+        self._pika_shot = shot
+        self._update_pika_order(shot)
+        self._show_pika_feeds()
+        # Whether the two buffers differ at all is what says the difference feed
+        # is something the scanner did and not the sensor's own noise, so it is
+        # said next to the feed rather than left to be guessed at. Which of the
+        # two is which is said only when the device itself said it for this
+        # period, and the reason it has not is carried along to be shown.
+        period = dict(self._pika_state)
+        period.update(captured=True, levels_differ=shot.levels_differ,
+                      gap_us=shot.gap_us, missing_buffers=shot.missing,
+                      errored_buffers=shot.errored,
+                      pair_threshold_us=shot.pair_threshold_us,
+                      slots=shot.slots, slots_validated=shot.slots_validated,
+                      displayed_slots=self._pika_displayed_slots(),
+                      metadata_error=shot.metadata_error,
+                      metadata_window_us=shot.metadata_window_us)
+        self._pika_state = period
+        self.camera_panel.show_pika_alternation(period)
+        self._note_arrival()
+        self._keep_previewing()
+
+    def _show_pika_feeds(self) -> None:
+        """The two feeds the Pika is showing, put in a stable order rather than
+        the order the buffers happened to arrive in."""
+        left, right, ordering = self._pika_display_images()
+        if left is None:
+            return
+        self.camera_panel.show_pika_feeds(left, right)
+        self._apply_pika_feed_titles()
+
+    def _pika_level_delta(self, shot: PikaPreview) -> float:
+        """A trimmed mean of the period's difference, sampled like the engine
+        samples buffer levels.
+
+        A plain mean is what a hand defeats: a few bright pixels on it can move
+        the sign when the scanner's own level alternation is only a fraction of
+        a count. Trimming both ends keeps the broad exposure shift while ignoring
+        the highlights that are not part of it."""
+        flat = shot.difference.ravel()
+        if flat.size > self.PIKA_LEVEL_SAMPLE_STEP * 20:
+            flat = flat[::self.PIKA_LEVEL_SAMPLE_STEP]
+        if flat.size == 0:
+            return 0.0
+        ordered = np.sort(flat)
+        trim = ordered.size // 5
+        if trim and ordered.size > 2 * trim:
+            return float(np.mean(ordered[trim:-trim]))
+        return float(np.mean(ordered))
+
+    def _update_pika_order(self, shot: PikaPreview) -> None:
+        """Records what this period says about which way round the panes go.
+
+        A period the device labelled is settled by the device: it stamped each
+        buffer with the exposure it used for it, and that number names the same
+        buffer every time, wherever in the arrival order it turns up. Nothing
+        about the levels has to be guessed for such a period, which is why the
+        pooling below carries no hysteresis of its own.
+
+        A period that came without the label is read off its levels instead,
+        exactly as it was before the device's own numbers were available: the
+        labels stopping mid-run costs the certainty about which buffer is which,
+        not the preview's ability to keep the dimmer half in the same pane."""
+        if shot.slots_validated and shot.slots is not None:
+            self._note_slot_levels(shot)
+            return
+        self._update_pika_orientation(shot)
+
+    def _note_slot_levels(self, shot: PikaPreview) -> None:
+        """Pools one labelled period into which exposure slot is the dimmer.
+
+        Which slot the projector's light lands on is not fixed — measured over
+        210 periods it moves 108 times — so no single period decides this. Each
+        period that shows a real level difference votes for the dimmer of its two
+        slots, and the panes only start calling one of them darker once a slot
+        has a lead worth having over the window of periods that are remembered."""
+        first, second = shot.slots
+        if first == second or not shot.levels_differ:
+            return
+        delta = self._pika_level_delta(shot)
+        if abs(delta) <= self.PIKA_LEVEL_MARGIN:
+            return
+        # The difference is the second buffer minus the first, so a positive
+        # delta says the second is the brighter of the two and the first is the
+        # dimmer half this period voted for.
+        self._pika_slot_votes.append(first if delta > 0 else second)
+
+    def _pika_dimmer_slot(self) -> int | None:
+        """The exposure slot the remembered periods show to be the dimmer half,
+        or None while the evidence is split.
+
+        Two slots one vote each is a flat scene, not a tie to be broken: naming
+        either one the light would be the window inventing the pattern the
+        difference feed is supposed to be showing. The window is why a real
+        change is followed rather than argued with: votes stop counting once they
+        fall off the end of it."""
+        if not self._pika_slot_votes:
+            return None
+        ranked = sorted(Counter(self._pika_slot_votes).items(),
+                        key=lambda vote: (-vote[1], vote[0]))
+        lead = ranked[0][1]
+        runner = ranked[1][1] if len(ranked) > 1 else 0
+        if lead < self.PIKA_SLOT_VOTE_MIN or lead <= runner:
+            return None
+        return ranked[0][0]
+
+    def _reset_pika_order(self) -> None:
+        """Forgets what the preview learned about which half of a period is
+        which.
+
+        A new light program, a new exposure or a new unit can put the light on
+        the other half, and an order carried across that boundary would keep the
+        panes still while the stream had changed underneath them. The device's
+        own slot numbers survive that; what the levels meant by them does not."""
+        self._pika_orientation = None
+        self._pika_alternates = False
+        self._pika_contradictions = 0
+        self._pika_slot_votes.clear()
+
+    def _update_pika_orientation(self, shot: PikaPreview) -> None:
+        """Decides which arrival slot holds the darker buffer for this period.
+
+        This is the fallback for a unit that does not label its buffers: with the
+        device's own exposure numbers available the panes follow those instead and
+        nothing here is consulted. Reading the order off the levels is a guess,
+        so it is hedged. The bench scanner alternates the arrival slot from one
+        period to the next; once the preview has seen that pattern, it expects
+        the next period on the other phase, and a single period whose difference
+        looks reversed is then the scene moving under the camera rather than the
+        stream changing its phase."""
+        candidate = 0
+        if shot.levels_differ:
+            delta = self._pika_level_delta(shot)
+            if abs(delta) > self.PIKA_LEVEL_MARGIN:
+                candidate = 1 if delta > 0 else -1
+
+        if self._pika_orientation is None:
+            if candidate:
+                self._pika_orientation = candidate
+                self._pika_contradictions = 0
+            return
+
+        expected = (-self._pika_orientation if self._pika_alternates
+                    else self._pika_orientation)
+        if candidate == 0 or candidate == expected:
+            self._pika_orientation = expected
+            self._pika_contradictions = 0
+        elif not self._pika_alternates and candidate == -self._pika_orientation:
+            # The first observed flip is what says the run alternates at all.
+            self._pika_alternates = True
+            self._pika_orientation = candidate
+            self._pika_contradictions = 0
+        else:
+            self._pika_contradictions += 1
+            if self._pika_contradictions >= self.PIKA_PHASE_REASSERT_FRAMES:
+                # Sustained disagreement is a real phase change — a new preset,
+                # a different exposure, or the unit itself putting its buffers
+                # in another order. Follow it and start learning again.
+                self._pika_orientation = candidate
+                self._pika_alternates = False
+                self._pika_contradictions = 0
+            else:
+                self._pika_orientation = expected
+
+    def _pika_left_slot(self, shot: PikaPreview) -> tuple[int, str]:
+        """Which of a labelled period's two exposure slots goes in the left
+        pane, and what the panes may therefore be called.
+
+        The slot the device stamped a buffer with is the part of a period that
+        does not move; which arrival slot it turns up in is the part that does,
+        108 times in the 210 measured periods. So the left pane takes a slot
+        rather than the first buffer to arrive. Until the run has pooled enough
+        level evidence to say which slot the light lands on, the panes are named
+        by the device's own numbers and ordered by them, which is a convention
+        about which pane holds which exposure rather than a claim about the
+        scene."""
+        first, second = shot.slots
+        dimmer = self._pika_dimmer_slot()
+        if dimmer is not None and dimmer in (first, second):
+            return dimmer, "level"
+        return min(first, second), "slot"
+
+    def _pika_displayed_slots(self) -> tuple[int, int] | None:
+        """The device's exposure slot for each pane, left to right, or None for
+        a period the device did not label."""
+        shot = self._pika_shot
+        if shot is None or not shot.slots_validated or shot.slots is None:
+            return None
+        first, second = shot.slots
+        left, _ = self._pika_left_slot(shot)
+        return left, (second if left == first else first)
+
+    def _stable_pika_pair(self, shot: PikaPreview):
+        """The period's two buffers and their difference, in the order the
+        preview shows them, and what those panes may be called: "level" when the
+        darker half is known, "slot" when only the device's own numbering is, and
+        "" when neither says anything.
+
+        The engine keeps arrival order because that is evidence about the
+        stream. The preview does not need that evidence on screen, and leaving it
+        there makes the panes trade places whenever the two halves turn up the
+        other way round — which on the bench unit is 108 times in 210 periods.
+        This only changes what the window shows, and the difference is negated
+        along with the swap so that it always reads as the right pane minus the
+        left one."""
+        if shot.slots_validated and shot.slots is not None:
+            left_slot, ordering = self._pika_left_slot(shot)
+            if left_slot != shot.slots[0]:
+                return shot.second, shot.first, -shot.difference, ordering
+            return shot.first, shot.second, shot.difference, ordering
+        ordered = "level" if self._pika_orientation is not None else ""
+        if self._pika_orientation == -1:
+            return shot.second, shot.first, -shot.difference, ordered
+        return shot.first, shot.second, shot.difference, ordered
+
+    def _pika_display_images(self):
+        """The two arrays for the feeds, and how they are ordered: "level" when
+        the darker half is known, "slot" when the panes follow the device's own
+        exposure numbers, and "" when they are in arrival order. Both halves of
+        the period came with it, so switching costs the scanner nothing and needs
+        no new frame."""
+        if self._pika_shot is None:
+            return None, None, ""
+        left, right, difference, ordering = self._stable_pika_pair(self._pika_shot)
+        other = difference if self.camera_panel.pika_difference.isChecked() else right
+        return left, other, ordering
+
+    def _apply_pika_feed_titles(self) -> None:
+        """Titles the feeds for what is in them: the device's own exposure
+        numbers when it labelled this period and the light has not been pinned to
+        one of them, darker and brighter once it has, and plain arrival order
+        when neither says anything."""
+        ordering = "level" if self._pika_orientation is not None else ""
+        slots = None
+        shot = self._pika_shot
+        if shot is not None and shot.slots_validated and shot.slots is not None:
+            _, ordering = self._pika_left_slot(shot)
+            slots = self._pika_displayed_slots()
+        self.camera_panel.set_pika_feed_titles(
+            self.camera_panel.pika_difference.isChecked(), ordering, slots)
+
+    def _on_pika_preset(self, preset: str) -> None:
+        """Asks the Pika's projector for one of the engine's presets. Preview
+        only: what this changes is what the depth camera is shown."""
+        if self._pika:
+            self._pika_control("illuminate", preset)
+
+    def _on_pika_dark(self) -> None:
+        """Puts the Pika's emitters out: the gates to zero, then the modifiers
+        and the exposure back to what the unit held before this app asked for
+        anything. The engine does this again when the sensor goes away, in case
+        this window never gets the chance."""
+        if self._pika:
+            self._pika_control("dark")
+
+    def _on_pika_exposure(self, value: int) -> None:
+        """How long the Pika's depth camera integrates for. The unit takes
+        10..3000 in steps of 10, which is what the spin box offers; what it
+        holds instead of what it was told is printed."""
+        if self._pika:
+            self._pika_control("set_exposure", int(value))
+
+    def _on_pika_difference(self) -> None:
+        """Switches the second feed over without asking the scanner anything:
+        the period's first buffer, its second one and their difference all came
+        with the same period."""
+        self._show_pika_feeds()
 
     #: The most points offered to the colour overlay. It only has to cover
     #: the object on a preview-sized image; the rest is wasted work.
@@ -2050,6 +2581,14 @@ class MainWindow(QMainWindow):
             # Unplugged between scans, where no capture is running to notice.
             self._on_sensor_lost("it is no longer on the USB bus")
             return
+        if (self._pika and not self._connecting
+                and self.scan_panel.device.findData("pika") < 0):
+            # The Pika went off the bus while it was being looked through. The
+            # device list already moved to another entry without asking anyone,
+            # so say what happened rather than leave its panel up over a
+            # scanner that is not there. A capture running notices for itself.
+            self._on_sensor_lost("it is no longer on the USB bus")
+            return
         # A scanner just back on the bus re-enumerates for a moment, so wait
         # for a second look before opening it.
         self._present_ticks = self._present_ticks + 1 if present else 0
@@ -2070,6 +2609,10 @@ class MainWindow(QMainWindow):
         self.camera_panel.set_pop4(False)
         self.scan_panel.set_ready(False)
         self._reconnects = 0
+        if key == "pika":
+            self._connect_pika()
+            return
+        self._clear_pika()
         if key == "pop4":
             self._connect_pop4()
             return
@@ -2105,11 +2648,45 @@ class MainWindow(QMainWindow):
                                  "has to restart)", 120_000)
         self.pop4_requested.emit()
 
+    def _connect_pika(self) -> None:
+        """Opens a Pika to look through. There is no scan to take with it —
+        nothing decodes its frames into a surface yet — so the window says so
+        now, rather than leaving it to be found out by pressing Scan."""
+        self._connecting = True
+        self.scan_panel.set_ready(False)
+        self._connection.setText('<span style="color:#e0a83e">●</span> '
+                                 "Opening the Pika…")
+        self.scan_panel.set_connection("Opening…", ok=False)
+        self.viewport.show_warning("")
+        self.camera_panel.clear_feeds()
+        self.camera_panel.set_pika(True, engine.pika_illumination_presets())
+        self._reset_pika_order()
+        self._apply_pika_feed_titles()
+        self.pika_requested.emit()
+
+    def _clear_pika(self) -> None:
+        """Takes the Pika's controls out of the window. Its frames are not scan
+        frames and its lights are not the POP 4's, so leaving its panel up over
+        another scanner would suggest the two work the same way — and its feed
+        captions name the Pika's two buffers rather than a POP 4's depth and
+        colour cameras."""
+        self.camera_panel.set_pika(False)
+        self.camera_panel.clear_pika()
+        self.camera_panel.set_pop4_feed_titles()
+        self._pika_shot = None
+        self._pika_state = {}
+        self._reset_pika_order()
+
     def _on_sensor_changed(self, settings: dict) -> None:
         self._connecting = False
         self._intrinsics = tuple(settings.get("intrinsics", ()))
         self._color_calibration = settings.get("color_calibration")
         self._pop4 = settings["kind"] == "pop4"
+        self._pika = settings["kind"] == "pika"
+        if self._pika:
+            self._show_pika(settings)
+            return
+        self._clear_pika()
         if self._pop4:
             self._reconnects = 0
             self.viewport.show_warning("")
@@ -2129,8 +2706,87 @@ class MainWindow(QMainWindow):
         self._show_connection(self._pop4, settings.get("serial", ""))
         self.scan_panel.set_ready(True)
 
+    def _show_pika(self, settings: dict) -> None:
+        """A Pika is open, to look through and nothing else: its own panel, its
+        own feeds, and a window that cannot scan with it.
+
+        The feed captions say what they hold — the two halves of one exposure
+        period — because a pane captioned "Depth camera" over a Pika frame would
+        promise a distance that is not there. This arrives after every
+        illumination control as well as after the open, so only the first of
+        them says so out loud."""
+        fresh = not self._pika_state
+        previous = self._pika_state
+        self._pika_state = settings
+        if (fresh or previous.get("preset") != settings.get("preset")
+                or previous.get("exposure") != settings.get("exposure")):
+            # A new light program can change which exposure slot the light
+            # lands on, and the projector's settling ramp changes both levels.
+            # The device's own slot numbers survive that boundary; what the
+            # levels meant by them does not, so the pooling starts again.
+            self._reset_pika_order()
+        self._reconnects = 0
+        self.camera_panel.set_pop4(False)
+        self.camera_panel.set_pika(True, settings.get("presets", []))
+        self.camera_panel.show_pika(settings)
+        self._apply_pika_feed_titles()
+        self._connection.setText('<span style="color:#5bbf5b">●</span> '
+                                 "Creality Pika connected — preview only")
+        self.scan_panel.set_connection("Preview only")
+        self.scan_panel.set_ready(False)
+        if fresh:
+            self._pika_shot = None
+            self.camera_panel.clear_feeds()
+            self.viewport.show_warning("")
+            self.viewport.show_toast(
+                f"Pika connected: {settings['backend']} at {settings['fps']} fps — "
+                "preview only. Nothing decodes its frames into a surface yet, so "
+                "there is no scan to take with it.", 9000)
+            print(f"Pika connected: {settings['backend']} at {settings['fps']} fps, "
+                  f"{settings['width']}×{settings['height']} — preview only",
+                  flush=True)
+        self._report_pika_illumination(settings)
+        self._request_frame()  # the camera comes up with the scanner
+
+    def _report_pika_illumination(self, settings: dict) -> None:
+        """What the unit's emitters answered with, in the terminal.
+
+        A gate left lit is the reason this read-back exists at all: a Pika left
+        shining hands the next program a lit baseline and calls it ambient. And
+        a write the firmware refused looks exactly like one it took from here,
+        so the refusals and the properties the unit left off target are said out
+        loud rather than left in a dict nobody reads."""
+        gates = settings.get("lit_gates", [])
+        if gates:
+            print("the Pika's projector is lit: gate(s) "
+                  f"{', '.join(str(gate) for gate in gates)}", flush=True)
+        for prop, reason in settings.get("refusals", ()):
+            print(f"the Pika refused property {prop}: {reason}", file=sys.stderr,
+                  flush=True)
+        for prop, held, wanted in settings.get("unrestored", ()):
+            print(f"the Pika holds property {prop} at {held}, not the {wanted} it "
+                  f"was asked for", file=sys.stderr, flush=True)
+        if settings.get("refusals") or settings.get("unrestored"):
+            self.viewport.show_toast("The Pika's firmware did not take some of the "
+                                     "illumination settings — the terminal has the "
+                                     "property numbers", 7000)
+
     def _on_open_failed(self, reason: str) -> None:
         self._connecting = False
+        if self.scan_panel.pika:
+            # A Pika that would not open. Nothing retries behind this one: it is
+            # on the bus or it is not, and the device list says which.
+            print(f"opening the Pika failed: {reason}", file=sys.stderr, flush=True)
+            self.viewport.show_toast(f"Could not open the Pika: {reason}", 8000)
+            self._pika = False
+            self._clear_pika()
+            self._connection.setText('<span style="color:#e0a83e">●</span> '
+                                     "Creality Pika not connected")
+            self.scan_panel.set_connection("Not connected", ok=False)
+            if self.sensor is not None:
+                self.scan_panel.device.setCurrentIndex(
+                    self.scan_panel.device.findData("mock"))  # back to the stand-in
+            return
         print(f"opening the POP 4 failed: {reason}", file=sys.stderr, flush=True)
         if 0 < self._reconnects < self.MAX_RECONNECTS:
             # Lost mid-session and not back yet; _check_pop4_present retries.
@@ -2150,7 +2806,9 @@ class MainWindow(QMainWindow):
     def _on_sensor_lost(self, reason: str) -> None:
         """The scanner went away mid-session. Say so, rather than leaving a
         status bar that claims it is still there, and wait for it to return."""
+        pika = self._pika
         self._pop4 = False
+        self._pika = False
         self._connecting = False
         # The capture that died never came back through _on_frame and friends,
         # so clear the in-flight flag here: otherwise no later frame is ever
@@ -2161,10 +2819,29 @@ class MainWindow(QMainWindow):
         self.camera_panel.set_pop4(False)
         self.camera_panel.depth_view.clear()
         self.camera_panel.rgb_view.clear()
-        print(f"the POP 4 disconnected: {reason}", file=sys.stderr, flush=True)
+        print(f"the {'Pika' if pika else 'POP 4'} disconnected: {reason}",
+              file=sys.stderr, flush=True)
         self.scan_panel.cancel()  # a scan cannot go on without the scanner
         self.scan_panel.set_ready(self.sensor is not None)
+        if pika:
+            # The engine put its emitters out on the way out; the panel and its
+            # captions go back to what another scanner would show.
+            self._clear_pika()
+            self._show_pika_waiting(reason)
+            return
         self._show_waiting(reason)
+
+    def _show_pika_waiting(self, reason: str) -> None:
+        """The Pika went away. Nothing reconnects by itself: it is offered in
+        the device list only while it is on the bus, so picking it again is how
+        it comes back."""
+        self._connection.setText('<span style="color:#e0a83e">●</span> '
+                                 "Creality Pika disconnected — waiting for it")
+        self.scan_panel.set_connection("Disconnected", ok=False)
+        self.viewport.show_warning(
+            f"The Pika disconnected ({reason}). Its projector was put out on the way "
+            f"out, so nothing is left shining; plug it in again and pick it in the "
+            f"scanner list to look through it once more.")
 
     def _show_waiting(self, reason: str) -> None:
         self._connection.setText('<span style="color:#e0a83e">●</span> '
@@ -2188,6 +2865,15 @@ class MainWindow(QMainWindow):
     def _control(self, name: str, *args) -> None:
         """Has the POP 4 run one of its methods, between captures."""
         if self._pop4:
+            self.control_requested.emit(name, args)
+
+    def _pika_control(self, name: str, *args) -> None:
+        """Has the Pika run one of its illumination methods, between captures.
+
+        These are preview controls: what they change is what the depth camera is
+        shown. There is no scan for them to be part of, and the window keeps the
+        scan controls out of reach while a Pika is what is open."""
+        if self._pika:
             self.control_requested.emit(name, args)
 
     def _flash_lights(self) -> None:
@@ -2275,9 +2961,10 @@ class MainWindow(QMainWindow):
             self.scan_panel.set_mode(self._scan_mode)
             self.scan_panel.set_ready(True)
         if error:
-            print(f"POP 4 {name} failed: {error}", file=sys.stderr, flush=True)
-            self.viewport.show_toast(f"The POP 4 refused {name.replace('_', ' ')}: {error}",
-                                     6000)
+            scanner = "Pika" if self._pika else "POP 4"
+            print(f"{scanner} {name} failed: {error}", file=sys.stderr, flush=True)
+            self.viewport.show_toast(
+                f"The {scanner} refused {name.replace('_', ' ')}: {error}", 6000)
 
     def _stop_worker(self) -> None:
         # Runs on close and on quit: Qt aborts the app if a QThread is

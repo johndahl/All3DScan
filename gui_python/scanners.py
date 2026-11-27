@@ -29,6 +29,16 @@ DRIVABLE = {
     ("2207", "110c"): "Revopoint POP 4",
 }
 
+#: Scanners this app can open and watch but cannot take a scan from, by USB
+#: id, as (name, the key the device list uses for them). The Pika's depth
+#: camera streams infrared images through the engine now; nothing turns its
+#: laser lines into millimetres yet, so picking one shows the images and says
+#: that is all there is. It is listed here rather than under its USB id so
+#: that choosing it reaches the same code path "pop4" and "mock" do.
+PREVIEWABLE = {
+    ("2bc5", "0c0b"): ("Creality Pika", "pika"),
+}
+
 
 @dataclass(frozen=True)
 class Scanner:
@@ -49,10 +59,28 @@ class Scanner:
         return (self.vendor_id, self.product_id) in DRIVABLE
 
     @property
+    def previewable(self) -> bool:
+        """Whether the app can open this scanner's camera and watch it."""
+        return (self.vendor_id, self.product_id) in PREVIEWABLE
+
+    @property
+    def item_key(self) -> str:
+        """What the device list stores against this scanner's entry: its own
+        key for a scanner that can only be named, the preview key for one
+        whose camera the app can open."""
+        if self.previewable:
+            return PREVIEWABLE[(self.vendor_id, self.product_id)][1]
+        return self.key
+
+    @property
     def name(self) -> str:
         """What to call it in the scanner list."""
         if self.drivable:
             return f"{DRIVABLE[(self.vendor_id, self.product_id)]} (USB)"
+        if self.previewable:
+            # Says what picking it does, rather than only what it is: the
+            # camera comes up, the scan does not.
+            return f"{PREVIEWABLE[(self.vendor_id, self.product_id)][0]} (infrared preview)"
         # Name the model when devices.json knows it: "Creality Pika" reads far
         # better than "Creality 0c0b", and the id is still in why_not() for
         # anyone filing a hardware support issue.
@@ -63,6 +91,19 @@ class Scanner:
     def why_not(self) -> str:
         """What can be done with a scanner this cannot drive."""
         who = f"{self.model} ({self.key})" if self.model else f"{self.vendor} {self.key}"
+        if self.previewable:
+            return (
+                f"{who} is plugged in, and its infrared camera is openable: pick it "
+                f"from this list to see the images its depth camera sends and drive "
+                f"its projector.\n\n"
+                f"What does not work yet: nothing turns those images into "
+                f"millimetres, so there is no scan to take. The laser lines the "
+                f"camera's own depth comes from are not decoded here.\n\n"
+                f"What does work today: capture it with tools/pika_capture.py and "
+                f"reconstruct a recorded capture with File → Open Pika capture, or "
+                f"scan with the vendor's own software, export the result, and open "
+                f"it here with File → Open scan."
+            )
         return (
             f"{who} is plugged in, and All3DScan recognises it, but "
             f"nobody has worked out how to take a scan from this model on Linux yet — "
