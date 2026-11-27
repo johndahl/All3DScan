@@ -15,6 +15,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -7716,6 +7718,126 @@ class PikaBenchLineAxisTests(unittest.TestCase):
             saved = json.load(handle)
         self.assertEqual(saved["checks"], [])
         self.assertEqual(len(saved["warnings"]), 1)
+
+
+class TestPikaStereo(unittest.TestCase):
+    """Tests for tools/pika_stereo.py: rectification, disparity, triangulation."""
+
+    def setUp(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tools'))
+        import pika_stereo
+        self.stereo = pika_stereo
+
+    def _make_cal(self):
+        """A synthetic calibration matching the Pika's decoded values."""
+        return self.stereo.StereoCalibration(
+            fx_l=1498.9, fy_l=1498.9, cx_l=640.0, cy_l=480.0,
+            dist_l=[-0.28, 0.06, 0.0],
+            fx_r=1498.9, fy_r=1498.9, cx_r=640.0, cy_r=480.0,
+            dist_r=[-0.28, 0.06, 0.0],
+            R=[1, 0, 0, 0, 1, 0, 0, 0, 1],  # identity: cameras are level
+            T=[67.8, 0.0, 0.0],  # baseline along x
+            width=1280, height=960,
+        )
+
+    def test_baseline_is_translation_magnitude(self):
+        cal = self._make_cal()
+        self.assertAlmostEqual(cal.baseline_mm, 67.8, places=3)
+
+    def test_rectify_rotations_identity_extrinsic(self):
+        """With R=I and T along x, rectification should be near-identity."""
+        R1, R2 = self.stereo.stereo_rectify_rotations(
+            np.eye(3), np.array([67.8, 0.0, 0.0]))
+        # R1 and R2 should be close to identity (cameras already rectified)
+        self.assertTrue(np.allclose(R1, np.eye(3), atol=1e-6))
+        self.assertTrue(np.allclose(R2, np.eye(3), atol=1e-6))
+
+    def test_rectify_rotations_orthonormal(self):
+        """R1 and R2 must be proper rotations (det=+1, orthonormal)."""
+        R = np.array([[0.9999, -0.01, 0.005],
+                      [0.01, 0.9999, -0.002],
+                      [-0.005, 0.002, 0.9999]])
+        T = np.array([67.8, 0.1, -0.05])
+        R1, R2 = self.stereo.stereo_rectify_rotations(R, T)
+        for Rr in (R1, R2):
+            self.assertTrue(np.allclose(Rr @ Rr.T, np.eye(3), atol=1e-9))
+            self.assertAlmostEqual(np.linalg.det(Rr), 1.0, places=9)
+
+    def test_rectify_map_shape_and_range(self):
+        """Rectification maps have the right shape and stay near the image."""
+        cal = self._make_cal()
+        K = np.array([[cal.fx_l, 0, cal.cx_l],
+                      [0, cal.fy_l, cal.cy_l],
+                      [0, 0, 1]])
+        R1, _ = self.stereo.stereo_rectify_rotations(cal.R, cal.T)
+        P = np.zeros((3, 4))
+        P[0, 0] = cal.fx_l
+        P[1, 1] = cal.fy_l
+        P[0, 2] = cal.cx_l
+        P[1, 2] = cal.cy_l
+        mx, my = self.stereo.build_rectify_map(K, cal.dist_l, R1, P, 1280, 960)
+        self.assertEqual(mx.shape, (960, 1280))
+        self.assertEqual(my.shape, (960, 1280))
+        # Center pixel should map near center (small distortion)
+        self.assertAlmostEqual(mx[480, 640], 640.0, delta=5.0)
+        self.assertAlmostEqual(my[480, 640], 480.0, delta=5.0)
+
+    def test_triangulate_known_depth(self):
+        """A plane at 400mm should triangulate to 400mm."""
+        cal = self._make_cal()
+        fx = (cal.fx_l + cal.fx_r) / 2.0
+        B = cal.baseline_mm
+        # disparity for 400mm: d = fx * B / Z
+        expected_d = fx * B / 400.0
+        disp = np.full((960, 1280), expected_d, dtype=np.float32)
+        depth, xyz = self.stereo.triangulate(disp, cal)
+        valid = np.isfinite(depth)
+        self.assertTrue(valid.all())
+        self.assertAlmostEqual(depth[480, 640], 400.0, delta=0.1)
+        # Center pixel: X and Y should be near 0
+        self.assertAlmostEqual(xyz[480, 640, 0], 0.0, delta=0.1)
+        self.assertAlmostEqual(xyz[480, 640, 1], 0.0, delta=0.1)
+
+    def test_triangulate_off_center(self):
+        """A point at (u=740, v=480) at 400mm has X = (740-640)*400/fx."""
+        cal = self._make_cal()
+        fx = (cal.fx_l + cal.fx_r) / 2.0
+        B = cal.baseline_mm
+        expected_d = fx * B / 400.0
+        disp = np.full((960, 1280), expected_d, dtype=np.float32)
+        depth, xyz = self.stereo.triangulate(disp, cal)
+        expected_x = (740 - 640) * 400.0 / fx
+        self.assertAlmostEqual(xyz[480, 740, 0], expected_x, delta=0.01)
+
+    def test_blank_images_no_valid_disparity(self):
+        """Uniform images should produce no valid matches (no texture)."""
+        left = np.full((96, 128), 128, dtype=np.uint8)
+        right = np.full((96, 128), 128, dtype=np.uint8)
+        disp, conf = self.stereo.compute_disparity(
+            left, right, min_disparity=1, max_disparity=20, window_size=5)
+        # All SADs are equal, so best_d is arbitrary but LR consistency
+        # should reject most. At minimum, confidence should not be all-2.
+        self.assertLess(conf.max(), 2)
+
+    def test_calibration_round_trip(self):
+        """to_dict/from_dict preserves all values."""
+        cal = self._make_cal()
+        d = cal.to_dict()
+        cal2 = self.stereo.StereoCalibration.from_dict(d)
+        self.assertAlmostEqual(cal2.fx_l, cal.fx_l, places=6)
+        self.assertAlmostEqual(cal2.baseline_mm, cal.baseline_mm, places=6)
+        self.assertTrue(np.allclose(cal2.R, cal.R))
+        self.assertTrue(np.allclose(cal2.T, cal.T))
+
+    def test_rectify_pair_produces_images(self):
+        """rectify_pair returns images of the correct shape."""
+        cal = self._make_cal()
+        left = np.random.randint(0, 256, (960, 1280), dtype=np.uint8)
+        right = np.random.randint(0, 256, (960, 1280), dtype=np.uint8)
+        result = self.stereo.rectify_pair(left, right, cal)
+        self.assertEqual(result['left_rect'].shape, (960, 1280))
+        self.assertEqual(result['right_rect'].shape, (960, 1280))
+        self.assertEqual(result['left_rect'].dtype, np.uint8)
 
 
 if __name__ == "__main__":
