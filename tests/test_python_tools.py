@@ -7993,6 +7993,45 @@ class TestPikaStereo(unittest.TestCase):
         self.assertAlmostEqual(median_depth, target_depth, delta=target_depth * 0.1,
                                msg=f"Median depth {median_depth} != expected {target_depth}")
 
+    def test_save_depth_png(self):
+        """save_depth_png writes a valid 16-bit PNG."""
+        import tempfile
+        depth = np.full((10, 10), 500.0, dtype=np.float32)
+        depth[0, 0] = np.nan  # invalid pixel
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
+            path = f.name
+        try:
+            self.stereo.save_depth_png(depth, path, zmin=400, zmax=600)
+            # Verify it's a valid PNG
+            from PIL import Image
+            img = Image.open(path)
+            self.assertEqual(img.size, (10, 10))
+            arr = np.array(img)
+            self.assertEqual(arr.dtype, np.uint16)
+            self.assertEqual(arr[0, 0], 0)  # invalid -> 0
+            self.assertGreater(arr[5, 5], 0)  # valid -> nonzero
+        finally:
+            os.unlink(path)
+
+    def test_save_point_cloud_ply(self):
+        """save_point_cloud_ply writes a valid PLY with correct vertex count."""
+        import tempfile
+        xyz = np.zeros((5, 5, 3), dtype=np.float32)
+        xyz[:, :, 2] = 500.0  # all at z=500
+        xyz[0, 0] = [np.nan, np.nan, np.nan]  # invalid
+        xyz[1, 1] = [0, 0, 0]  # zero -> filtered
+        with tempfile.NamedTemporaryFile(suffix='.ply', delete=False, mode='w') as f:
+            path = f.name
+        try:
+            n = self.stereo.save_point_cloud_ply(xyz, path)
+            self.assertEqual(n, 23)  # 25 - 1 NaN - 1 zero
+            with open(path) as f:
+                lines = f.readlines()
+            self.assertIn('ply', lines[0])
+            self.assertIn('element vertex 23', ''.join(lines))
+        finally:
+            os.unlink(path)
+
 
 if __name__ == "__main__":
     unittest.main()

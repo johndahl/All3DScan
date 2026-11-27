@@ -560,6 +560,92 @@ def calibration_from_param_store(pages):
 
 
 # ---------------------------------------------------------------------------
+# Output: depth visualization and point cloud export
+# ---------------------------------------------------------------------------
+
+def save_depth_png(depth, path, zmin=None, zmax=None):
+    """Save a depth map as a 16-bit grayscale PNG (0=invalid, larger=closer).
+
+    Args:
+        depth: float32 (H, W) depth in mm, NaN where invalid
+        path: output file path (.png)
+        zmin, zmax: depth range to map (auto-detected if None)
+    """
+    from PIL import Image
+
+    valid = np.isfinite(depth)
+    if zmin is None:
+        zmin = float(np.nanmin(depth)) if valid.any() else 0.0
+    if zmax is None:
+        zmax = float(np.nanmax(depth)) if valid.any() else 1.0
+
+    # Map depth to 16-bit: closer = brighter
+    normalized = np.zeros_like(depth, dtype=np.float64)
+    if zmax > zmin:
+        normalized[valid] = (zmax - depth[valid]) / (zmax - zmin)
+    img_16 = (normalized * 65535).astype(np.uint16)
+
+    img = Image.fromarray(img_16)
+    img.save(path)
+    return path
+
+
+def save_point_cloud_ply(xyz, path, colors=None, confidence=None):
+    """Export a point cloud as ASCII PLY.
+
+    Args:
+        xyz: float32 (H, W, 3) or (N, 3) points in mm
+        path: output file path (.ply)
+        colors: optional uint8 (H, W, 3) or (N, 3) RGB
+        confidence: optional (H, W) or (N,) - only points with conf > 0 are written
+    """
+    xyz = np.asarray(xyz)
+    if xyz.ndim == 3 and xyz.shape[2] == 3:
+        xyz = xyz.reshape(-1, 3)
+
+    # Filter invalid points
+    valid = np.all(np.isfinite(xyz), axis=1) & (np.abs(xyz).sum(axis=1) > 0)
+    if confidence is not None:
+        conf = np.asarray(confidence)
+        if conf.ndim == 3 and conf.shape[2] == 3:
+            conf = conf.reshape(-1, 3)
+        if conf.ndim == 2:
+            conf = conf.reshape(-1)
+        valid &= (conf > 0)
+
+    pts = xyz[valid]
+    n = len(pts)
+
+    has_colors = colors is not None
+    if has_colors:
+        colors = np.asarray(colors)
+        if colors.ndim == 3 and colors.shape[2] == 3:
+            colors = colors.reshape(-1, 3)
+        colors = colors[valid]
+
+    with open(path, 'w') as f:
+        f.write('ply\n')
+        f.write('format ascii 1.0\n')
+        f.write(f'element vertex {n}\n')
+        f.write('property float x\n')
+        f.write('property float y\n')
+        f.write('property float z\n')
+        if has_colors:
+            f.write('property uchar red\n')
+            f.write('property uchar green\n')
+            f.write('property uchar blue\n')
+        f.write('end_header\n')
+        for i in range(n):
+            if has_colors:
+                f.write(f'{pts[i,0]:.3f} {pts[i,1]:.3f} {pts[i,2]:.3f} '
+                        f'{colors[i,0]} {colors[i,1]} {colors[i,2]}\n')
+            else:
+                f.write(f'{pts[i,0]:.3f} {pts[i,1]:.3f} {pts[i,2]:.3f}\n')
+
+    return n
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
