@@ -2664,3 +2664,44 @@ applicable to the Pika laser path. No code changed this round; live dumps are in
 /tmp/cal_live and /tmp/store_live (scratch, not committed).
 
 
+## Persistent on-device calibration - confirmed (2026-11-27)
+
+The user reports Creality Scan runs **no inline calibration on PC**: it reads a
+calibration that was written once by the iPhone calibration app and persists on the
+scanner. That matches the architecture and is now confirmed read-only:
+
+- `tools/pika_calibration.py` reads the calibration over the XU structure-list
+  protocol (opcodes 29/30/31). A fresh snapshot taken today (`/tmp/cal_now`) is
+  **byte-identical** to the saved `calibration/20261121-222346` for 4026/4027/4034/4024
+  (`cmp` IDENTICAL on all four). The calibration is persistent and stable on-device;
+  it is not regenerated per host.
+- **4027 `OB_RAW_DATA_ALIGN_CALIB_PARAM` (152 B)** is the IR<->RGB calibration:
+  IR intrinsics `fx=fy=1497.51, cx=518.16, cy=487.49` (1280x960); RGB intrinsics
+  `fx=1485.05, fy=1485.62, cx=639.39, cy=479.35`; and a transform
+  `trans_mm=[-19.32, 0.11, -1.66]` (the ~19.3 mm IR<->RGB baseline) with a near-identity
+  rotation. This is the calibration the laser path's lateral geometry rests on.
+- **4026 `OB_RAW_DATA_DEPTH_CALIB_PARAM` (28 B)** is a disparity->depth model:
+  `baseline_mm=-67.91, focal_pix=1497.51, disp_offset=250, z0=0`. The tool itself
+  flags that `z0=0` means the SDK's `zpd=z0` equation carries no absolute scale, and
+  the baseline sign convention is unestablished - so 4026 is **not a working standalone
+  depth equation**, it is the speckle-mode operating parameters.
+- **IR-IR rectification is NOT exposed via structure reads.** On the live device
+  `4037 DE_IR_RECTIFY_PARAMS` and `4045-4047 DUAL_CAMERA_PARAMS_0..2` all return
+  `INVALID_REQUEST`. So there is no IR-IR stereo calibration in the readable
+  structure properties.
+- The only remaining place an IR-IR / second-IR calibration could live is the
+  **opcode-25 parameter store** (the laser-mode blob, `tools/pika_param_store.py`),
+  which carries the name `XIR_R` (page 0x2b00 +0x1ad). But that store's payload is
+  **encoded/compressed** - the bytes around `XIR_R` do not decode as float32 - so it
+  is not trivially readable. Decoding it is the open question, not a solved baseline.
+
+**Correction to the prior round:** the earlier "IR-IR disparity 50-130 px, two depth
+planes" claim is withdrawn (see the corrected bullet above) - it was a median over all
+candidate line pairs with no real correspondence. No IR-IR baseline in mm has been
+measured. The device's own calibration (4027) describes IR<->RGB, and the laser depth
+path uses laser-plane triangulation, not IR-IR stereo.
+
+Scratch this round (not committed): `/tmp/cal_now`, `/tmp/cal_ext`, `/tmp/store`,
+`/tmp/xir.py`, `/tmp/xir2.py`. No device state changed (all reads read-only).
+
+
