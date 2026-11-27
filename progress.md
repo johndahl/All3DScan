@@ -2563,18 +2563,30 @@ What the calibration actually describes:
   projector **pattern boundary** (seq13=X, seq14=Y) - it is the X-vs-Y pattern
   difference, not camera disparity.) To measure the IR-IR baseline cleanly, capture
   with a **near textured target** so the lines show clear per-line disparity.
-- **Near-target capture confirms a real, depth-dependent IR-IR baseline.** Captured
-  `/tmp/pika_near` (`--camera de --frames 40 --lit line-mode-0 --exposure 2000`) with
-  a hand held ~150-250 mm in front. Matching each laser line's x-position between the
-  two buffers of a period (slot 3084 vs 3340, same projector sub-pattern) gives
-  **large offsets that vary with image row (depth)**, e.g. seq14/15: ~53 px at rows
-  300-360, ~114 px at rows 450-510, ~51 px at rows 600-660; seq20/21, 26/27, 32/33
-  reproduce the same row-dependent pattern. A co-located sensor pair would give a
-  constant ~0 offset; instead the disparity is tens-to-~130 px and changes with depth
-  (the hand presents two depth planes -> two offset clusters ~20 px and ~115 px).
-  So the two IR cameras have a **genuine, usable baseline**. A precise baseline in mm
-  needs the IR intrinsics + rectification (not yet calibrated); the px disparity is
-  confirmed. Scripts: `/tmp/near.py`, `/tmp/lines_match.py`.
+- **Near-target capture: two viewpoints confirmed, but the baseline was NOT
+  measured.** Captured `/tmp/pika_near` (`--camera de --frames 40 --lit line-mode-0
+  --exposure 2000`) with a hand ~150-250 mm in front. A first pass (`/tmp/lines_match.py`)
+  reported per-line x-offsets of ~50-130 px varying with row, but that method took the
+  median over **all candidate line pairs within +-160 px without establishing actual
+  correspondence**, so those numbers (and the "two depth planes / clusters ~20 and ~115
+  px" reading) are **withdrawn - not a valid baseline measurement**. What the capture
+  does support is only the qualitative fact already shown by occlusion + finger
+  parallax: the two buffers are two distinct viewpoints. A real IR-IR baseline number
+  still needs proper line correspondence + rectification. Scripts `/tmp/near.py`,
+  `/tmp/lines_match.py` are diagnostic only.
+- **The device's own calibration points to IR<->RGB, not IR-IR, as the depth pair.**
+  The persistent on-device calibration (read read-only by `tools/pika_calibration.py`)
+  is what Creality Scan uses; the user confirmed calibrating with an iPhone persisted
+  and worked on PC, so it is stored on the scanner, not regenerated per host. The
+  saved `calibration/20261121-222346` shows: **4027** = IR intrinsics (fx=fy=1497.5,
+  cx=518.2, cy=487.5) + RGB intrinsics (fx=1485.1, fy=1485.6, cx=639.4, cy=479.4) + a
+  transform `trans_mm=[-19.32,0.11,-1.66]` (the ~19.3 mm IR<->RGB baseline); **4026** =
+  a depth model (`baseline_mm=-67.9`, `focal_pix=1497.5`, `disp_offset=250`). The
+  stereo-shaped IR-IR properties (**4037 `DE_IR_RECTIFY_PARAMS`**, **4045-4047
+  `DUAL_CAMERA_PARAMS`**) return `INVALID_REQUEST` on this firmware, so no IR-IR
+  rectification is exposed there. The unresolved **`XIR_R`** name in the opcode-25
+  parameter store is the one place an IR-IR (or second-IR) calibration could still
+  live and is the next thing to decode.
 
 Conclusion (corrected by the lens-occlusion + finger-parallax tests): **the Pika has
 two physical IR imagers (De stream slots 3340 = left, 3084 = right) plus one RGB
