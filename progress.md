@@ -2536,30 +2536,37 @@ What the calibration actually describes:
   cx/cy and RGB cx/cy are **absent**, the IR->RGB tz is **absent**; only the IR fx
   and RGB fx/fy echo inside config records. No clean intrinsic quadruple and no
   baseline hide in the store.
-- The De stream's **two buffers per period** are *not* two viewpoints. A live
-  `line-mode-0` capture in **Laser Lines Scan** mode (192=0, gate 3=1, exposure
-  2000) put real laser lines on the sensor (max 255, ~3600 bright px/frame at
-  threshold 80). The projector emits a **sequence of line patterns**, and the two
-  buffers of each period are **two consecutive frames of that sequence** - never
-  one pattern shifted by a disparity. Two repeat runs showed this two ways:
-  run 1 alternated two *different lit* patterns (X = lines at columns 220-726,
-  ~26 lines; Y = lines at 473-982, ~22 lines - disjoint sets, not a rigid shift);
-  run 2 alternated pattern X (lit) with a *dark* buffer (max 18, ambient). Pattern
-  X was identical across both runs. Two IR imagers on one static projector would
-  show the *same* line set shifted by a disparity; instead the buffers carry
-  different patterns or lit/dark, which only **one projector cycling states in
-  front of one IR sensor** explains - structured-light coding, exactly the
-  per-stripe model in `tools/pika_depth.py`. A projector-off run was inconclusive
-  only because the desk scene is IR-black (exposure 3000 still mean 16, max 20).
+- The De stream's **two buffers per period ARE two physical IR sensors** (this
+  corrects an earlier "one sensor" reading, which was wrong). The decisive test
+  was a **lens-occlusion** run: with the unit in **Laser Lines Scan** mode
+  (`--mode laser --lit line-mode-0 --exposure 2000`) the user covered the **left**
+  IR camera. Tagging every buffer by its metadata slot field (field[1] = 3340 vs
+  3084) and measuring brightness:
+    * uncovered run: slot 3340 = 15 lit / 0 dark, slot 3084 = 15 lit / 0 dark.
+    * covered run (left occluded): slot **3340 = 4 lit / 11 dark**, slot
+      **3084 = 12 lit / 3 dark**.
+  Covering one camera drove one slot dark while the other stayed lit -> two
+  separate IR imagers (left = slot 3340, right = slot 3084). The "two exposures
+  of one sensor" alternative is ruled out because lit/dark is **independent of the
+  exposure field** (field[2] cycles high/low every frame; high-exposure frames go
+  dark and low-exposure frames stay lit), so the darkening is spatial, not HDR.
+- **But the two IR sensors do NOT form a disparity-producing stereo pair in this
+  capture.** On matched same-pattern pairs (both buffers showing the same projected
+  line pattern X), the two slots cross-correlate at **lag = 0 px** (peak ~9900) -
+  the lines land at the *identical* x-columns in both sensors. A baseline-separated
+  stereo pair would show a disparity (IR<->RGB shows ~115 px at 250 mm); zero
+  disparity means the two IR sensors view the projected pattern from essentially
+  the same viewpoint (co-located optics, or the line pattern at optical infinity).
+  So two IR sensors exist, but **IR-IR stereo depth is not demonstrated** by them.
 
-Conclusion (corrected, then resolved by the laser-lines capture): **the Pika has
-one IR imager and one RGB imager - two physical cameras - and their stereo pair
-(IR<->RGB) is fully readable in 4027.** The De stream's two buffers per period are
-**two consecutive frames of one projector's pattern sequence seen by one IR
-sensor**, not two IR viewpoints: with the laser lines on they carry different
-patterns (or lit/dark), never one pattern at two disparities, which only one
-projector + one sensor explains. So there is **no IR-IR stereo**; the device's
-real stereo pair is **IR + RGB**. The decisive evidence:
+Conclusion (corrected by the lens-occlusion test): **the Pika has two physical IR
+imagers (De stream slots 3340 = left, 3084 = right) plus one RGB imager.** Covering
+the left IR camera darkened slot 3340 while slot 3084 stayed lit, so there really
+are two IR sensors - an earlier "one IR sensor" reading was wrong. **However the two
+IR sensors show zero mutual disparity on the projected line pattern (xcorr lag 0),
+so they are not a baseline-separated stereo pair in this capture; IR-IR stereo depth
+is not demonstrated by them.** The stereo pair that *is* fully calibrated and usable
+is **IR<->RGB** (4027, 19.3 mm baseline). The decisive evidence:
 
 - The device enumerates as exactly **two UVC functions** - "Creality Pika De"
   (the infrared camera, GREY/MJPG 1280x960) and "Creality Pika RG" (the colour
