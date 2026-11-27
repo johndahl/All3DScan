@@ -45,8 +45,7 @@ impl Pose {
             }
         }
         for r in 0..3 {
-            out[r * 4 + 3] =
-                -(out[r * 4] * m[3] + out[r * 4 + 1] * m[7] + out[r * 4 + 2] * m[11]);
+            out[r * 4 + 3] = -(out[r * 4] * m[3] + out[r * 4 + 1] * m[7] + out[r * 4 + 2] * m[11]);
         }
         out[15] = 1.0;
         Pose { m: out }
@@ -254,22 +253,24 @@ pub fn apply_loop_closures(
 
             let span = (hi - lo) as f64;
             let w = c.weight.clamp(0.0, 1.0);
-            for i in lo..=hi {
+            for (offset, pose) in poses[lo..=hi].iter_mut().enumerate() {
                 // Poses early in the loop have accumulated little of the
                 // error, so they take little of the correction.
                 let frac = if span > 0.0 {
-                    (i - lo) as f64 / span
+                    offset as f64 / span
                 } else {
                     1.0
                 };
                 let part = correction.scaled(frac * w);
-                poses[i] = part.mul(&poses[i]).orthonormalized();
+                let updated = part.mul(pose).orthonormalized();
+                *pose = updated;
             }
             // Everything recorded after the loop rides along with its end, so
             // the chain past the loop stays rigid relative to it.
             let tail = correction.scaled(w);
-            for i in (hi + 1)..poses.len() {
-                poses[i] = tail.mul(&poses[i]).orthonormalized();
+            for pose in poses.iter_mut().skip(hi + 1) {
+                let updated = tail.mul(pose).orthonormalized();
+                *pose = updated;
             }
             report.closures_applied += 1;
         }
@@ -293,10 +294,22 @@ mod tests {
         let a = deg.to_radians();
         Pose {
             m: [
-                a.cos(), -a.sin(), 0.0, tx, //
-                a.sin(), a.cos(), 0.0, ty, //
-                0.0, 0.0, 1.0, tz, //
-                0.0, 0.0, 0.0, 1.0,
+                a.cos(),
+                -a.sin(),
+                0.0,
+                tx, //
+                a.sin(),
+                a.cos(),
+                0.0,
+                ty, //
+                0.0,
+                0.0,
+                1.0,
+                tz, //
+                0.0,
+                0.0,
+                0.0,
+                1.0,
             ],
         }
     }
@@ -384,14 +397,31 @@ mod tests {
     #[test]
     fn a_weak_closure_is_applied_gently() {
         let n = 10;
-        let mut strong: Vec<Pose> = (0..n).map(|i| yaw_translate(0.0, i as f64 * 0.01, 0.0, 0.0)).collect();
+        let mut strong: Vec<Pose> = (0..n)
+            .map(|i| yaw_translate(0.0, i as f64 * 0.01, 0.0, 0.0))
+            .collect();
         let mut weak = strong.clone();
         let relative = yaw_translate(0.0, 0.05, 0.0, 0.0); // says the end is nearer
-        let base = LoopClosure { from: 0, to: n - 1, relative, weight: 1.0 };
+        let base = LoopClosure {
+            from: 0,
+            to: n - 1,
+            relative,
+            weight: 1.0,
+        };
         apply_loop_closures(&mut strong, &[base], 1);
-        apply_loop_closures(&mut weak, &[LoopClosure { weight: 0.25, ..base }], 1);
-        let moved = |a: &[Pose], b: &[Pose]| (a[n - 1].translation()[0] - b[n - 1].translation()[0]).abs();
-        let original: Vec<Pose> = (0..n).map(|i| yaw_translate(0.0, i as f64 * 0.01, 0.0, 0.0)).collect();
+        apply_loop_closures(
+            &mut weak,
+            &[LoopClosure {
+                weight: 0.25,
+                ..base
+            }],
+            1,
+        );
+        let moved =
+            |a: &[Pose], b: &[Pose]| (a[n - 1].translation()[0] - b[n - 1].translation()[0]).abs();
+        let original: Vec<Pose> = (0..n)
+            .map(|i| yaw_translate(0.0, i as f64 * 0.01, 0.0, 0.0))
+            .collect();
         assert!(moved(&strong, &original) > moved(&weak, &original));
     }
 
@@ -407,7 +437,12 @@ mod tests {
     #[test]
     fn out_of_range_closures_are_ignored() {
         let mut poses = vec![Pose::IDENTITY; 3];
-        let bad = LoopClosure { from: 0, to: 99, relative: Pose::IDENTITY, weight: 1.0 };
+        let bad = LoopClosure {
+            from: 0,
+            to: 99,
+            relative: Pose::IDENTITY,
+            weight: 1.0,
+        };
         let report = apply_loop_closures(&mut poses, &[bad], 1);
         assert_eq!(report.closures_applied, 0);
     }

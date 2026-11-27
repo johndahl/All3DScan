@@ -31,7 +31,11 @@ pub fn export_ply_ascii(points: &[Point3D], path: &str) -> Result<(), std::io::E
     writeln!(writer, "end_header")?;
 
     for p in points {
-        writeln!(writer, "{:.4} {:.4} {:.4} {} {} {}", p.x, p.y, p.z, p.r, p.g, p.b)?;
+        writeln!(
+            writer,
+            "{:.4} {:.4} {:.4} {} {} {}",
+            p.x, p.y, p.z, p.r, p.g, p.b
+        )?;
     }
 
     writer.flush()?;
@@ -46,8 +50,22 @@ mod tests {
     #[test]
     fn test_ply_export() {
         let points = vec![
-            Point3D { x: 1.0, y: 2.0, z: 3.0, r: 255, g: 0, b: 0 },
-            Point3D { x: 4.0, y: 5.0, z: 6.0, r: 0, g: 255, b: 0 },
+            Point3D {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+                r: 255,
+                g: 0,
+                b: 0,
+            },
+            Point3D {
+                x: 4.0,
+                y: 5.0,
+                z: 6.0,
+                r: 0,
+                g: 255,
+                b: 0,
+            },
         ];
         let test_path = "/tmp/test_rust_export.ply";
         let res = export_ply_ascii(&points, test_path);

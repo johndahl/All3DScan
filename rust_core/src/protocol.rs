@@ -103,11 +103,13 @@ mod tests {
 
     #[test]
     fn test_cs7_payload() {
-        let mut ctrl = Pop4Controls::default();
-        ctrl.exposure = 3000;
-        ctrl.illumination_power = 130;
-        ctrl.mode = ScanMode::BlueLaserCross;
-        ctrl.laser_power = 255;
+        let ctrl = Pop4Controls {
+            exposure: 3000,
+            illumination_power: 130,
+            laser_power: 255,
+            mode: ScanMode::BlueLaserCross,
+            ..Default::default()
+        };
 
         let payload = build_cs7_payload(&ctrl);
         assert_eq!(payload[0], 0x07);

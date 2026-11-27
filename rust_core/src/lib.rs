@@ -1,7 +1,7 @@
 pub mod ar;
-pub mod posegraph;
 pub mod decoder;
 pub mod exporter;
+pub mod posegraph;
 pub mod protocol;
 
 use std::ffi::CStr;
@@ -15,8 +15,13 @@ pub extern "C" fn rust_core_version() -> *const c_char {
 }
 
 /// C FFI interface function to build CS10 projector arming payload
+///
+/// # Safety
+///
+/// `out_buffer` must either be null or point to at least 16 initialized,
+/// writable bytes with the alignment of `u8`.
 #[no_mangle]
-pub extern "C" fn rust_build_cs10_payload(emitters_on: bool, out_buffer: *mut u8) {
+pub unsafe extern "C" fn rust_build_cs10_payload(emitters_on: bool, out_buffer: *mut u8) {
     if out_buffer.is_null() {
         return;
     }
@@ -27,8 +32,14 @@ pub extern "C" fn rust_build_cs10_payload(emitters_on: bool, out_buffer: *mut u8
 }
 
 /// C FFI interface function to analyze raw depth frame
+///
+/// # Safety
+///
+/// `raw_data` must either be null or point to at least `data_len` initialized,
+/// readable bytes with the alignment of `u8`. The output pointers must either
+/// be null or point to writable values of their corresponding types.
 #[no_mangle]
-pub extern "C" fn rust_analyze_depth_frame(
+pub unsafe extern "C" fn rust_analyze_depth_frame(
     raw_data: *const u8,
     data_len: usize,
     depth_scale_mm: f32,
@@ -57,8 +68,14 @@ pub extern "C" fn rust_analyze_depth_frame(
 }
 
 /// C FFI interface function to export point cloud to ASCII PLY
+///
+/// # Safety
+///
+/// `points_ptr` must either be null or point to at least `points_len`
+/// initialized, readable `Point3D` values with the alignment of `Point3D`.
+/// `output_path` must either be null or point to a NUL-terminated C string.
 #[no_mangle]
-pub extern "C" fn rust_export_ply(
+pub unsafe extern "C" fn rust_export_ply(
     points_ptr: *const exporter::Point3D,
     points_len: usize,
     output_path: *const c_char,
@@ -75,8 +92,16 @@ pub extern "C" fn rust_export_ply(
 }
 
 /// C FFI interface function to project 3D points into 2D AR camera viewport overlay
+///
+/// # Safety
+///
+/// All non-null pointer arguments must point to initialized values of their
+/// corresponding types with the correct alignment. `points_ptr` must be valid
+/// for `points_len` reads, `intrinsics` must be valid for one read, and
+/// `out_2d_buffer` plus `out_written_count` must be valid for writes up to
+/// `buffer_capacity` projected points.
 #[no_mangle]
-pub extern "C" fn rust_project_ar_points(
+pub unsafe extern "C" fn rust_project_ar_points(
     points_ptr: *const ar::ArPoint3D,
     points_len: usize,
     intrinsics: *const ar::ArIntrinsics,
@@ -84,7 +109,11 @@ pub extern "C" fn rust_project_ar_points(
     buffer_capacity: usize,
     out_written_count: *mut usize,
 ) -> bool {
-    if points_ptr.is_null() || intrinsics.is_null() || out_2d_buffer.is_null() || out_written_count.is_null() {
+    if points_ptr.is_null()
+        || intrinsics.is_null()
+        || out_2d_buffer.is_null()
+        || out_written_count.is_null()
+    {
         return false;
     }
     let points_slice = unsafe { std::slice::from_raw_parts(points_ptr, points_len) };

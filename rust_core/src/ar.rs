@@ -81,8 +81,22 @@ mod tests {
         };
 
         let pts = vec![
-            ArPoint3D { x: 0.0, y: 0.0, z: 1.0, r: 255, g: 0, b: 0 },
-            ArPoint3D { x: 0.1, y: 0.1, z: 1.0, r: 0, g: 255, b: 0 },
+            ArPoint3D {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+                r: 255,
+                g: 0,
+                b: 0,
+            },
+            ArPoint3D {
+                x: 0.1,
+                y: 0.1,
+                z: 1.0,
+                r: 0,
+                g: 255,
+                b: 0,
+            },
         ];
 
         let mut out = Vec::new();
