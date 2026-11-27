@@ -283,8 +283,18 @@ pub fn reconstruct(summary: &Value, calibration: &PikaDepthCalibration) -> Recon
                 .map(|id| format!("line-{}", id as i64))
         })
         .collect();
-    if traced != calibration.lines.keys().cloned().collect::<BTreeSet<_>>() {
-        problems.push(format!("this scene traced {} and the calibration was fitted on {}, which is not the same set of ranks", joined(&traced), joined(&calibration.lines.keys().cloned().collect())));
+    // A scene that sees only some of the calibration's lines - a card angled or
+    // partly out of frame - is accepted: the lines it sees are reconstructed and
+    // the rest are absent. Only a traced line the calibration has no fit for is
+    // refused. A dropped line that shifted every rank after it is caught by the
+    // geometry, not here: a position read through the wrong line's fit inverts
+    // outside the supported range and comes back rejected, not as a wrong point.
+    let unfitted: BTreeSet<String> = traced
+        .into_iter()
+        .filter(|name| !calibration.lines.contains_key(name))
+        .collect();
+    if !unfitted.is_empty() {
+        problems.push(format!("this scene traced {}, which the calibration has no fit for (it was fitted on {})", joined(&unfitted), joined(&calibration.lines.keys().cloned().collect())));
     }
 
     if let Some(intrinsics) = &calibration.intrinsics {
@@ -716,17 +726,34 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_scene_whose_line_ranks_have_moved() {
+    fn refuses_a_scene_that_traced_an_unfitted_line() {
         let calibration =
             load_calibration("../captures/m4/depth_calibration_geometry.json").unwrap();
-        let summary: Value = serde_json::from_str(r#"{"recording":"x","width":1280,"height":960,"line_axis":"vertical","illumination":{"preset":"line-mode-0","as_read_back":{}},"tracks":[{"id":0,"rows":[[10,100]]}]}"#).unwrap();
+        let summary: Value = serde_json::from_str(r#"{"recording":"x","width":1280,"height":960,"line_axis":"vertical","illumination":{"preset":"line-mode-0","as_read_back":{}},"tracks":[{"id":99,"rows":[[10,100]]}]}"#).unwrap();
         let result = reconstruct(&summary, &calibration);
         assert_eq!(result.status, "refused");
         assert!(
             result
                 .problems
                 .iter()
-                .any(|problem| problem.contains("not the same set of ranks"))
+                .any(|problem| problem.contains("no fit for"))
+        );
+    }
+
+    #[test]
+    fn accepts_a_scene_that_traced_a_subset_of_the_lines() {
+        // Only two of the seven lines, both of them fitted: a card angled or
+        // partly out of frame shows fewer lines, and that is a smaller cloud,
+        // not a refusal. The rank guard must not fire on a subset.
+        let calibration =
+            load_calibration("../captures/m4/depth_calibration_geometry.json").unwrap();
+        let summary: Value = serde_json::from_str(r#"{"recording":"x","width":1280,"height":960,"line_axis":"vertical","illumination":{"preset":"line-mode-0","as_read_back":{}},"tracks":[{"id":0,"rows":[[10,100]]},{"id":1,"rows":[[10,100]]}]}"#).unwrap();
+        let result = reconstruct(&summary, &calibration);
+        assert!(
+            !result
+                .problems
+                .iter()
+                .any(|problem| problem.contains("no fit for"))
         );
     }
 

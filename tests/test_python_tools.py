@@ -6517,17 +6517,48 @@ class PikaDepthTests(unittest.TestCase):
         self.assertTrue(any("along and across are each other" in problem
                             for problem in result["problems"]))
 
-    def test_a_scene_that_traced_a_different_set_of_lines_is_refused(self):
-        # A line the calibration has no fit for has no depth to give, and a
-        # point cloud missing one of the lines is not the same measurement as
-        # one that has them all.
+    def test_a_scene_that_traced_a_subset_of_the_lines_still_reconstructs(self):
+        # A card angled or partly out of frame shows only some of the
+        # calibration's lines. The lines it does show are reconstructed and the
+        # rest are simply absent - a smaller cloud, not a refusal. The missing
+        # line is one the scene never saw, not a rank that moved.
         calibration = self.depth.build_calibration(self.sweep())
         result = self.depth.reconstruct(
             self.capture("flat-250mm", 250.0, lines=(0, 2)),
             calibration, distance_mm=250.0)
+        self.assertEqual(result["status"], "reconstructed")
+        self.assertEqual(set(point["identity"] for point in result["points"]),
+                         {"line-0", "line-2"})
+        for point in result["points"]:
+            self.assertAlmostEqual(point["depth_mm"], 250.0, places=3)
+
+    def test_a_scene_that_traced_an_unfitted_line_is_refused(self):
+        # A traced line the calibration never fitted has no depth to give, so
+        # the scene is not comparable to the calibration and is refused rather
+        # than reconstructed with a line that cannot be placed.
+        calibration = self.depth.build_calibration(self.sweep(lines=(0, 1)))
+        result = self.depth.reconstruct(
+            self.capture("flat-250mm", 250.0, lines=(0, 1, 2)),
+            calibration, distance_mm=250.0)
         self.assertEqual(result["status"], "refused")
-        self.assertTrue(any("not the same set of ranks" in problem
+        self.assertTrue(any("no fit for" in problem
                             for problem in result["problems"]))
+
+    def test_a_scene_whose_ranks_are_shifted_by_a_dropped_line_reconstructs_nothing(self):
+        # The hazard accepting a subset must not open: a line drops out and every
+        # rank after it moves up, so rank-N names a different physical line. The
+        # guard lets the subset through, but the geometry refuses it - each
+        # shifted position read through the wrong line's fit inverts to a depth
+        # outside the supported range, so the scene comes back with no points
+        # rather than a cloud of wrong ones.
+        calibration = self.depth.build_calibration(self.sweep())
+        result = self.depth.reconstruct(
+            self.dropped_capture("flat-250mm", 250.0, dropped=0),
+            calibration, distance_mm=250.0)
+        self.assertEqual(result["status"], "no-points")
+        self.assertEqual(result["points"], [])
+        self.assertEqual(result["counts"].get("out-of-range"),
+                         2 * len(self.ROWS))
 
     def test_a_holdout_within_the_tolerance_validates_the_calibration(self):
         # The holdout is a capture the fit was not shown, at a distance the sweep

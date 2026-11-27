@@ -2439,3 +2439,45 @@ old last-position join at max_jump 12) and `test_joining_follows_a_line_its_slop
 unchanged. The Rust engine consumes pre-computed summaries and does no tracing,
 so it is unaffected. Bench still required to confirm on a real angled target.
 
+
+## Live reconstruction: a subset of the lines now reconstructs (2026-11-27)
+
+The slant fix took an angled target from zero lines to five of seven, and the
+live preview began producing a cloud (604 points) - but the bench still refused
+some periods: "this scene traced line-0..line-4 and the calibration was fitted
+on line-0..line-6, which is not the same set of ranks." The rank guard in
+`reconstruct` demanded the traced set equal the calibration's exactly, so a
+period that saw only the leftmost lines was thrown away whole.
+
+The guard's fear is real: a traced identity is a rank across the frame, so when
+a line drops out every rank after it moves up and rank-N names a different
+physical line. But the guard was refusing the safe case (the rightmost lines
+fall off the edge or go dark, and the ranks that remain still name the right
+lines) along with the dangerous one.
+
+It is the geometry, not the guard, that makes the dangerous case safe. A position
+read through the wrong line's fit inverts to a depth far outside the supported
+range: a one-rank shift on the m4 calibration gives ~163 mm or ~550 mm against a
+supported 180-320 mm, so every shifted position comes back `out-of-range` or
+`behind-asymptote` and the scene reconstructs to no points rather than a cloud of
+wrong ones. Verified offline: a right-dropped subset reconstructs at the true
+distance; a left-dropped (rank-shifted) subset yields zero points, 78 of them
+out-of-range.
+
+So `reconstruct` now accepts a subset of the calibration's lines and refuses only
+a traced line the calibration has no fit for. Mirrored in the Rust engine. The
+fit-side guard (`build_calibration`, "not trace the same set of lines") is
+untouched - pooling captures that disagree on their lines into one calibration is
+still refused.
+
+Tests: `test_a_scene_that_traced_a_subset_of_the_lines_still_reconstructs`,
+`test_a_scene_that_traced_an_unfitted_line_is_refused`, and
+`test_a_scene_whose_ranks_are_shifted_by_a_dropped_line_reconstructs_nothing`
+(the safety case); on the Rust side `refuses_a_scene_that_traced_an_unfitted_line`
+and `accepts_a_scene_that_traced_a_subset_of_the_lines`. 362 tool tests + 26
+preview tests + the Rust replay parity test pass; the offline m4 cloud is
+byte-identical before and after (1568 points, sha256 6cf23d52...). Bench still
+required to confirm the angled target now traces cleanly without the rank
+refusal.
+
+

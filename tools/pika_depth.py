@@ -1008,13 +1008,23 @@ def reconstruct(summary, calibration, distance_mm=None):
                         'than the calibration (%s against %s)'
                         % (signature or 'unreadable',
                            calibration.get('settings_signature') or 'unreadable'))
-    traced = sorted('line-%s' % track.get('id')
-                    for track in summary.get('tracks') or [])
-    if traced != sorted(lines):
-        problems.append('this scene traced %s and the calibration was fitted '
-                        'on %s, which is not the same set of ranks'
-                        % (', '.join(traced) or 'nothing',
-                           ', '.join(sorted(lines))))
+    # A traced identity is a rank across the frame, so a scene that sees only
+    # some of the calibration's lines - a card angled or partly out of frame -
+    # is accepted: the lines it does see are reconstructed and the rest are
+    # simply absent, a smaller cloud rather than a refusal. What is refused is a
+    # traced line the calibration has no fit for, which has no depth to give.
+    # The hazard of a subset - a line dropping out and shifting every rank after
+    # it, so rank-N names a different physical line - is not caught here but by
+    # the geometry itself: a position read through the wrong line's fit inverts
+    # to a depth outside the supported range, so it comes back rejected rather
+    # than as a wrong point.
+    traced = sorted(set('line-%s' % track.get('id')
+                        for track in summary.get('tracks') or []))
+    unfitted = [name for name in traced if name not in lines]
+    if unfitted:
+        problems.append('this scene traced %s, which the calibration has no fit '
+                        'for (it was fitted on %s)'
+                        % (', '.join(unfitted), ', '.join(sorted(lines))))
     intrinsics = calibration.get('intrinsics')
     size = frame_size(summary)
     if intrinsics and size:
