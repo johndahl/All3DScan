@@ -7839,6 +7839,41 @@ class TestPikaStereo(unittest.TestCase):
         self.assertEqual(result['right_rect'].shape, (960, 1280))
         self.assertEqual(result['left_rect'].dtype, np.uint8)
 
+    def test_pattern_contribution(self):
+        """pattern_contribution isolates the projected pattern."""
+        lit = np.array([[100, 200], [50, 30]], dtype=np.uint8)
+        amb = np.array([[20, 20], [20, 20]], dtype=np.uint8)
+        result = self.stereo.pattern_contribution(lit, amb)
+        expected = np.array([[80, 180], [30, 10]], dtype=np.float32)
+        self.assertTrue(np.allclose(result, expected))
+
+    def test_disparity_range_for_depth(self):
+        """Disparity range matches Z = fx * B / d."""
+        cal = self._make_cal()
+        d_min, d_max = self.stereo.disparity_range_for_depth(200.0, 1000.0, cal)
+        fx = (cal.fx_l + cal.fx_r) / 2.0
+        B = cal.baseline_mm
+        self.assertAlmostEqual(d_max, fx * B / 200.0, places=2)
+        self.assertAlmostEqual(d_min, fx * B / 1000.0, places=2)
+        self.assertGreater(d_max, d_min)
+
+    def test_depth_from_known_disparity_clips(self):
+        """depth_from_known_disparity clips out-of-range depths."""
+        cal = self._make_cal()
+        # disparity that gives 50mm (too close) and 5000mm (too far)
+        fx = (cal.fx_l + cal.fx_r) / 2.0
+        B = cal.baseline_mm
+        disp_close = np.full((10, 10), fx * B / 50.0, dtype=np.float32)
+        depth, xyz, valid = self.stereo.depth_from_known_disparity(
+            disp_close, cal, zmin_mm=100.0, zmax_mm=2000.0)
+        self.assertFalse(valid.any())  # all too close
+
+        disp_ok = np.full((10, 10), fx * B / 400.0, dtype=np.float32)
+        depth, xyz, valid = self.stereo.depth_from_known_disparity(
+            disp_ok, cal, zmin_mm=100.0, zmax_mm=2000.0)
+        self.assertTrue(valid.all())
+        self.assertAlmostEqual(depth[5, 5], 400.0, delta=0.1)
+
 
 if __name__ == "__main__":
     unittest.main()

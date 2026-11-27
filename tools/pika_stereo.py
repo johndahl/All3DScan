@@ -472,6 +472,74 @@ def reconstruct(left, right, cal, min_disparity=0, max_disparity=128,
 
 
 # ---------------------------------------------------------------------------
+# Structured light triangulation (Pika's actual depth mechanism)
+# ---------------------------------------------------------------------------
+#
+# The Pika uses structured light: a projector (modelled as IR_R in the param
+# store) projects a known pattern, and the IR camera (IR_L) sees it deformed
+# by the scene. The triangulation formula is identical to stereo:
+#   Z = fx * B / d
+# where d is the horizontal shift of a pattern feature between the projector's
+# coordinate frame and the camera's. The 67.8 mm baseline is projector-to-camera.
+#
+# The pattern-lit frame shows the projected pattern on the scene; the ambient
+# frame shows the background without the pattern. Their difference isolates
+# the pattern contribution.
+
+def pattern_contribution(pattern_lit, ambient):
+    """Isolate the projected pattern by subtracting the ambient frame.
+
+    Both inputs are uint8 (H, W). Returns float32 in [-255, 255].
+    """
+    return pattern_lit.astype(np.float32) - ambient.astype(np.float32)
+
+
+def disparity_range_for_depth(zmin_mm, zmax_mm, cal):
+    """Compute the disparity range for a given depth range.
+
+    Returns (min_disparity, max_disparity) as floats.
+    """
+    fx = (cal.fx_l + cal.fx_r) / 2.0
+    B = cal.baseline_mm
+    d_max = fx * B / zmin_mm  # nearest -> largest disparity
+    d_min = fx * B / zmax_mm  # farthest -> smallest disparity
+    return d_min, d_max
+
+
+def triangulate_structured_light(disparity, cal):
+    """Triangulate from a structured-light disparity map.
+
+    Identical geometry to triangulate() but named for clarity. The disparity
+    here is the pattern-feature shift between projector and camera views.
+
+    Args:
+        disparity: float32 (H, W), subpixel pattern shift (NaN where invalid)
+        cal: StereoCalibration (IR_L = camera, IR_R = projector)
+
+    Returns:
+        depth: float32 (H, W), mm, NaN where invalid
+        xyz: float32 (H, W, 3), mm, NaN where invalid
+    """
+    return triangulate(disparity, cal)
+
+
+def depth_from_known_disparity(disparity, cal, zmin_mm=100.0, zmax_mm=2000.0):
+    """Validate and triangulate a pre-computed disparity map.
+
+    Clips to the valid depth range and returns depth + XYZ + validity mask.
+    """
+    depth, xyz = triangulate(disparity, cal)
+    # Clip to valid range
+    too_close = depth < zmin_mm
+    too_far = depth > zmax_mm
+    invalid = too_close | too_far | ~np.isfinite(depth)
+    depth[invalid] = np.nan
+    xyz[invalid] = np.nan
+    valid = ~invalid
+    return depth, xyz, valid
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
