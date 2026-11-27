@@ -3041,11 +3041,38 @@ the band-max profile cannot. Tests in PikaSceneTests: straight line at several
 angles localized to sub-pixel; a curved line detected along its whole length
 where the band-max profile finds nothing in the flat top.
 
+### Increment B (DONE): link ridges into curve fragments
+`link_ridges()` chains ridge points by growing from the strongest point outward,
+each next point the nearest unclaimed one within radius that continues the
+chain's running direction and whose tangent agrees. Direction-based growth (not
+nearest-neighbour) is what bridges speckle gaps; the tangent test refuses to turn
+onto a crossing line. Tests: one curve -> one chain; two parallel verticals and
+two horizontals -> two chains each (the band tracer cannot follow horizontals).
+
+### Increment C (DONE): trace_curves() emits tracks in trace_lines' form
+Ridge+chain counterpart of trace_lines returning the same track-dict shape, so a
+caller can A/B the two. Keeps a curve by arc length, not along-span. Width along
+the line's normal. Test: a quarter-circle line (vertical top, horizontal bottom)
+is covered 100% by trace_curves vs 74% by trace_lines.
+
+### REAL-DATA FINDING (curved capture /tmp/curved) — production NOT changed
+On the real curved capture the ridge detector is fine (strengths p50~12, plenty
+of points) but the lines are laser-speckle: the ridge is interrupted along each
+line, so chains fragment. Sweeping sigma/radius/align, the longest chain reaches
+a full line (~460px) only at sigma=2.0/radius=40 and only for ONE of the three
+lines; the others stay ~250-300px fragments. The band tracer wins on speckle
+because it aggregates (row-max over a band) and predicts across gaps. So
+trace_curves is an A/B alternative, NOT wired into summarize_patterns (that would
+regress). Signal in this capture is only rows 421-959 (lower half); the upper
+half has no projected signal at all.
+
 ### Next increments
-- B: link ridge points into ordered curve fragments (tangent continuity).
-- C: emit tracks in the existing track-dict format from curves; show a curved
-  line yields a track where trace_lines yields none.
-- D: multi-hypothesis identity decoding; remove trusted rank fallback.
-- E: calibration coverage + known-shape validation; Rust parity.
+- D: close the speckle gap — active-contour following (seed a chain, then
+  re-detect the ridge centre in a window along the predicted continuation) to
+  fill the gaps the per-pixel detector leaves; re-validate on /tmp/curved before
+  any production switch.
+- E: multi-hypothesis identity decoding; remove trusted rank fallback.
+- F: calibration coverage + known-shape validation; Rust parity.
+
 
 

@@ -1239,13 +1239,15 @@ def link_ridges(points, radius=RIDGE_LINK_RADIUS, min_align=RIDGE_LINK_ALIGN,
     """Chain ridge points into curve fragments that follow each line.
 
     Returns a list of curves, each a list of the point dicts ordered along the
-    line. Two points are joined when they sit within `radius` and their tangents
-    agree to within `min_align` (a cosine): distance alone would bridge the gap
-    between neighbouring parallel lines, and tangent alone would run a chain
-    across a crossing, so both are required. Each point keeps at most one link in
-    each direction along its own tangent, which is what turns a set of points into
-    chains rather than a blob, and chains shorter than `min_chain` are dropped as
-    speckle.
+    line. A chain is grown from its strongest point outward: at each step the
+    next point is the unclaimed one within `radius` that best continues the
+    chain's running direction and whose own tangent agrees with it (both to
+    within `min_align`, a cosine). Growing by *direction* rather than by mere
+    proximity is what bridges the gaps a speckle field leaves along a real line
+    - the ridge detector misses a row here and there, and a nearest-neighbour
+    link would stop at each such gap - while the tangent test still refuses to
+    turn a chain onto a line crossing it. Chains shorter than `min_chain` are
+    dropped as speckle.
 
     This is the step that lets a line that bends toward horizontal stay one line:
     the chain follows the tangent, so it keeps going where the line runs across
@@ -1257,61 +1259,60 @@ def link_ridges(points, radius=RIDGE_LINK_RADIUS, min_align=RIDGE_LINK_ALIGN,
     cols = np.array([point['col'] for point in points], dtype=float)
     txs = np.array([point['tx'] for point in points], dtype=float)
     tys = np.array([point['ty'] for point in points], dtype=float)
-    count = len(points)
-
-    adjacency = {index: set() for index in range(count)}
-    for index in range(count):
-        delta_row = rows - rows[index]
-        delta_col = cols - cols[index]
-        distance = np.hypot(delta_row, delta_col)
-        distance[index] = np.inf
-        within = distance <= radius
-        if not within.any():
-            continue
-        inverse = np.where(within, 1.0 / np.maximum(distance, 1e-9), 0.0)
-        unit_row = delta_row * inverse
-        unit_col = delta_col * inverse
-        # Signed alignment of the step to a neighbour with this point's tangent.
-        # The tangent (tx, ty) is stated in (column, row) order, so the column
-        # part of the step pairs with tx and the row part with ty.
-        signed = unit_col * txs[index] + unit_row * tys[index]
-        agree = np.abs(txs * txs[index] + tys * tys[index])
-        ok = within & (np.abs(signed) >= min_align) & (agree >= min_align)
-        for sign in (1.0, -1.0):
-            candidates = np.nonzero(ok & (np.sign(signed) == sign))[0]
-            if not len(candidates):
-                continue
-            nearest = int(candidates[int(np.argmin(distance[candidates]))])
-            adjacency[index].add(nearest)
-            adjacency[nearest].add(index)
-
+    strengths = np.array([point['strength'] for point in points], dtype=float)
+    claimed = np.zeros(len(points), dtype=bool)
     curves = []
-    claimed = set()
 
-    def walk(start):
-        chain = [start]
-        claimed.add(start)
-        current = start
-        while True:
-            nxt = [n for n in adjacency[current] if n not in claimed]
-            if not nxt:
-                break
-            # A clean chain leaves exactly one unclaimed neighbour; where a
-            # junction leaves more, take the nearest so the chain keeps running
-            # along the line rather than turning onto a crossing one.
-            current = min(nxt, key=lambda n: (rows[n] - rows[current]) ** 2
-                          + (cols[n] - cols[current]) ** 2)
-            claimed.add(current)
-            chain.append(current)
-        return chain
+    def extend(chain, back):
+        last = chain[-1] if back else chain[0]
+        prev = (chain[-2] if back else chain[1]) if len(chain) >= 2 else None
+        if prev is not None:
+            dir_r = rows[last] - rows[prev]
+            dir_c = cols[last] - cols[prev]
+        else:
+            dir_r, dir_c = tys[last], txs[last]
+        norm = math.hypot(dir_r, dir_c) or 1.0
+        dir_r /= norm
+        dir_c /= norm
+        distance = np.hypot(rows - rows[last], cols - cols[last])
+        candidates = np.nonzero((distance <= radius) & (~claimed))[0]
+        if not len(candidates):
+            return False
+        step_row = rows[candidates] - rows[last]
+        step_col = cols[candidates] - cols[last]
+        step_norm = np.maximum(np.hypot(step_row, step_col), 1e-9)
+        forward = ((step_row / step_norm) * dir_r
+                   + (step_col / step_norm) * dir_c)
+        tangent_agree = np.abs(txs[candidates] * dir_c + tys[candidates] * dir_r)
+        good = [int(c) for c, f, t in zip(candidates, forward, tangent_agree)
+                if f >= min_align and t >= min_align]
+        if not good:
+            return False
+        # The nearest candidate that continues the direction. The direction test
+        # is what refuses a crossing line or a parallel neighbour; taking the
+        # nearest that passes it keeps the chain from skipping the points between
+        # it and a far one, which would strand them as separate stubs.
+        nxt = min(good, key=lambda c: (rows[c] - rows[last]) ** 2
+                  + (cols[c] - cols[last]) ** 2)
+        claimed[nxt] = True
+        if back:
+            chain.append(nxt)
+        else:
+            chain.insert(0, nxt)
+        return True
 
-    # Endpoints first (degree <= 1) so a chain is walked end to end; a junction
-    # (degree > 1) is left to be reached from an endpoint or, failing that, from
-    # any unclaimed point.
-    for start in sorted(range(count), key=lambda i: len(adjacency[i])):
-        if start in claimed:
+    # Strongest first: a real line seeds before the speckle around it, and the
+    # speckle that is left over is too short to survive the chain floor.
+    for seed in np.argsort(-strengths):
+        seed = int(seed)
+        if claimed[seed]:
             continue
-        chain = walk(start)
+        claimed[seed] = True
+        chain = [seed]
+        while extend(chain, back=True):
+            pass
+        while extend(chain, back=False):
+            pass
         if len(chain) >= min_chain:
             curves.append([points[index] for index in chain])
     return curves
@@ -1352,7 +1353,8 @@ def _normal_width(work, point, min_signal):
 
 def trace_curves(values, min_signal=DEFAULT_MIN_SIGNAL, axis=None,
                  min_length=None, sigma=RIDGE_SIGMA, min_strength=None,
-                 row_step=TRACE_ROW_STEP):
+                 row_step=TRACE_ROW_STEP, link_radius=RIDGE_LINK_RADIUS,
+                 link_align=RIDGE_LINK_ALIGN):
     """Follow each line as a curve, returning tracks in `trace_lines`' form.
 
     The ridge-and-chain counterpart of `trace_lines`: it returns the same track
@@ -1366,6 +1368,14 @@ def trace_curves(values, min_signal=DEFAULT_MIN_SIGNAL, axis=None,
     because a curve that runs across the frame has little of the latter and is
     still a line. `rows` are the ridge points ordered along the curve, which is
     the (along, across) sample list a triangulation consumes.
+
+    `sigma` smooths before ridge detection and `link_radius` / `link_align`
+    tune the chaining. On clean synthetic curves the defaults follow a line
+    through any bend. On a real speckle capture the ridge is interrupted along
+    the line and the chain breaks at the gaps: measured on the curved target,
+    the chain reaches a full line only with a wide `link_radius` and only for
+    some lines, so this tracer is an A/B alternative to `trace_lines`, not yet a
+    replacement for it on speckle.
     """
     values = np.asarray(values, dtype=float)
     if axis is None:
@@ -1375,7 +1385,7 @@ def trace_curves(values, min_signal=DEFAULT_MIN_SIGNAL, axis=None,
     floor = (min_strength if min_strength is not None
              else max(RIDGE_MIN_STRENGTH, float(min_signal)))
     points = ridge_points(work, min_strength=floor, sigma=sigma)
-    curves = link_ridges(points)
+    curves = link_ridges(points, radius=link_radius, min_align=link_align)
     if min_length is None:
         min_length = max(8.0, 0.25 * extent)
 
