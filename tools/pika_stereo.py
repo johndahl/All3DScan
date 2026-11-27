@@ -673,8 +673,8 @@ def depth_from_pattern_reference(pattern_observed, reference, cal):
     Returns:
         depth: float32 (H, W) depth map in mm (NaN where no match)
     """
-    ref_cam = reference['camera_pixels']  # (N, 2)
-    ref_proj = reference['projector_pixels']  # (N, 2)
+    ref_cam = reference['camera_pixels']  # (N, 2) int32
+    ref_proj = reference['projector_pixels']  # (N, 2) float32
 
     # Find bright spots in the observed pattern
     bright_mask = pattern_observed > 50
@@ -688,47 +688,54 @@ def depth_from_pattern_reference(pattern_observed, reference, cal):
 
     fx_l = cal.fx_l
     B = cal.baseline_mm
-
-    # Grid-based spatial index for reference points
-    grid_size = 8
     fh, fw = pattern_observed.shape
-    grid = {}
-    for i in range(len(ref_cam)):
-        gy = int(ref_cam[i, 1]) // grid_size
-        gx = int(ref_cam[i, 0]) // grid_size
-        key = (gy, gx)
-        if key not in grid:
-            grid[key] = []
-        grid[key].append(i)
 
-    for idx in range(n_obs):
-        u, v = int(obs_u[idx]), int(obs_v[idx])
-        gy, gx = v // grid_size, u // grid_size
-        best_dist = float('inf')
-        best_i = -1
-        for dy in range(-1, 2):
-            for dx in range(-1, 2):
-                key = (gy + dy, gx + dx)
-                if key in grid:
-                    for i in grid[key]:
-                        d = (int(ref_cam[i, 0]) - u) ** 2 + (int(ref_cam[i, 1]) - v) ** 2
-                        if d < best_dist:
-                            best_dist = d
-                            best_i = i
+    # Build a 2D lookup table: for each pixel, store the index of the
+    # reference point at that pixel (or -1 if none).
+    lookup = np.full((fh, fw), -1, dtype=np.int32)
+    cy = ref_cam[:, 1]
+    cx = ref_cam[:, 0]
+    in_bounds = (cy >= 0) & (cy < fh) & (cx >= 0) & (cx < fw)
+    lookup[cy[in_bounds], cx[in_bounds]] = np.where(in_bounds)[0]
 
-        if best_i < 0 or best_dist > (grid_size * 2) ** 2:
-            continue
+    # Vectorized nearest-neighbor: check a 3x3 window around each observed
+    # point. For each offset, gather the reference index and compute distance.
+    best_dist_sq = np.full(n_obs, np.inf, dtype=np.float64)
+    best_ref_idx = np.full(n_obs, -1, dtype=np.int32)
 
-        # Correspondence: camera (u,v) -> projector (up, vp)
-        up, vp = ref_proj[best_i]
+    for dy in range(-2, 3):
+        for dx in range(-2, 3):
+            src_v = obs_v + dy
+            src_u = obs_u + dx
+            valid = (src_v >= 0) & (src_v < fh) & (src_u >= 0) & (src_u < fw)
+            if not valid.any():
+                continue
+            ref_idx = lookup[src_v[valid], src_u[valid]]
+            has_ref = ref_idx >= 0
+            if not has_ref.any():
+                continue
+            # Compute squared distance for this offset
+            dist_sq = float(dy * dy + dx * dx)
+            # Update best match where this is closer
+            sel = np.where(valid)[0][has_ref]
+            better = dist_sq < best_dist_sq[sel]
+            update_idx = sel[better]
+            best_dist_sq[update_idx] = dist_sq
+            best_ref_idx[update_idx] = ref_idx[has_ref][better]
 
-        # Triangulate: disparity = u - up
-        disparity = float(u) - float(up)
-        if abs(disparity) < 0.5:
-            continue
-        z = fx_l * B / disparity
-        if 50 < z < 5000:
-            depth[v, u] = z
+    # Triangulate all matched points at once
+    matched = best_ref_idx >= 0
+    if not matched.any():
+        return depth
+
+    u_obs = obs_u[matched].astype(np.float64)
+    v_obs = obs_v[matched].astype(np.float64)
+    ri = best_ref_idx[matched]
+    up = ref_proj[ri, 0].astype(np.float64)
+    disparity = u_obs - up
+    z = fx_l * B / np.where(np.abs(disparity) > 0.5, disparity, np.nan)
+    valid_z = (z > 50) & (z < 5000)
+    depth[v_obs[valid_z].astype(int), u_obs[valid_z].astype(int)] = z[valid_z].astype(np.float32)
 
     return depth
 
