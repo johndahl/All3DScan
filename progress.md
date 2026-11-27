@@ -2491,4 +2491,133 @@ shifted the ranks..."). Mirrored in the Rust engine; the replay parity test is
 unaffected (it only compares points on the reconstructed scene). The safety net
 that the subset acceptance leans on is now visible rather than silent.
 
+that the subset acceptance leans on is now visible rather than silent.
+
+## 2026-11-27 - is true stereo reconstruction possible on the Pika? (revised)
+
+> **Correction (same day, live re-test).** An earlier draft of this section
+> concluded flatly that "the Pika has no second IR imager." That was overstated.
+> The device does have **two physical cameras** - an IR (De) and an RGB (RG) -
+> and they are two different viewpoints with a real, readable stereo calibration
+> (4027). What is *not* established is whether the **De stream's two buffers**
+> are two IR imagers or two exposures of one IR sensor. The corrected state is
+> below; the live evidence that forced the change is in the new bullets.
+
+Question raised: the factory `OBDepthCalibrationParam` (4026) carries
+`baseline_mm`/`focal_pix`/`disp_offset`, which is the shape of a disparity
+equation `Z = focal_pix * baseline_mm / (disparity + disp_offset)`. Could we
+reconstruct by IR-IR stereo instead of the per-stripe inverse-depth model?
+Investigated against both the captured logs and the connected unit
+(`2bc5:0c0b`, interface 0 `/dev/video2`), read-only throughout.
+
+What the calibration actually describes:
+
+- **4027 (`OBCameraParam_Internal_V0`, 152 B, read whole live)** holds exactly
+  two intrinsics: the **depth-IR** (fx=fy=1497.5122, cx=518.157, cy=487.488,
+  1280x960, distortion all zero) and the **RGB** (fx=1485.054, fy=1485.620,
+  cx=639.394, cy=479.353, rational distortion). The single transform it carries
+  is **depth-IR -> RGB** (trans -19.3226, 0.1099, -1.6649 mm, rotation ~identity).
+  There is **no second IR intrinsic** and **no IR<->IR extrinsic** anywhere in it.
+- **4026** gives baseline -67.9075 mm, focal_pix 1497.5122 (= the IR fx),
+  disp_offset 250.0, but **z0 = 0**: the SDK's disparity->depth equation gets no
+  absolute scale from this field, and the negative baseline's sign convention is
+  not established. So even the disparity equation is not self-sufficient.
+- The properties that *would* hold a stereo pair - **4037 `DE_IR_RECTIFY_PARAMS`**
+  and **4045-4047 `DUAL_CAMERA_PARAMS_0..2`** (plus 4036 IMU, 4041 ext-info,
+  4049 OpenNI) - are **refused `INVALID_REQUEST`** on this firmware. First seen
+  2026-11-21; re-probed live today with `--extended --repeat 2` and still refused.
+- The opcode-25 parameter store (the laser-mode calibration blob) was replayed
+  from `tests/fixtures/pika/laser-param-store.pcapng` and re-read live
+  (`--device --ranges 0x1e000:0x24000`). Its float-dense pages (0x1ef00..0x23700,
+  inside the 0x1e000 record, total 24160) are **small-magnitude coefficient
+  tables (+-0.3)** - the per-stripe laser-plane calibration, the same kind of data
+  already in `captures/m4/depth_calibration_geometry.json`. Scanning the whole
+  store for the known factory values: the baseline -67.9075 is **absent**, the IR
+  cx/cy and RGB cx/cy are **absent**, the IR->RGB tz is **absent**; only the IR fx
+  and RGB fx/fy echo inside config records. No clean intrinsic quadruple and no
+  baseline hide in the store.
+- The De stream's **two buffers per period** are *not* cleanly lit/ambient. A
+  live `speckle-lit` capture (192=6,3=1,152=1, exposure 2000) showed **both**
+  buffers of every period lit (mean ~34-35, max 216-255), differing by MAD ~15.7
+  against a same-slot baseline of ~0.94. A *static* projected pattern seen by two
+  cameras would cross-correlate at a disparity; this pair **decorrelates** (block
+  match std 162, hits the search bounds), which is what a *changing* pattern on one
+  sensor produces. A projector-off run was **inconclusive**: the scene is IR-black
+  (exposure 3000 still mean 16, max 20), so the pair is identical only because
+  there is no IR texture to parallax. The metadata splits the slots on a stable
+  per-slot field[1] (3084 vs 3340, identical across runs) and field[4]'s low bit,
+  while field[2] tracks exposure (9515 -> 24271) - consistent with two exposures
+  of one sensor, but not proof. **So: one IR sensor with two exposures per period
+  is the best-supported reading, but a second IR imager is not disproven** because
+  the test scene carried no IR texture.
+
+Conclusion (corrected): **the Pika does have a usable stereo pair - IR + RGB -
+and its calibration is fully readable in 4027.** Whether a *second IR* imager
+exists (for IR-IR stereo) is **unresolved**: the best evidence points to one IR
+sensor with two exposures per period, but the IR-black test scene could not
+produce a parallax measurement, so it is not disproven. The decisive evidence
+that is solid:
+
+- The device enumerates as exactly **two UVC functions** - "Creality Pika De"
+  (the infrared camera, GREY/MJPG 1280x960) and "Creality Pika RG" (the colour
+  camera). The UVC descriptor declares **one Camera Sensor terminal per
+  function** (media-ctl: `Camera 1 -> Processing 2 -> Extension 4 -> video2`),
+  i.e. one IR + one RGB at the descriptor level. UVC multiplexing could still
+  hide a second IR sensor behind the De terminal, so this bounds but does not
+  settle the IR-IR question.
+- **4027 is a complete IR<->RGB stereo calibration**: IR intrinsic
+  (fx=fy=1497.5122, cx=518.157, cy=487.488), RGB intrinsic (fx=1485.054,
+  fy=1485.620, cx=639.394, cy=479.353), and the IR->RGB extrinsic
+  (trans -19.3226, 0.1099, -1.6649 mm, rotation ~identity). That is a real
+  **19.3 mm baseline** between two physical cameras. At 250 mm the expected
+  IR<->RGB disparity is ~fx*B/Z = 1490*19.3/250 ~ 115 px - a workable stereo
+  signal. The projected laser/speckle pattern is visible in *both* the IR and
+  the RGB view, so it can seed IR<->RGB correspondence.
+- The Pika's XU **unit 4** selectors 1/2/3 (512/64/1024 B) are the OB property
+  protocol itself; there is no separate file channel like the POP-4's
+  `/data/camparam/camparam.yaml` (that whole file-channel section in RE_NOTES -
+  baseline 118.6 mm, focal 1489, 1280x1024, cameraMatrixL/R - is the **POP-4**, a
+  different Revopoint device, not the Pika). So there is no hidden file holding a
+  stereo pair: the property system is the whole calibration surface, and we have
+  read all of it that this firmware answers.
+
+Reinterpretation of 4026: with a single IR camera, the `baseline_mm` -67.9075 is
+the **projector<->IR-camera triangulation baseline**, not an IR-IR stereo
+baseline. `focal_pix` 1497.5122 is the IR camera focal length, and the OB
+equation `Z = focal_pix * baseline_mm / (disparity + disp_offset)` is the
+**structured-light (projector-column) triangulation** equation - the same
+principle as our per-stripe model `Z = B_i / (u - S_i(v))`, just with the
+projector collapsed to a single global baseline. `z0 = 0` and the negative
+baseline are why that global form is not directly usable; our per-stripe fit is
+the working version of it.
+
+Why the stereo-shaped properties are refused: 4037 `DE_IR_RECTIFY_PARAMS` and
+4045-4047 `DUAL_CAMERA_PARAMS_0..2` are `INVALID_REQUEST` on this firmware. That
+is *consistent with* there being no IR-IR stereo pair to rectify, but a refusal
+is not proof of absent hardware - the firmware may simply not implement those
+ids. The persistent memory holds what we read (one IR intrinsic, one RGB
+intrinsic, the IR->RGB registration, the projector triangulation baseline, and
+the laser-mode operating config in the opcode-25 store). The `XIR_R` name string
+in the opcode-25 store's name index is still undecoded and is the one loose
+thread that could point at a second IR imager; decoding those records is the
+open task.
+
+The single-camera per-stripe inverse-depth model in `tools/pika_depth.py` remains
+the working depth path today. The newly-confirmed IR<->RGB stereo calibration
+(4027) is a *separate* candidate path worth prototyping: triangulate the
+projected pattern between the IR and RGB views using the 19.3 mm baseline.
+
+Definitive next test for the IR-IR question (not yet done): with a *textured*
+IR target in view, cover each physical IR lens in turn on the live Pika and see
+which De buffer slot changes. If two slots map to two lenses, there are two IR
+imagers; if one slot always changes, it is one sensor with two exposures. The
+IR-black desk scene blocked the passive version of this test.
+
+
+Note: `src/decoder/StereoRig.{h,cpp}` is a complete stereo rig (KL, KR, DL, DR,
+R, T from `/data/camparam/camparam.yaml`) but belongs to the **Revopoint POP-4**
+(`RevopointPop4Protocol.cpp`, `Pop4DepthDecoder.cpp`), not the Pika - it is not
+applicable to the Pika laser path. No code changed this round; live dumps are in
+/tmp/cal_live and /tmp/store_live (scratch, not committed).
+
 
