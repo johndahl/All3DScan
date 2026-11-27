@@ -11,6 +11,10 @@
 //! "native" by default) and its CPU matcher otherwise. That backend needs
 //! libusb-1.0; without it, the POP 4 is compiled out and opening one says so.
 //! libturbojpeg, when found, decodes the colour camera.
+//!
+//! The Pika is not behind that gate: its depth node is an ordinary V4L2 camera,
+//! and finding it means matching it to its USB device through sysfs. Neither
+//! needs libusb, so a machine without it still gets a working Pika.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -49,6 +53,20 @@ fn main() {
         .flag_if_supported("-Wextra")
         .compile("all3dscan_hw");
 
+    // The Pika, always: reading its depth node is the kernel's video API plus a
+    // sysfs lookup, neither of which needs libusb, so a build without it loses
+    // the POP 4 and keeps the Pika. The legacy V4l2Capture keeps its own
+    // warnings out of this build's output, as the other legacy sources do.
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .warnings(false)
+        .include(hw_cpp.join("include"))
+        .include(&legacy)
+        .file(hw_cpp.join("src/PikaSensor.cpp"))
+        .file(legacy.join("usb/V4l2Capture.cpp"))
+        .compile("all3dscan_pika");
+
     // The registration's own warnings stay out of this build's output.
     cc::Build::new()
         .cpp(true)
@@ -80,11 +98,16 @@ fn main() {
     println!("cargo:rustc-link-lib=gomp");
 
     let Some(libusb) = libusb else {
+        // The stub still holds a unique_ptr into the backend it replaces, so it
+        // needs that header for the complete type its destructor destroys;
+        // nothing from the backend is linked. The Pika needs no such stand-in:
+        // it is built above, with libusb or without.
         cc::Build::new()
             .cpp(true)
             .std("c++17")
             .file(hw_cpp.join("src/Pop4SensorStub.cpp"))
             .include(hw_cpp.join("include"))
+            .include(&legacy)
             .compile("all3dscan_pop4");
         rerun_if_changed(&[&hw_cpp, &fusion_cpp, &mesh_cpp, &legacy.join("processing")]);
         return;
@@ -101,10 +124,10 @@ fn main() {
         .include(&nlohmann)
         .includes(&libusb.include_paths)
         .file(hw_cpp.join("src/Pop4Sensor.cpp"))
+        .file(hw_cpp.join("src/PikaSensor.cpp"))
         .files(
             [
                 "usb/UsbDevice.cpp",
-                "usb/V4l2Capture.cpp",
                 "protocol/RevopointPop4Protocol.cpp",
                 "decoder/Pop4DepthDecoder.cpp",
                 "decoder/StereoRig.cpp",

@@ -4,6 +4,10 @@
 #include <stdexcept>
 
 #include "all3dscan/Pop4Sensor.h"
+// For the complete type the destructor below destroys: unique_ptr cannot be
+// instantiated against the header's forward declaration. Nothing from it is
+// called or linked.
+#include "protocol/ScannerProtocol.h"
 
 namespace all3dscan::hw {
 

@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <string>
 #include <vector>
 
 #include <fcntl.h>
@@ -60,6 +61,16 @@ bool belongsToUsbDevice(const fs::path& videoClassPath,
         current = current.parent_path();
     }
     return false;
+}
+
+bool supportsMetadata(int fd) {
+    v4l2_capability caps{};
+    if (xioctl(fd, VIDIOC_QUERYCAP, &caps) < 0) {
+        return false;
+    }
+    const uint32_t deviceCaps =
+        (caps.capabilities & V4L2_CAP_DEVICE_CAPS) ? caps.device_caps : caps.capabilities;
+    return (deviceCaps & V4L2_CAP_META_CAPTURE) && (deviceCaps & V4L2_CAP_STREAMING);
 }
 
 bool supportsFormat(int fd,
@@ -143,6 +154,41 @@ std::optional<std::string> findV4l2CaptureNodeNamed(uint16_t vendorId,
             continue;
         }
         const bool supported = supportsFormat(fd, pixelFormat, width, height);
+        ::close(fd);
+        if (supported) {
+            return node;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> findV4l2MetadataNodeNamed(uint16_t vendorId,
+                                                     uint16_t productId,
+                                                     const std::string& nameSubstring) {
+    const fs::path classRoot("/sys/class/video4linux");
+    std::error_code ec;
+    if (!fs::is_directory(classRoot, ec)) {
+        return std::nullopt;
+    }
+
+    for (const auto& entry : fs::directory_iterator(classRoot, ec)) {
+        if (ec || !belongsToUsbDevice(entry.path(), vendorId, productId)) {
+            continue;
+        }
+        if (!nameSubstring.empty()) {
+            std::ifstream nameFile(entry.path() / "name");
+            std::string name;
+            std::getline(nameFile, name);
+            if (name.find(nameSubstring) == std::string::npos) {
+                continue;
+            }
+        }
+        const std::string node = "/dev/" + entry.path().filename().string();
+        const int fd = ::open(node.c_str(), O_RDWR | O_NONBLOCK);
+        if (fd < 0) {
+            continue;
+        }
+        const bool supported = supportsMetadata(fd);
         ::close(fd);
         if (supported) {
             return node;
@@ -242,22 +288,56 @@ void V4l2Capture::setError(const std::string& operation) {
     lastError_ = message.str();
 }
 
-bool uvcExtensionSetCur(int fd, uint8_t unit, uint8_t selector, const uint8_t* data,
-                        uint16_t size, std::string* error) {
-    std::vector<uint8_t> buf(data, data + size);
+namespace {
+
+// One UVCIOC_CTRL_QUERY on an open video node, in whichever direction `query`
+// asks for. `data` is both the payload going out and the answer coming back,
+// and its size is the transfer width — so the caller sets it to the length the
+// control negotiated, which uvcExtensionGetLen reports.
+bool uvcExtensionQuery(int fd, uint8_t unit, uint8_t selector, uint8_t query,
+                       std::vector<uint8_t>& data, std::string* error) {
+    const char* name = query == UVC_SET_CUR ? "SET_CUR"
+                     : query == UVC_GET_CUR ? "GET_CUR"
+                     : query == UVC_GET_LEN ? "GET_LEN"
+                                            : "QUERY";
     uvc_xu_control_query q{};
     q.unit = unit;
     q.selector = selector;
-    q.query = UVC_SET_CUR;
-    q.size = size;
-    q.data = buf.data();
+    q.query = query;
+    q.size = static_cast<__u16>(data.size());
+    q.data = data.empty() ? nullptr : data.data();
     if (fd < 0 || ::ioctl(fd, UVCIOC_CTRL_QUERY, &q) != 0) {
         if (error) {
-            *error = std::string("UVCIOC_CTRL_QUERY SET_CUR failed: ") +
-                     (fd < 0 ? "no open video node" : std::strerror(errno));
+            std::ostringstream message;
+            message << "UVCIOC_CTRL_QUERY " << name << " failed: "
+                    << (fd < 0 ? "no open video node" : std::strerror(errno));
+            *error = message.str();
         }
         return false;
     }
+    return true;
+}
+
+} // namespace
+
+bool uvcExtensionSetCur(int fd, uint8_t unit, uint8_t selector, const uint8_t* data,
+                        uint16_t size, std::string* error) {
+    std::vector<uint8_t> buf(data, data + size);
+    return uvcExtensionQuery(fd, unit, selector, UVC_SET_CUR, buf, error);
+}
+
+bool uvcExtensionGetCur(int fd, uint8_t unit, uint8_t selector,
+                        std::vector<uint8_t>& data, std::string* error) {
+    return uvcExtensionQuery(fd, unit, selector, UVC_GET_CUR, data, error);
+}
+
+bool uvcExtensionGetLen(int fd, uint8_t unit, uint8_t selector, uint16_t& length,
+                        std::string* error) {
+    std::vector<uint8_t> buf(2, 0);
+    if (!uvcExtensionQuery(fd, unit, selector, UVC_GET_LEN, buf, error)) {
+        return false;
+    }
+    length = static_cast<uint16_t>(buf[0] | (buf[1] << 8));
     return true;
 }
 
@@ -265,8 +345,10 @@ bool V4l2Capture::open(const std::string& path,
                        uint32_t pixelFormat,
                        uint32_t width,
                        uint32_t height,
-                       uint32_t bufferCount) {
+                       uint32_t bufferCount,
+                       uint32_t fps) {
     close();
+    bufferType_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     fd_ = ::open(path.c_str(), O_RDWR | O_NONBLOCK);
     if (fd_ < 0) {
         setError("open " + path);
@@ -295,10 +377,16 @@ bool V4l2Capture::open(const std::string& path,
     // versions leave the interval from the preceding mode selected unless it
     // is set explicitly, which can result in STREAMON succeeding but no URBs
     // completing. Treat unsupported S_PARM as non-fatal.
+    //
+    // The rate is asked for rather than assumed because some cameras deliver
+    // more than one buffer per frame period, and the gap between periods is
+    // whatever period was negotiated: the Pika's depth camera sends two
+    // buffers ~3 ms apart, 5.2 ms between periods at 120 fps and 30.2 ms at
+    // 30 fps. Pairing them depends on knowing which was picked.
     v4l2_streamparm streamParm{};
     streamParm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     streamParm.parm.capture.timeperframe.numerator = 1;
-    streamParm.parm.capture.timeperframe.denominator = 15;
+    streamParm.parm.capture.timeperframe.denominator = fps > 0 ? fps : 15;
     xioctl(fd_, VIDIOC_S_PARM, &streamParm);
 
     v4l2_requestbuffers request{};
@@ -335,13 +423,80 @@ bool V4l2Capture::open(const std::string& path,
     return true;
 }
 
+bool V4l2Capture::openMetadata(const std::string& path, uint32_t bufferCount) {
+    close();
+    bufferType_ = V4L2_BUF_TYPE_META_CAPTURE;
+    fd_ = ::open(path.c_str(), O_RDWR | O_NONBLOCK);
+    if (fd_ < 0) {
+        setError("open " + path);
+        return false;
+    }
+
+    v4l2_format format{};
+    format.type = bufferType_;
+    if (xioctl(fd_, VIDIOC_G_FMT, &format) < 0) {
+        setError("VIDIOC_G_FMT");
+        close();
+        return false;
+    }
+    if (format.fmt.meta.buffersize == 0) {
+        lastError_ = "V4L2 metadata node reported an unusable packet size";
+        close();
+        return false;
+    }
+    // What the node says one record is. A metadata sample is not a line of an
+    // image, and a UVC payload-header stream says so by leaving bytesperline at
+    // 0 while still giving a buffersize — measured on the Pika's 'De' metadata
+    // node, which reports Sample Format 'UVCH' and Buffer Size 10240 with no
+    // bytesperline at all. Requiring one there refused the only node that
+    // carries the device's own label for each image buffer, and the engine then
+    // paired every period without ever asking. So bytesperline is taken when
+    // the node offers it and left at 0 when it does not; 0 means "this node
+    // streams records it does not describe the width of", and the caller reads
+    // them apart with a stride it measured itself.
+    recordBytes_ = format.fmt.meta.bytesperline;
+
+    v4l2_requestbuffers request{};
+    request.count = bufferCount;
+    request.type = bufferType_;
+    request.memory = V4L2_MEMORY_MMAP;
+    if (xioctl(fd_, VIDIOC_REQBUFS, &request) < 0 || request.count < 2) {
+        setError("VIDIOC_REQBUFS");
+        close();
+        return false;
+    }
+
+    buffers_.resize(request.count);
+    for (uint32_t i = 0; i < request.count; ++i) {
+        v4l2_buffer buffer{};
+        buffer.type = bufferType_;
+        buffer.memory = V4L2_MEMORY_MMAP;
+        buffer.index = i;
+        if (xioctl(fd_, VIDIOC_QUERYBUF, &buffer) < 0) {
+            setError("VIDIOC_QUERYBUF");
+            close();
+            return false;
+        }
+        void* address =
+            mmap(nullptr, buffer.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, buffer.m.offset);
+        if (address == MAP_FAILED) {
+            buffers_[i].address = nullptr;
+            setError("mmap");
+            close();
+            return false;
+        }
+        buffers_[i] = {address, buffer.length};
+    }
+    return true;
+}
+
 bool V4l2Capture::start() {
     if (fd_ < 0 || streaming_) {
         return fd_ >= 0;
     }
     for (uint32_t i = 0; i < buffers_.size(); ++i) {
         v4l2_buffer buffer{};
-        buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buffer.type = bufferType_;
         buffer.memory = V4L2_MEMORY_MMAP;
         buffer.index = i;
         if (xioctl(fd_, VIDIOC_QBUF, &buffer) < 0) {
@@ -349,7 +504,7 @@ bool V4l2Capture::start() {
             return false;
         }
     }
-    v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    v4l2_buf_type type = static_cast<v4l2_buf_type>(bufferType_);
     if (xioctl(fd_, VIDIOC_STREAMON, &type) < 0) {
         setError("VIDIOC_STREAMON");
         return false;
@@ -360,7 +515,7 @@ bool V4l2Capture::start() {
 
 void V4l2Capture::stop() {
     if (fd_ >= 0 && streaming_) {
-        v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        v4l2_buf_type type = static_cast<v4l2_buf_type>(bufferType_);
         xioctl(fd_, VIDIOC_STREAMOFF, &type);
         streaming_ = false;
     }
@@ -369,6 +524,7 @@ void V4l2Capture::stop() {
 void V4l2Capture::close() {
     stop();
     deviceGone_ = false;
+    recordBytes_ = 0;
     for (auto& buffer : buffers_) {
         if (buffer.address) {
             munmap(buffer.address, buffer.length);
@@ -414,7 +570,7 @@ std::optional<V4l2Frame> V4l2Capture::readFrame(int timeoutMs, bool newest) {
     }
 
     v4l2_buffer buffer{};
-    buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buffer.type = bufferType_;
     buffer.memory = V4L2_MEMORY_MMAP;
     if (xioctl(fd_, VIDIOC_DQBUF, &buffer) < 0) {
         if (errno != EAGAIN) {
@@ -427,7 +583,7 @@ std::optional<V4l2Frame> V4l2Capture::readFrame(int timeoutMs, bool newest) {
     // with EAGAIN, which ends the walk to the newest frame.
     while (newest) {
         v4l2_buffer next{};
-        next.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        next.type = bufferType_;
         next.memory = V4L2_MEMORY_MMAP;
         if (xioctl(fd_, VIDIOC_DQBUF, &next) < 0) {
             break;
@@ -447,7 +603,88 @@ std::optional<V4l2Frame> V4l2Capture::readFrame(int timeoutMs, bool newest) {
         frame.bytes.assign(first, first + buffer.bytesused);
         frame.timestampUs = static_cast<uint64_t>(buffer.timestamp.tv_sec) * 1000000ULL +
                             static_cast<uint64_t>(buffer.timestamp.tv_usec);
+        frame.sequence = buffer.sequence;
+        frame.flags = buffer.flags;
+        frame.error = (buffer.flags & V4L2_BUF_FLAG_ERROR) != 0;
         result = std::move(frame);
+    } else if (buffer.index < buffers_.size()) {
+        // The driver said it filled more of the buffer than the buffer is. Used
+        // to be answered with nothing at all, which reads the same from here as
+        // a buffer that never arrived; the reader has to be able to tell a node
+        // that is misbehaving from one that is merely quiet.
+        setError("VIDIOC_DQBUF reported " + std::to_string(buffer.bytesused) +
+                 " bytes in a " + std::to_string(buffers_[buffer.index].length) +
+                 " byte buffer");
+    } else {
+        setError("VIDIOC_DQBUF named buffer " + std::to_string(buffer.index) +
+                 " of " + std::to_string(buffers_.size()));
+    }
+
+    if (xioctl(fd_, VIDIOC_QBUF, &buffer) < 0) {
+        setError("VIDIOC_QBUF");
+        return std::nullopt;
+    }
+    return result;
+}
+
+std::optional<V4l2MetaPacket> V4l2Capture::readMetadata(int timeoutMs) {
+    if (fd_ < 0 || !streaming_ || bufferType_ != V4L2_BUF_TYPE_META_CAPTURE) {
+        return std::nullopt;
+    }
+
+    pollfd descriptor{fd_, POLLIN, 0};
+    int rc;
+    do {
+        rc = poll(&descriptor, 1, timeoutMs);
+    } while (rc < 0 && errno == EINTR);
+    if (rc == 0) {
+        lastError_ = "V4L2 metadata timeout";
+        return std::nullopt;
+    }
+    if (rc < 0) {
+        setError("poll");
+        return std::nullopt;
+    }
+    if (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        deviceGone_ = true;
+        std::ostringstream message;
+        message << "the scanner disconnected (poll revents=0x" << std::hex
+                << descriptor.revents << ')';
+        lastError_ = message.str();
+        return std::nullopt;
+    }
+    if (!(descriptor.revents & POLLIN)) {
+        return std::nullopt;
+    }
+
+    v4l2_buffer buffer{};
+    buffer.type = bufferType_;
+    buffer.memory = V4L2_MEMORY_MMAP;
+    if (xioctl(fd_, VIDIOC_DQBUF, &buffer) < 0) {
+        if (errno != EAGAIN) {
+            deviceGone_ = deviceGone_ || errno == ENODEV;
+            setError("VIDIOC_DQBUF");
+        }
+        return std::nullopt;
+    }
+
+    std::optional<V4l2MetaPacket> result;
+    if (buffer.index < buffers_.size() &&
+        buffer.bytesused <= buffers_[buffer.index].length) {
+        const auto* first = static_cast<const uint8_t*>(buffers_[buffer.index].address);
+        V4l2MetaPacket packet;
+        packet.bytes.assign(first, first + buffer.bytesused);
+        packet.timestampUs = static_cast<uint64_t>(buffer.timestamp.tv_sec) * 1000000ULL +
+                             static_cast<uint64_t>(buffer.timestamp.tv_usec);
+        packet.sequence = buffer.sequence;
+        result = std::move(packet);
+    } else if (buffer.index < buffers_.size()) {
+        setError("VIDIOC_DQBUF reported " + std::to_string(buffer.bytesused) +
+                 " bytes in a " + std::to_string(buffers_[buffer.index].length) +
+                 " byte metadata buffer");
+    } else {
+        setError("VIDIOC_DQBUF named metadata buffer " + std::to_string(buffer.index) +
+                 " of " + std::to_string(buffers_.size()));
     }
 
     if (xioctl(fd_, VIDIOC_QBUF, &buffer) < 0) {
