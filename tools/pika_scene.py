@@ -211,9 +211,18 @@ PROFILE_SWEEP = (0.25, 0.5, 1.0, 2.0)
 # back as two or three peaks. Measured on the bench at 192=0, seven frame-height
 # lines returned 16 centers that way, in pairs 13-15 columns apart. The tracer
 # bands the frame **along** the lines instead and joins each band's peaks to the
-# open track nearest where that track last was.
+# open track nearest where that track's own slope says it has got to (see
+# `_predict_across`), not merely where it last sat.
 TRACE_BAND = 32
-TRACE_MAX_JUMP = 12
+# How far a band's peak may sit from where the track predicts its line and still
+# be called the same line. With the slope-aware prediction the steady-state match
+# is tight - a straight line lands within a column or two of its prediction - so
+# this only has to be wide enough to bootstrap the FIRST join, before a track has
+# two points to read a slope from. A line at 45 degrees moves a whole band-width
+# (32 columns) between bands, so the floor is set to cover that; it stays under
+# half the 88-column spacing measured on the bench pattern, so it cannot reach a
+# neighbouring line and merge two of them.
+TRACE_MAX_JUMP = 32
 TRACE_MIN_SPAN = 0.5
 TRACE_MIN_SEPARATION = 4
 
@@ -787,6 +796,31 @@ def _refine_track(work, points, min_signal, band, row_step, lit=None,
     return positions, weak, ambiguous, clipped, peak_level
 
 
+def _predict_across(track, middle):
+    """Where a track's line should sit at `middle`, following its own drift.
+
+    A line that runs at an angle moves several columns between one band and the
+    next, so the position to look for is not where the line last was but where
+    its slope says it has travelled to. Extrapolating from the track's last two
+    band points is what lets a steeply slanted line stay one track: joining to
+    the last position alone needs a jump wider than the gap between neighbouring
+    lines, and the line is then lost between bands and never reaches the span
+    floor - the trace comes back empty even though every band saw the line. For
+    a line that runs straight down the frame the slope is near zero and this is
+    just the last position, which is why the near-vertical bench captures that
+    the tracer was tuned on are unaffected.
+    """
+    points = track['points']
+    last_along, last_across = points[-1]
+    if len(points) < 2:
+        return float(last_across)
+    prev_along, prev_across = points[-2]
+    if prev_along == last_along:
+        return float(last_across)
+    slope = (last_across - prev_across) / (last_along - prev_along)
+    return float(last_across + slope * (middle - last_along))
+
+
 def trace_lines(values, min_signal=DEFAULT_MIN_SIGNAL, band=None,
                 max_jump=TRACE_MAX_JUMP, min_span=TRACE_MIN_SPAN, axis=None,
                 row_step=TRACE_ROW_STEP, lit=None, saturated_at=SATURATED_AT):
@@ -875,10 +909,16 @@ def trace_lines(values, min_signal=DEFAULT_MIN_SIGNAL, band=None,
     tracks = []
     for record in bands:
         open_tracks = [track for track in tracks if track['missed'] <= 2]
+        # Where each open line is expected in this band, following its own drift
+        # rather than the column it last sat in: a line at an angle moves several
+        # columns a band, and matching to the last column alone drops it between
+        # bands (see `_predict_across`).
+        predicted = [_predict_across(track, record['middle'])
+                     for track in open_tracks]
         pairs = []
         for t_index, track in enumerate(open_tracks):
             for s_index, position in enumerate(record['positions']):
-                distance = abs(position - track['points'][-1][1])
+                distance = abs(position - predicted[t_index])
                 if distance <= max_jump:
                     pairs.append((distance, t_index, s_index))
         pairs.sort()
@@ -905,8 +945,7 @@ def trace_lines(values, min_signal=DEFAULT_MIN_SIGNAL, band=None,
             # is gone: measured on the bench, flat-150mm reported six lines and
             # its repeat seven, from the same seven, every one of them visible
             # in all sixteen frames.
-            if any(abs(position - track['points'][-1][1]) <= max_jump
-                   for track in open_tracks):
+            if any(abs(position - pred) <= max_jump for pred in predicted):
                 continue
             tracks.append({'points': [(record['middle'], position)],
                            'missed': 0})

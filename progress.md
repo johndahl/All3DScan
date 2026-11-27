@@ -2404,3 +2404,38 @@ calibration unit + replay tests all pass. Bench still required to confirm on
 real dark-target pixels; if lines appear in both buffers (no true ambient frame)
 that is a stream/preset issue, not this statistic.
 
+
+## Live reconstruction: steeply slanted lines traced nothing (2026-11-27)
+
+The bench still reported "this scene traced nothing and the calibration was
+fitted on line-0..line-6, which is not the same set of ranks" even after the
+settings-guard and dark-target fixes. Reproduced it offline: a target held at an
+angle puts the projected lines at a steep slant, and the tracer lost them.
+
+Root cause, in `pika_scene.trace_lines`. The tracer bands the frame along the
+lines and joins each band's peaks to the open track nearest where that track
+**last sat**. A line at a slant drifts `slope * TRACE_BAND` columns between
+bands; once that drift passes `TRACE_MAX_JUMP` (12) the join never happens, no
+track accumulates enough bands to clear the span floor, and the trace comes back
+empty - even though every band saw the line. The calibration's own lines sit at
+slope ~0.04 (drift ~1.3 cols/band), comfortably under the jump, which is why the
+offline captures the tracer was tuned on never showed this. A synthetic sweep
+reproduced the bench exactly: slope 0.4, axis still vertical, zero tracks, the
+rank-mismatch problem and nothing else.
+
+Fix: join to where the line's own slope predicts it, not where it last sat.
+New `_predict_across(track, middle)` extrapolates from the track's last two band
+points; for a near-vertical line the slope is ~0 and this is just the last
+position, so the offline baseline is untouched (verified: the flat-250mm cloud
+hash is byte-identical before and after). With the prediction the steady-state
+match is tight, so `TRACE_MAX_JUMP` only has to be wide enough to bootstrap the
+*first* join, before a track has two points to read a slope from - raised 12 ->
+32 (a 45-degree line moves a whole band-width a band), still under half the
+88-column bench line spacing so it cannot merge neighbours.
+
+Tests: `test_a_steeply_slanted_line_stays_one_line` (3 tracks now, 0 with the
+old last-position join at max_jump 12) and `test_joining_follows_a_line_its_slope_predicts`
+(the predictor on its own). 360 tool tests + 26 preview tests pass; offline cloud
+unchanged. The Rust engine consumes pre-computed summaries and does no tracing,
+so it is unaffected. Bench still required to confirm on a real angled target.
+

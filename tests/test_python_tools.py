@@ -4022,6 +4022,47 @@ class PikaSceneTests(unittest.TestCase):
             self.assertGreater(len(track["rows"]), size[1] // 8)
             self.assertEqual(track["rows"][0][0], 0)
 
+    def test_a_steeply_slanted_line_stays_one_line(self):
+        # The live failure this guards: a target held at an angle puts the
+        # projected lines at a steep slant, so each drifts a whole band-width
+        # between bands. Joining a band's peak to where the line last sat needs a
+        # jump wider than the gap between neighbouring lines, so the line is lost
+        # between bands and the trace comes back empty even though every band saw
+        # it - the scene "traced nothing" and refused for not matching the
+        # calibration's ranks. Joining to where the line's own slope predicts it
+        # (and a jump wide enough to bootstrap the first join) keeps it one track.
+        import numpy
+        rows, columns = 240, 200
+        frame = numpy.zeros((rows, columns))
+        for base in (40, 100, 160):
+            for row in range(rows):
+                centre = int(round(base + 0.5 * (row - rows / 2.0)))
+                for offset in (-1, 0, 1):
+                    column = centre + offset
+                    if 0 <= column < columns:
+                        frame[row, column] = 30 if offset == 0 else 4
+        tracks, axis = self.scene.trace_lines(frame, min_signal=2.0,
+                                              axis='vertical')
+        self.assertEqual(axis, 'vertical')
+        self.assertEqual(len(tracks), 3)
+        self.assertEqual([track['id'] for track in tracks], [0, 1, 2])
+        # The same frame with the old last-position join and its narrow jump
+        # traced nothing at all - the regression this change is for.
+        starved, _ = self.scene.trace_lines(frame, min_signal=2.0,
+                                            axis='vertical', max_jump=12)
+        self.assertEqual(len(starved), 0)
+
+    def test_joining_follows_a_line_its_slope_predicts(self):
+        # The predictor is the whole fix, so it is tested on its own: a track
+        # that has two points extrapolates to where its line has travelled, not
+        # to where it last sat; a track with one point has no slope to read and
+        # falls back to that point.
+        far = {'points': [(0, 10.0), (32, 26.0)]}
+        self.assertAlmostEqual(self.scene._predict_across(far, 64), 42.0)
+        self.assertAlmostEqual(self.scene._predict_across(far, 32), 26.0)
+        single = {'points': [(0, 10.0)]}
+        self.assertAlmostEqual(self.scene._predict_across(single, 32), 10.0)
+
     def test_a_traced_line_is_positioned_on_every_row_of_it(self):
         # One number for a whole line is not where a line is. A distance fit
         # wants a position at each row of the frame, and wants it to better than
