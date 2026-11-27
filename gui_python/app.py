@@ -76,6 +76,7 @@ from common import (
 from settings_dialog import SettingsDialog
 from theme_dialog import CustomThemeDialog
 from panels import CameraPanel, ModelPanel, ScanModel, ScanPanel, ScanState, Viewport, tint
+from pika_levels import pattern_level_delta
 from viewport3d import image_pixels
 from widgets import RibbonGroup
 
@@ -724,6 +725,11 @@ class MainWindow(QMainWindow):
     #: period's two buffers is the darker one. Below this, the app keeps the
     #: order it last had rather than letting sensor noise swap the panes.
     PIKA_LEVEL_MARGIN = 0.25
+    #: Levels above the background that count as a projected line when reading
+    #: the lit/ambient decision off the difference's bright tail. Thin lines on a
+    #: dark target move the mean by hundredths of a level, so the mean cannot
+    #: separate the halves; the line pixels themselves, well above the floor, can.
+    PIKA_PATTERN_FLOOR = 8.0
     #: Pixels sampled when judging that difference. The engine uses the same
     #: stride for its buffer-level statistics, so the preview is looking at the
     #: same kind of evidence the pairing already trusts.
@@ -1577,23 +1583,15 @@ class MainWindow(QMainWindow):
         self._apply_pika_feed_titles()
 
     def _pika_level_delta(self, shot: PikaPreview) -> float:
-        """A trimmed mean of the period's difference, sampled like the engine
-        samples buffer levels.
+        """Which half of this period carries the line pattern, and by how much.
 
-        A plain mean is what a hand defeats: a few bright pixels on it can move
-        the sign when the scanner's own level alternation is only a fraction of
-        a count. Trimming both ends keeps the broad exposure shift while ignoring
-        the highlights that are not part of it."""
-        flat = shot.difference.ravel()
-        if flat.size > self.PIKA_LEVEL_SAMPLE_STEP * 20:
-            flat = flat[::self.PIKA_LEVEL_SAMPLE_STEP]
-        if flat.size == 0:
-            return 0.0
-        ordered = np.sort(flat)
-        trim = ordered.size // 5
-        if trim and ordered.size > 2 * trim:
-            return float(np.mean(ordered[trim:-trim]))
-        return float(np.mean(ordered))
+        Positive says the second buffer is the lit one, negative the first, and
+        0 that neither half has a pattern worth calling lit. This reads the
+        bright tail of the difference, not its mean: a line pattern on a dark
+        target is too sparse to move a mean, which is why the engine's own level
+        test reports the two buffers as the same. See `pattern_level_delta`."""
+        return pattern_level_delta(shot.difference, self.PIKA_PATTERN_FLOOR,
+                                   self.PIKA_LEVEL_SAMPLE_STEP)
 
     def _update_pika_order(self, shot: PikaPreview) -> None:
         """Records what this period says about which way round the panes go.
@@ -1622,7 +1620,7 @@ class MainWindow(QMainWindow):
         slots, and the panes only start calling one of them darker once a slot
         has a lead worth having over the window of periods that are remembered."""
         first, second = shot.slots
-        if first == second or not shot.levels_differ:
+        if first == second:
             return
         delta = self._pika_level_delta(shot)
         if abs(delta) <= self.PIKA_LEVEL_MARGIN:
@@ -1676,10 +1674,9 @@ class MainWindow(QMainWindow):
         looks reversed is then the scene moving under the camera rather than the
         stream changing its phase."""
         candidate = 0
-        if shot.levels_differ:
-            delta = self._pika_level_delta(shot)
-            if abs(delta) > self.PIKA_LEVEL_MARGIN:
-                candidate = 1 if delta > 0 else -1
+        delta = self._pika_level_delta(shot)
+        if abs(delta) > self.PIKA_LEVEL_MARGIN:
+            candidate = 1 if delta > 0 else -1
 
         if self._pika_orientation is None:
             if candidate:
@@ -1937,7 +1934,7 @@ class MainWindow(QMainWindow):
             return
         self._live_seen += 1
         left, right, _difference, ordering = self._stable_pika_pair(shot)
-        if ordering != "level" or not shot.levels_differ:
+        if ordering != "level":
             self._note_live_rejected(shot, ordering)
             return
         self._live_periods.append((left.copy(), right.copy()))
@@ -1956,21 +1953,21 @@ class MainWindow(QMainWindow):
     def _note_live_rejected(self, shot, ordering: str) -> None:
         """Says, while still gathering, why the arriving periods are not being
         used — so a stream that will never reconstruct says so instead of sitting
-        on "gathering periods…". A period is only usable when its darker half is
-        known ("level") and its two halves actually differ; both need the
-        projector to be putting real light on one half. Only spoken while there
+        on "gathering periods…". A period is only usable once the app has settled
+        which half carries the projected line pattern ("level"), which needs the
+        projector putting a real pattern on one half. Only spoken while there
         is nothing to show yet, so it never overwrites a cloud or a real result.
         """
         if self._live_periods:
             return
-        if not shot.levels_differ:
-            why = ("the two halves of each frame are the same brightness — is the "
-                   "projector on, and on the calibration's preset?")
+        if abs(self._pika_level_delta(shot)) <= self.PIKA_LEVEL_MARGIN:
+            why = ("neither half of the frame carries a clear line pattern — is "
+                   "the projector on, and bright enough at this exposure?")
         elif ordering == "slot":
-            why = ("the lit frame is not clearly brighter than the ambient one — "
-                   "check the exposure and that the preset matches the calibration")
+            why = ("the lines are there but the app has not yet settled which "
+                   "half is the lit one — give it a few more periods")
         else:
-            why = "cannot tell the ambient frame from the lit one"
+            why = "cannot tell the lit half from the ambient one"
         self.camera_panel.show_pika_live(
             f"gathering periods… {len(self._live_periods)}/"
             f"{self.LIVE_RECON_MIN_PERIODS} usable of {self._live_seen} seen — {why}")

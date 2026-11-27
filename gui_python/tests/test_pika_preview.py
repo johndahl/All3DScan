@@ -23,6 +23,7 @@ sys.path.insert(0, str(HERE.parent))  # gui_python itself
 
 import pika_preview as pp  # noqa: E402
 import pika_fixture as fx  # noqa: E402
+import pika_levels as pl  # noqa: E402
 from pika_fixture import ILLUMINATION, write_capture  # noqa: E402
 
 
@@ -221,6 +222,59 @@ class LiveReconstructionTests(CaptureFixture):
         self.assertEqual(out["status"], "no-periods")
         self.assertIsNone(out["cloud"])
         self.assertTrue(out["problems"])
+
+
+class PatternLevelTests(unittest.TestCase):
+    """Reading lit-vs-ambient off the line pattern, not the mean level.
+
+    The bench failure this guards: line-mode-0 on a dark target puts only thin
+    lines on one half, and thin lines move a frame's mean by hundredths of a
+    level — so the engine reports the two buffers as the same level and a mean
+    (trimmed or not) cannot tell the halves apart. The bright tail can."""
+
+    WIDTH, HEIGHT = 1280, 960
+    PEAK = 25
+
+    def _lines(self, sign: int) -> np.ndarray:
+        """A difference that is flat background with three thin vertical lines,
+        at `sign` * PEAK — the shape a lit-minus-ambient period really is."""
+        difference = np.zeros((self.HEIGHT, self.WIDTH), np.int16)
+        for column in (300, 390, 480):
+            difference[:, column] = sign * self.PEAK
+        return difference
+
+    def test_second_lit_reads_positive_and_first_lit_negative(self):
+        forward = pl.pattern_level_delta(self._lines(+1))
+        reverse = pl.pattern_level_delta(self._lines(-1))
+        self.assertGreater(forward, self.PEAK * 0.5)
+        self.assertLess(reverse, -self.PEAK * 0.5)
+
+    def test_flat_difference_says_nothing(self):
+        # Projector off, or both halves lit alike: no tail either way.
+        flat = np.zeros((self.HEIGHT, self.WIDTH), np.int16)
+        self.assertEqual(pl.pattern_level_delta(flat), 0.0)
+
+    def test_sparse_lines_defeat_a_mean_but_not_the_tail(self):
+        """The regression this fixes: the same difference that the old trimmed
+        mean could not separate, the tail statistic separates cleanly."""
+        difference = self._lines(+1)
+        flat = difference.ravel()
+        trimmed = np.sort(flat)
+        trim = trimmed.size // 5
+        mean_evidence = float(np.mean(trimmed[trim:-trim]))
+        tail_evidence = pl.pattern_level_delta(difference)
+        # A mean is under the margin the window needs to decide...
+        self.assertLess(abs(mean_evidence), 0.25)
+        # ...while the tail is far above it.
+        self.assertGreater(tail_evidence, 0.25)
+
+    def test_a_hand_in_both_frames_does_not_flip_the_sign(self):
+        """A hand is the scene, so it is in both buffers and cancels in the
+        difference; a bright blob added to the difference's background (not the
+        lines) must not outvote the line pattern."""
+        difference = self._lines(+1)
+        difference[400:500, 100:200] += 4  # a broad, sub-floor bump
+        self.assertGreater(pl.pattern_level_delta(difference), 0.25)
 
 
 if __name__ == "__main__":
