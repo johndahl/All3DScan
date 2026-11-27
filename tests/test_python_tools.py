@@ -8033,6 +8033,31 @@ class TestPikaStereo(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_save_point_cloud_ply_with_colors(self):
+        """save_point_cloud_ply with colors writes uchar red/green/blue properties."""
+        import tempfile
+        xyz = np.random.randn(10, 3).astype(np.float32) * 100
+        colors = np.random.randint(0, 255, (10, 3), dtype=np.uint8)
+        with tempfile.NamedTemporaryFile(suffix='.ply', delete=False) as f:
+            path = f.name
+        try:
+            n = self.stereo.save_point_cloud_ply(xyz, path, colors=colors)
+            self.assertEqual(n, 10)
+            with open(path, 'rb') as f:
+                header = f.read(512).decode('ascii', errors='replace')
+            self.assertIn('binary_little_endian', header)
+            self.assertIn('property uchar red', header)
+            self.assertIn('property uchar green', header)
+            self.assertIn('property uchar blue', header)
+            # Verify binary body size: 10 vertices * (3*4 + 3*1) = 150 bytes
+            header_end = header.index('end_header\n') + len('end_header\n')
+            with open(path, 'rb') as f:
+                f.seek(0, 2)
+                file_size = f.tell()
+            self.assertEqual(file_size - header_end, 10 * 15)
+        finally:
+            os.unlink(path)
+
     def test_pattern_reference_from_plane_synthetic(self):
         """pattern_reference_from_plane maps camera pixels to projector pixels."""
         import tempfile
