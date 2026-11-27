@@ -3066,13 +3066,37 @@ trace_curves is an A/B alternative, NOT wired into summarize_patterns (that woul
 regress). Signal in this capture is only rows 421-959 (lower half); the upper
 half has no projected signal at all.
 
+### Increment D (DONE): follow_curves() — active-contour following
+Chaining broke on speckle gaps. follow_curves() seeds from strong ridge points
+and walks each line both ways: step along the running direction, search ACROSS
+the line (along its normal) for the ridge, re-aim the direction at what was
+found, tolerate a few empty steps (max_gap) so a speckle dropout is jumped.
+trace_curves now builds from follow_curves, not link_ridges.
+
+REAL A/B on /tmp/curved (mean pattern, thr 4.72, vertical axis):
+- trace_lines (band): 3 tracks, cols ~471-497, 645-668, 679-761.
+- trace_curves (follow): recovers 7 distinct line positions, cols ~125, 295,
+  384, 476, 568, 655, 746 - i.e. it finds lines the band tracer misses entirely.
+  Caveat: 15 tracks for 7 lines, so some lines are followed more than once from
+  off-centre seeds; a merge/dedup pass over overlapping curves is future work.
+Still NOT wired into summarize_patterns: the duplication and the un-proven
+triangulation hand-off mean switching it in now would regress. It is a tested,
+tunable A/B alternative. Tests: follow bridges a speckle dropout that chaining
+leaves in two; quarter-circle coverage 1.00 (follow) vs 0.74 (band).
+
+### Increment E (DONE): merge overlapping follows into one curve per line
+_merge_overlapping(): two follows are the same line when they share a spot and
+run the same way there; the merge is the union of their points, thinned and
+ordered along the line. follow_curves now returns merged curves. On /tmp/curved
+this collapses the 15 overlapping follows to 7 clean curves, one per line
+(cols ~126, 295, 384, 476, 560, 654, 748) - 7 lines against the band tracer's 3.
+Test: two overlapping follows merge to one, a far line stays separate.
+
 ### Next increments
-- D: close the speckle gap — active-contour following (seed a chain, then
-  re-detect the ridge centre in a window along the predicted continuation) to
-  fill the gaps the per-pixel detector leaves; re-validate on /tmp/curved before
-  any production switch.
-- E: multi-hypothesis identity decoding; remove trusted rank fallback.
-- F: calibration coverage + known-shape validation; Rust parity.
+- F: prove the follow output through triangulation on /tmp/curved (depth) before
+  any production switch; only then consider replacing trace_lines.
+- G: multi-hypothesis identity decoding; remove trusted rank fallback.
+- H: calibration coverage + known-shape validation; Rust parity.
 
 
 

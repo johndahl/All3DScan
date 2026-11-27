@@ -4912,6 +4912,45 @@ class PikaSceneTests(unittest.TestCase):
         self.assertGreater(self._coverage(curves, truth),
                            self._coverage(band, truth))
 
+    def test_follow_bridges_a_gap_that_chaining_leaves_in_two(self):
+        # A speckle dropout: the line is simply absent for a few rows. Chaining
+        # the detected ridge points stops at the gap and reports two fragments;
+        # following predicts across it and keeps the line one curve.
+        height, width = 60, 80
+        image = np.zeros((height, width))
+        for row in range(10, 50):
+            if 28 <= row <= 33:  # the dropout
+                continue
+            for column in range(36, 45):
+                image[row, column] += 40.0 * np.exp(
+                    -0.5 * ((column - 40.0) / 1.6) ** 2)
+        points = self.scene.ridge_points(image)
+        chained = self.scene.link_ridges(points, radius=4.0)
+        followed = self.scene.follow_curves(image, min_signal=1.0, seeds=points)
+        # Chaining splits at the gap; following crosses it.
+        self.assertEqual(len(chained), 2)
+        self.assertEqual(len(followed), 1)
+        rows = [point["row"] for point in followed[0]]
+        self.assertLess(min(rows), 15)
+        self.assertGreater(max(rows), 45)
+
+    def test_merge_unifies_overlapping_follows_but_not_separate_lines(self):
+        # Two follows that landed on the same line overlap and run the same way,
+        # so they merge into one; a follow of a different line, far across, does
+        # not. This is what turns many overlapping follows into one curve a line.
+        def vertical(row_lo, row_hi, col):
+            return [{"row": float(r), "col": float(col), "strength": 20.0,
+                     "tx": 0.0, "ty": 1.0}
+                    for r in range(row_lo, row_hi)]
+        same_a = vertical(10, 40, 20)
+        same_b = vertical(30, 60, 20)   # overlaps same_a, same line
+        other = vertical(10, 60, 90)    # a different line, far across
+        merged = self.scene._merge_overlapping([same_a, same_b, other], 36.0)
+        self.assertEqual(len(merged), 2)
+        spans = sorted((min(p["row"] for p in c), max(p["row"] for p in c),
+                        round(np.mean([p["col"] for p in c]))) for c in merged)
+        self.assertEqual(spans, [(10, 59, 20), (10, 59, 90)])
+
 
 class PikaDistanceSweepTests(unittest.TestCase):
     """The bench driver that walks the distance sweep the scene fit needs.

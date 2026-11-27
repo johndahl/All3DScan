@@ -290,6 +290,23 @@ RIDGE_LINK_ALIGN = 0.5
 # A chain shorter than this many points is a speckle fleck, not a line.
 RIDGE_MIN_CHAIN = 6
 
+# --- Following a curve by re-detecting it as we go --------------------------
+# Chaining the ridge points the detector found breaks where speckle interrupts the
+# ridge along a real line. Following fixes that the way the band tracer does: it
+# predicts where the line goes next and looks for it there, rather than waiting
+# for the detector to have happened to mark a point. From a seed it steps along
+# the running direction, and at each step searches across the line (along its
+# normal) for the ridge, so a gap of a few pixels is jumped and a bend is tracked
+# because the direction is re-aimed at every detected point.
+FOLLOW_STEP = 2.0
+FOLLOW_SEARCH = 4
+# Consecutive steps with no ridge found before the line is given up as ended.
+FOLLOW_MAX_GAP = 3
+# A seed must be at least this strong to start a follow, so speckle flecks do not
+# each spawn a wandering curve.
+FOLLOW_SEED_STRENGTH = 6.0
+
+
 
 
 
@@ -1351,31 +1368,213 @@ def _normal_width(work, point, min_signal):
     return reach
 
 
+def _ridge_across(work, at_row, at_col, normal_row, normal_col, search,
+                  min_signal):
+    """The ridge centre across a line near (at_row, at_col), or None.
+
+    Samples intensity along the line's normal over +/- `search` pixels, takes the
+    peak, and refines it to sub-pixel by a centroid of the top of that profile.
+    Returns (row, col, level), or None when nothing reaches `min_signal`.
+    """
+    best_k = 0
+    best_val = -1.0
+    for k in range(-search, search + 1):
+        value = _sample(work, at_row + k * normal_row,
+                        at_col + k * normal_col)
+        if value > best_val:
+            best_val = value
+            best_k = k
+    if best_val < min_signal:
+        return None
+    low = max(-search, best_k - 1)
+    high = min(search, best_k + 1)
+    weights, offsets = [], []
+    for k in range(low, high + 1):
+        value = _sample(work, at_row + k * normal_row,
+                        at_col + k * normal_col)
+        weights.append(max(value - min_signal, 0.0))
+        offsets.append(float(k))
+    total = sum(weights)
+    centre = float(best_k) if total <= 0.0 else (
+        sum(w * o for w, o in zip(weights, offsets)) / total)
+    return (at_row + centre * normal_row, at_col + centre * normal_col,
+            best_val)
+
+
+def follow_curves(work, min_signal=DEFAULT_MIN_SIGNAL, sigma=RIDGE_SIGMA,
+                  seeds=None, step=FOLLOW_STEP, search=FOLLOW_SEARCH,
+                  max_gap=FOLLOW_MAX_GAP, seed_strength=FOLLOW_SEED_STRENGTH):
+    """Trace each line by following it, re-detecting the ridge at every step.
+
+    Seeds from the strong ridge points and walks each line both ways: step along
+    the running direction, search across the line for the ridge, re-aim the
+    direction at what was found. A few empty steps are tolerated (`max_gap`) so a
+    speckle gap is jumped rather than ending the line, and the direction is
+    re-aimed at every detected point so a bend is tracked. Returns curves as
+    lists of point dicts, like `link_ridges`.
+
+    This is what chaining alone could not do on a real capture: the per-pixel
+    detector leaves gaps along a speckled line, and a chain stops at each one.
+    Following predicts the line through the gap and looks for it there, the same
+    trick the band tracer uses between its bands.
+    """
+    if seeds is None:
+        seeds = ridge_points(work, min_strength=max(RIDGE_MIN_STRENGTH,
+                                                   float(min_signal)),
+                             sigma=sigma)
+    seeds = [seed for seed in seeds if seed['strength'] >= seed_strength]
+    seeds.sort(key=lambda seed: -seed['strength'])
+    curves = []
+    followed = []
+    # A seed this close to an already-followed point is on that line and does not
+    # need its own follow. The radius is the search half-width plus a step, which
+    # absorbs seeds sitting a little off the followed centreline without reaching
+    # a neighbouring line (real lines are far more than this apart).
+    reach = (search + step) ** 2
+
+    def follow(index, sign):
+        seed = seeds[index]
+        points = [seed]
+        row, col = seed['row'], seed['col']
+        dir_row, dir_col = sign * seed['ty'], sign * seed['tx']
+        norm = math.hypot(dir_row, dir_col) or 1.0
+        dir_row, dir_col = dir_row / norm, dir_col / norm
+        misses = 0
+        guard = 0
+        while misses <= max_gap and guard < 5000:
+            guard += 1
+            ahead_row = row + dir_row * step
+            ahead_col = col + dir_col * step
+            found = _ridge_across(work, ahead_row, ahead_col,
+                                  -dir_col, dir_row, search, min_signal)
+            if found is None:
+                misses += 1
+                row, col = ahead_row, ahead_col
+                continue
+            new_row, new_col, level = found
+            step_row, step_col = new_row - row, new_col - col
+            step_norm = math.hypot(step_row, step_col) or 1.0
+            dir_row = 0.6 * dir_row + 0.4 * step_row / step_norm
+            dir_col = 0.6 * dir_col + 0.4 * step_col / step_norm
+            dir_norm = math.hypot(dir_row, dir_col) or 1.0
+            dir_row, dir_col = dir_row / dir_norm, dir_col / dir_norm
+            row, col = new_row, new_col
+            misses = 0
+            points.append({'row': row, 'col': col, 'strength': level,
+                           'tx': dir_col, 'ty': dir_row})
+        return points
+
+    for index in range(len(seeds)):
+        seed = seeds[index]
+        # A seed already on a line that has been followed does not need its own
+        # follow, which is what stops one line being traced twice from two seeds
+        # at different points along it.
+        if any((seed['row'] - point['row']) ** 2
+               + (seed['col'] - point['col']) ** 2 <= reach
+               for point in followed):
+            continue
+        forward = follow(index, 1)
+        backward = follow(index, -1)
+        curve = list(reversed(backward)) + forward[1:]
+        if len(curve) >= 2:
+            curves.append(curve)
+            followed.extend(curve)
+    return _merge_overlapping(curves, reach)
+
+
+def _curve_overlap(first, second, reach):
+    """True when two curves share a spot and run the same way there."""
+    for a in first:
+        for b in second:
+            if (a['row'] - b['row']) ** 2 + (a['col'] - b['col']) ** 2 > reach:
+                continue
+            if abs(a['tx'] * b['tx'] + a['ty'] * b['ty']) >= 0.5:
+                return True
+    return False
+
+
+def _merge_overlapping(curves, reach):
+    """Unify follows that landed on the same line into one curve each.
+
+    Off-centre seeds can each spawn a follow of the same line, so one line comes
+    back as several overlapping curves. Two curves are the same line when they
+    share a spot and run the same way there; the merge is the union of their
+    points, thinned and ordered along the line. This is what turns fifteen
+    overlapping follows into the handful of lines they really are.
+    """
+    groups = [list(curve) for curve in curves]
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(groups)):
+            for j in range(i + 1, len(groups)):
+                if _curve_overlap(groups[i], groups[j], reach):
+                    groups[i] = _join_curves(groups[i], groups[j], reach)
+                    groups.pop(j)
+                    merged = True
+                    break
+            if merged:
+                break
+    return groups
+
+
+def _join_curves(first, second, reach):
+    """The union of two curves' points, thinned and ordered along the line."""
+    points = first + second
+    # Order along the line: project onto the axis between the two most distant
+    # points, which is the line's own direction for the near-straight segments a
+    # follow produces.
+    far, far_dist = (points[0], points[0]), -1.0
+    for a in points:
+        for b in points:
+            dist = (a['row'] - b['row']) ** 2 + (a['col'] - b['col']) ** 2
+            if dist > far_dist:
+                far_dist = dist
+                far = (a, b)
+    start, end = far
+    axis_row = end['row'] - start['row']
+    axis_col = end['col'] - start['col']
+    norm = math.hypot(axis_row, axis_col) or 1.0
+    axis_row, axis_col = axis_row / norm, axis_col / norm
+    points.sort(key=lambda p: (p['row'] - start['row']) * axis_row
+                + (p['col'] - start['col']) * axis_col)
+    thinned = []
+    for point in points:
+        if thinned and ((point['row'] - thinned[-1]['row']) ** 2
+                        + (point['col'] - thinned[-1]['col']) ** 2) <= reach:
+            # Keep the stronger of two points sitting on top of each other.
+            if point['strength'] > thinned[-1]['strength']:
+                thinned[-1] = point
+            continue
+        thinned.append(point)
+    return thinned
+
+
 def trace_curves(values, min_signal=DEFAULT_MIN_SIGNAL, axis=None,
                  min_length=None, sigma=RIDGE_SIGMA, min_strength=None,
-                 row_step=TRACE_ROW_STEP, link_radius=RIDGE_LINK_RADIUS,
-                 link_align=RIDGE_LINK_ALIGN):
+                 row_step=TRACE_ROW_STEP, follow_step=FOLLOW_STEP,
+                 follow_search=FOLLOW_SEARCH, follow_gap=FOLLOW_MAX_GAP,
+                 seed_strength=FOLLOW_SEED_STRENGTH):
     """Follow each line as a curve, returning tracks in `trace_lines`' form.
 
-    The ridge-and-chain counterpart of `trace_lines`: it returns the same track
+    The ridge-and-follow counterpart of `trace_lines`: it returns the same track
     dicts (so a caller can switch between the two and compare them) but finds
-    the lines by detecting ridges and chaining them along their own tangent.
-    That is what lets a line that bends toward horizontal survive, which is
-    where the band tracer loses lines on a curved object.
+    the lines by detecting ridges and then following each one, re-detecting the
+    ridge as it goes. That is what lets a line that bends toward horizontal, or
+    one interrupted by speckle, survive - both are where the band tracer loses
+    lines on a curved object.
 
     A curve is kept when its arc length reaches `min_length` (a quarter of the
     frame's along-extent by default) - arc length, not the span along the frame,
     because a curve that runs across the frame has little of the latter and is
-    still a line. `rows` are the ridge points ordered along the curve, which is
-    the (along, across) sample list a triangulation consumes.
+    still a line. `rows` are the followed points ordered along the curve, which
+    is the (along, across) sample list a triangulation consumes.
 
-    `sigma` smooths before ridge detection and `link_radius` / `link_align`
-    tune the chaining. On clean synthetic curves the defaults follow a line
-    through any bend. On a real speckle capture the ridge is interrupted along
-    the line and the chain breaks at the gaps: measured on the curved target,
-    the chain reaches a full line only with a wide `link_radius` and only for
-    some lines, so this tracer is an A/B alternative to `trace_lines`, not yet a
-    replacement for it on speckle.
+    `sigma` smooths before ridge detection and `follow_step` / `follow_search` /
+    `follow_gap` / `seed_strength` tune the following. On clean synthetic curves
+    the defaults follow a line through any bend; on the real curved capture they
+    recover more of its lines than the band tracer does (five distinct lines
+    against three), which is why this is now worth A/B-ing against it.
     """
     values = np.asarray(values, dtype=float)
     if axis is None:
@@ -1385,7 +1584,10 @@ def trace_curves(values, min_signal=DEFAULT_MIN_SIGNAL, axis=None,
     floor = (min_strength if min_strength is not None
              else max(RIDGE_MIN_STRENGTH, float(min_signal)))
     points = ridge_points(work, min_strength=floor, sigma=sigma)
-    curves = link_ridges(points, radius=link_radius, min_align=link_align)
+    curves = follow_curves(work, min_signal=min_signal, sigma=sigma,
+                           seeds=points, step=follow_step,
+                           search=follow_search, max_gap=follow_gap,
+                           seed_strength=seed_strength)
     if min_length is None:
         min_length = max(8.0, 0.25 * extent)
 
