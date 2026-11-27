@@ -604,6 +604,12 @@ class LiveReconstructWorker(QObject):
                     distance_mm) -> None:
         start = time.perf_counter()
         try:
+            # Imported here, not at the top of the file: the offline analysis
+            # tools are what reconstruct runs on, and the window must start and
+            # stay usable without them. An ImportError is reported like any
+            # other failure rather than crashing the worker thread.
+            import pika_preview
+
             preview = pika_preview.preview_for_periods(
                 periods, calibration_path, illumination=illumination,
                 distance_mm=distance_mm, label="live")
@@ -1813,8 +1819,14 @@ class MainWindow(QMainWindow):
         a live Pika can be reconstructed without the user finding the file. A
         calibration already chosen — by an earlier connect or by hand — is kept."""
         if self._live_calibration is None:
-            candidate = _PROJECT_ROOT / "captures" / "m4" / pika_preview.CALIBRATION_NAME
-            if candidate.is_file():
+            try:
+                import pika_preview
+                candidate = _PROJECT_ROOT / "captures" / "m4" / pika_preview.CALIBRATION_NAME
+            except ImportError:
+                # No analysis tools on this machine: there is nothing to offer,
+                # but the window still works and the user can load one by hand.
+                candidate = None
+            if candidate is not None and candidate.is_file():
                 self._live_calibration = candidate
         self._show_live_calibration()
 
@@ -1880,6 +1892,7 @@ class MainWindow(QMainWindow):
         scale warning, because it is exactly as provisional as that warning."""
         if self._live_cloud is None:
             return
+        import pika_preview  # as above: the offline tools, imported on use
         points, colors, normals, _fit = self._live_cloud
         name = f"Live Pika {time.strftime('%H:%M:%S')}"
         model = ScanModel(
