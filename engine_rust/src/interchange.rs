@@ -53,7 +53,10 @@ impl Scene {
     /// there are no points. A caller showing this to someone can tell
     /// millimetres from metres by how big it is.
     pub fn extent(&self) -> Option<(Point3<f32>, Point3<f32>)> {
-        let mut points = self.points.iter().filter(|p| p.coords.iter().all(|c| c.is_finite()));
+        let mut points = self
+            .points
+            .iter()
+            .filter(|p| p.coords.iter().all(|c| c.is_finite()));
         let first = points.next()?;
         let (mut low, mut high) = (*first, *first);
         for point in points {
@@ -82,7 +85,7 @@ impl Scene {
             self.normals.clear();
         }
         let points = self.points.len() as u32;
-        if self.indices.iter().any(|&i| i >= points) || self.indices.len() % 3 != 0 {
+        if self.indices.iter().any(|&i| i >= points) || !self.indices.len().is_multiple_of(3) {
             self.indices.clear();
         }
     }
@@ -161,12 +164,18 @@ impl Format {
 
     /// Whether triangles survive being written in this format.
     pub fn keeps_triangles(self) -> bool {
-        matches!(self, Self::Ply | Self::PlyText | Self::Stl | Self::StlText | Self::Obj)
+        matches!(
+            self,
+            Self::Ply | Self::PlyText | Self::Stl | Self::StlText | Self::Obj
+        )
     }
 
     /// Whether colours survive.
     pub fn keeps_colors(self) -> bool {
-        matches!(self, Self::Ply | Self::PlyText | Self::Obj | Self::Pcd | Self::Asc)
+        matches!(
+            self,
+            Self::Ply | Self::PlyText | Self::Obj | Self::Pcd | Self::Asc
+        )
     }
 
     fn extension(self) -> &'static str {
@@ -234,7 +243,10 @@ fn sniff(bytes: &[u8]) -> Option<Format> {
 }
 
 fn looks_like_text(bytes: &[u8]) -> bool {
-    bytes.iter().take(512).all(|&b| b == b'\n' || b == b'\r' || b == b'\t' || (0x20..0x7f).contains(&b))
+    bytes
+        .iter()
+        .take(512)
+        .all(|&b| b == b'\n' || b == b'\r' || b == b'\t' || (0x20..0x7f).contains(&b))
 }
 
 /// Writes a scene. The format comes from `as_format`, or from the path's
@@ -253,8 +265,9 @@ pub fn write(path: &Path, scene: &Scene, as_format: Option<Format>) -> Fallible<
                 .into(),
         ));
     }
-    let file = File::create(path)
-        .map_err(|e| InterchangeError::Io(format!("{} could not be written: {e}", path.display())))?;
+    let file = File::create(path).map_err(|e| {
+        InterchangeError::Io(format!("{} could not be written: {e}", path.display()))
+    })?;
     let mut out = BufWriter::new(file);
     let wrote = match format {
         Format::Ply => write_ply_binary(&mut out, scene),
@@ -266,8 +279,9 @@ pub fn write(path: &Path, scene: &Scene, as_format: Option<Format>) -> Fallible<
         Format::Asc => write_asc(&mut out, scene),
     };
     wrote.and_then(|()| {
-        out.flush()
-            .map_err(|e| InterchangeError::Io(format!("{} could not be finished: {e}", path.display())))
+        out.flush().map_err(|e| {
+            InterchangeError::Io(format!("{} could not be finished: {e}", path.display()))
+        })
     })
 }
 
@@ -317,7 +331,9 @@ impl Scalar {
     /// The value at the front of `bytes`, as an f64 whatever it was stored as.
     fn take(self, bytes: &[u8], at: &mut usize, big_endian: bool) -> Fallible<f64> {
         let width = self.width();
-        let end = at.checked_add(width).ok_or_else(|| malformed("a value runs past the end"))?;
+        let end = at
+            .checked_add(width)
+            .ok_or_else(|| malformed("a value runs past the end"))?;
         let slice = bytes
             .get(*at..end)
             .ok_or_else(|| malformed("the file ends in the middle of a value"))?;
@@ -349,8 +365,15 @@ impl Scalar {
 
 #[derive(Debug, Clone)]
 enum Property {
-    Single { name: String, kind: Scalar },
-    List { name: String, count: Scalar, item: Scalar },
+    Single {
+        name: String,
+        kind: Scalar,
+    },
+    List {
+        name: String,
+        count: Scalar,
+        item: Scalar,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -418,7 +441,7 @@ fn ply_header(bytes: &[u8]) -> Fallible<(PlyHeader, usize)> {
                     return Err(InterchangeError::Unsupported(format!(
                         "PLY in {} is not a format this reads",
                         other.unwrap_or("no")
-                    )))
+                    )));
                 }
             },
             Some("element") => {
@@ -427,7 +450,11 @@ fn ply_header(bytes: &[u8]) -> Fallible<(PlyHeader, usize)> {
                     .next()
                     .and_then(|n| n.parse::<usize>().ok())
                     .ok_or_else(|| malformed(format!("element {name} has no count")))?;
-                elements.push(Element { name, count, properties: Vec::new() });
+                elements.push(Element {
+                    name,
+                    count,
+                    properties: Vec::new(),
+                });
             }
             Some("property") => {
                 let element = elements
@@ -440,7 +467,9 @@ fn ply_header(bytes: &[u8]) -> Fallible<(PlyHeader, usize)> {
                     let item = Scalar::named(words.next().unwrap_or_default())
                         .ok_or_else(|| malformed("a list property with no item type"))?;
                     let name = words.next().unwrap_or_default().to_owned();
-                    element.properties.push(Property::List { name, count, item });
+                    element
+                        .properties
+                        .push(Property::List { name, count, item });
                 } else {
                     let kind = Scalar::named(first)
                         .ok_or_else(|| malformed(format!("{first} is not a PLY type")))?;
@@ -486,12 +515,10 @@ fn read_ply_binary(
                 match property {
                     Property::Single { name, kind } => {
                         let value = kind.take(bytes, &mut at, big_endian)?;
-                        if vertices {
-                            if let Some(role) = vertex_role(name) {
-                                slot[role] = value;
-                                if role >= 6 {
-                                    color_kind = *kind;
-                                }
+                        if vertices && let Some(role) = vertex_role(name) {
+                            slot[role] = value;
+                            if role >= 6 {
+                                color_kind = *kind;
                             }
                         }
                     }
@@ -524,7 +551,10 @@ fn read_ply_text(body: &[u8], elements: &[Element]) -> Fallible<Scene> {
         let faces = element.name == "face" || element.name == "tristrips";
         for _ in 0..element.count {
             let line = lines.next().ok_or_else(|| {
-                malformed(format!("the file ends before its {} are all there", element.name))
+                malformed(format!(
+                    "the file ends before its {} are all there",
+                    element.name
+                ))
             })?;
             let mut words = line.split_whitespace();
             let mut slot = [f64::NAN; 9];
@@ -532,16 +562,14 @@ fn read_ply_text(body: &[u8], elements: &[Element]) -> Fallible<Scene> {
             for property in &element.properties {
                 match property {
                     Property::Single { name, kind } => {
-                        let value: f64 = words
-                            .next()
-                            .and_then(|w| w.parse().ok())
-                            .ok_or_else(|| malformed(format!("{name} is missing or not a number")))?;
-                        if vertices {
-                            if let Some(role) = vertex_role(name) {
-                                slot[role] = value;
-                                if role >= 6 {
-                                    color_kind = *kind;
-                                }
+                        let value: f64 =
+                            words.next().and_then(|w| w.parse().ok()).ok_or_else(|| {
+                                malformed(format!("{name} is missing or not a number"))
+                            })?;
+                        if vertices && let Some(role) = vertex_role(name) {
+                            slot[role] = value;
+                            if role >= 6 {
+                                color_kind = *kind;
                             }
                         }
                     }
@@ -654,7 +682,7 @@ fn write_ply_binary(out: &mut impl Write, scene: &Scene) -> Fallible<()> {
         }
         io(out.write_all(&row))?;
     }
-    for triangle in scene.indices.chunks_exact(3) {
+    for triangle in scene.indices.as_chunks::<3>().0 {
         row.clear();
         row.push(3u8);
         for corner in triangle {
@@ -681,10 +709,9 @@ fn write_ply_text(out: &mut impl Write, scene: &Scene) -> Fallible<()> {
         line.push('\n');
         io(out.write_all(line.as_bytes()))?;
     }
-    for triangle in scene.indices.chunks_exact(3) {
-        io(out.write_all(
-            format!("3 {} {} {}\n", triangle[0], triangle[1], triangle[2]).as_bytes(),
-        ))?;
+    for triangle in scene.indices.as_chunks::<3>().0 {
+        io(out
+            .write_all(format!("3 {} {} {}\n", triangle[0], triangle[1], triangle[2]).as_bytes()))?;
     }
     Ok(())
 }
@@ -703,7 +730,9 @@ fn read_stl(bytes: &[u8]) -> Fallible<Scene> {
     if bytes.starts_with(b"solid") {
         return read_stl_text(bytes);
     }
-    Err(malformed("an STL that is neither the binary nor the text form"))
+    Err(malformed(
+        "an STL that is neither the binary nor the text form",
+    ))
 }
 
 /// Triangle corners welded into a vertex list, so a mesh of N triangles does
@@ -716,7 +745,10 @@ struct Weld {
 
 impl Weld {
     fn new() -> Self {
-        Self { seen: HashMap::new(), scene: Scene::default() }
+        Self {
+            seen: HashMap::new(),
+            scene: Scene::default(),
+        }
     }
 
     fn corner(&mut self, x: f32, y: f32, z: f32) {
@@ -739,7 +771,11 @@ fn read_stl_binary(bytes: &[u8], count: usize) -> Fallible<Scene> {
         // 12 bytes of facet normal, which is recomputed per vertex later.
         for corner in 0..3 {
             let base = at + 12 + corner * 12;
-            weld.corner(number(bytes, base), number(bytes, base + 4), number(bytes, base + 8));
+            weld.corner(
+                number(bytes, base),
+                number(bytes, base + 4),
+                number(bytes, base + 8),
+            );
         }
         at += 50;
     }
@@ -756,14 +792,16 @@ fn read_stl_text(bytes: &[u8]) -> Fallible<Scene> {
         }
         let mut corner = [0f32; 3];
         for (axis, slot) in corner.iter_mut().enumerate() {
-            *slot = words
-                .next()
-                .and_then(|w| w.parse().ok())
-                .ok_or_else(|| malformed(format!("a vertex is missing its {} coordinate", "xyz".as_bytes()[axis] as char)))?;
+            *slot = words.next().and_then(|w| w.parse().ok()).ok_or_else(|| {
+                malformed(format!(
+                    "a vertex is missing its {} coordinate",
+                    "xyz".as_bytes()[axis] as char
+                ))
+            })?;
         }
         weld.corner(corner[0], corner[1], corner[2]);
     }
-    if weld.scene.indices.len() % 3 != 0 {
+    if !weld.scene.indices.len().is_multiple_of(3) {
         return Err(malformed("the STL ends part way through a triangle"));
     }
     Ok(weld.scene)
@@ -777,7 +815,9 @@ fn facet_normal(scene: &Scene, triangle: &[u32]) -> [f32; 3] {
         scene.points[triangle[2] as usize],
     );
     let normal = (b - a).cross(&(c - a));
-    normal.try_normalize(1e-12).map_or([0.0, 0.0, 0.0], |n| [n.x, n.y, n.z])
+    normal
+        .try_normalize(1e-12)
+        .map_or([0.0, 0.0, 0.0], |n| [n.x, n.y, n.z])
 }
 
 fn write_stl_binary(out: &mut impl Write, scene: &Scene) -> Fallible<()> {
@@ -786,7 +826,7 @@ fn write_stl_binary(out: &mut impl Write, scene: &Scene) -> Fallible<()> {
     header[..note.len()].copy_from_slice(note);
     io(out.write_all(&header))?;
     io(out.write_all(&(scene.triangles() as u32).to_le_bytes()))?;
-    for triangle in scene.indices.chunks_exact(3) {
+    for triangle in scene.indices.as_chunks::<3>().0 {
         let mut row = Vec::with_capacity(50);
         for part in facet_normal(scene, triangle) {
             row.extend_from_slice(&part.to_le_bytes());
@@ -805,10 +845,14 @@ fn write_stl_binary(out: &mut impl Write, scene: &Scene) -> Fallible<()> {
 
 fn write_stl_text(out: &mut impl Write, scene: &Scene) -> Fallible<()> {
     io(out.write_all(b"solid all3dscan\n"))?;
-    for triangle in scene.indices.chunks_exact(3) {
+    for triangle in scene.indices.as_chunks::<3>().0 {
         let n = facet_normal(scene, triangle);
         io(out.write_all(
-            format!("facet normal {:e} {:e} {:e}\n  outer loop\n", n[0], n[1], n[2]).as_bytes(),
+            format!(
+                "facet normal {:e} {:e} {:e}\n  outer loop\n",
+                n[0], n[1], n[2]
+            )
+            .as_bytes(),
         ))?;
         for corner in triangle {
             let p = scene.points[*corner as usize];
@@ -863,10 +907,10 @@ fn read_obj(bytes: &[u8]) -> Fallible<Scene> {
                         return Err(malformed(format!("{word} is not a face corner")));
                     };
                     let normal_field = fields.nth(1).unwrap_or_default();
-                    if let Some(n) = obj_index(normal_field, normals.len()) {
-                        if at < per_vertex.len() {
-                            per_vertex[at] = Some(n);
-                        }
+                    if let Some(n) = obj_index(normal_field, normals.len())
+                        && at < per_vertex.len()
+                    {
+                        per_vertex[at] = Some(n);
                     }
                     corners.push(at as i64);
                 }
@@ -878,7 +922,10 @@ fn read_obj(bytes: &[u8]) -> Fallible<Scene> {
     if !normals.is_empty() && per_vertex.iter().any(Option::is_some) {
         scene.normals = per_vertex
             .iter()
-            .map(|at| at.and_then(|n| normals.get(n).copied()).unwrap_or_else(Vector3::zeros))
+            .map(|at| {
+                at.and_then(|n| normals.get(n).copied())
+                    .unwrap_or_else(Vector3::zeros)
+            })
             .collect();
     } else if normals.len() == scene.points.len() {
         // A cloud written with a normal per point and no faces at all.
@@ -925,7 +972,7 @@ fn write_obj(out: &mut impl Write, scene: &Scene) -> Fallible<()> {
         }
     }
     let normals = scene.has_normals();
-    for triangle in scene.indices.chunks_exact(3) {
+    for triangle in scene.indices.as_chunks::<3>().0 {
         let corner = |c: u32| {
             let one_based = c + 1;
             if normals {
@@ -999,7 +1046,9 @@ fn read_pcd(bytes: &[u8]) -> Fallible<Scene> {
         counts = vec![1; fields.len()];
     }
     if sizes.len() != fields.len() || types.len() != fields.len() {
-        return Err(malformed("the PCD header's FIELDS, SIZE and TYPE do not agree"));
+        return Err(malformed(
+            "the PCD header's FIELDS, SIZE and TYPE do not agree",
+        ));
     }
     let kinds: Vec<Scalar> = fields
         .iter()
@@ -1036,7 +1085,9 @@ fn read_pcd(bytes: &[u8]) -> Fallible<Scene> {
 
     let mut scene = Scene::default();
     let mut take = |slot: &mut [f64; 10]| {
-        scene.points.push(Point3::new(slot[0] as f32, slot[1] as f32, slot[2] as f32));
+        scene
+            .points
+            .push(Point3::new(slot[0] as f32, slot[1] as f32, slot[2] as f32));
         if slot[3..6].iter().all(|v| v.is_finite()) {
             scene
                 .normals
@@ -1059,7 +1110,8 @@ fn read_pcd(bytes: &[u8]) -> Fallible<Scene> {
     };
 
     if data == "ascii" {
-        let text = std::str::from_utf8(&bytes[at..]).map_err(|_| malformed("the PCD body is not text"))?;
+        let text =
+            std::str::from_utf8(&bytes[at..]).map_err(|_| malformed("the PCD body is not text"))?;
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let mut words = line.split_whitespace();
             let mut slot = [f64::NAN; 10];
@@ -1067,14 +1119,14 @@ fn read_pcd(bytes: &[u8]) -> Fallible<Scene> {
                 for repeat in 0..counts[n] {
                     let Some(word) = words.next() else { break };
                     let value: f64 = word.parse().unwrap_or(f64::NAN);
-                    if repeat == 0 {
-                        if let Some(r) = role[n] {
-                            // A packed colour is written as the decimal of a
-                            // float whose *bits* are the colour, so it is
-                            // kept as the number it reads as and unpacked
-                            // with the binary form's, in take().
-                            slot[r] = value;
-                        }
+                    if repeat == 0
+                        && let Some(r) = role[n]
+                    {
+                        // A packed colour is written as the decimal of a
+                        // float whose *bits* are the colour, so it is
+                        // kept as the number it reads as and unpacked
+                        // with the binary form's, in take().
+                        slot[r] = value;
                     }
                     let _ = kind;
                 }
@@ -1093,10 +1145,10 @@ fn read_pcd(bytes: &[u8]) -> Fallible<Scene> {
             for (field, kind) in kinds.iter().enumerate() {
                 for repeat in 0..counts[field] {
                     let value = kind.take(bytes, &mut cursor, false)?;
-                    if repeat == 0 {
-                        if let Some(r) = role[field] {
-                            slot[r] = value;
-                        }
+                    if repeat == 0
+                        && let Some(r) = role[field]
+                    {
+                        slot[r] = value;
                     }
                 }
             }
@@ -1185,11 +1237,15 @@ fn read_asc(bytes: &[u8]) -> Fallible<Scene> {
     let mut scene = Scene::default();
     scene.points.reserve(rows.len());
     for row in &rows {
-        scene.points.push(Point3::new(row[0] as f32, row[1] as f32, row[2] as f32));
+        scene
+            .points
+            .push(Point3::new(row[0] as f32, row[1] as f32, row[2] as f32));
         if let Some(at) = layout.normals_at {
-            scene
-                .normals
-                .push(Vector3::new(row[at] as f32, row[at + 1] as f32, row[at + 2] as f32));
+            scene.normals.push(Vector3::new(
+                row[at] as f32,
+                row[at + 1] as f32,
+                row[at + 2] as f32,
+            ));
         }
         if let Some(at) = layout.colors_at {
             scene.colors.push([
@@ -1228,9 +1284,19 @@ fn sniff_columns(rows: &[Vec<f64>], columns: usize) -> Layout {
     // intensity; without one it sits at 3, or at 4 behind an intensity. The
     // later position is tried first, since the earlier one would otherwise
     // match the tail of the longer layout.
-    let wherever: &[usize] = if normals_at.is_some() { &[7, 6] } else { &[4, 3] };
-    let colors_at = wherever.iter().copied().find(|&from| looks_like_color(from));
-    Layout { normals_at, colors_at }
+    let wherever: &[usize] = if normals_at.is_some() {
+        &[7, 6]
+    } else {
+        &[4, 3]
+    };
+    let colors_at = wherever
+        .iter()
+        .copied()
+        .find(|&from| looks_like_color(from));
+    Layout {
+        normals_at,
+        colors_at,
+    }
 }
 
 fn write_asc(out: &mut impl Write, scene: &Scene) -> Fallible<()> {
@@ -1280,10 +1346,12 @@ mod tests {
 
     /// Writes a scene and reads it back, through a real file.
     fn round_trip(scene: &Scene, format: Format) -> Scene {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "all3dscan-interchange-{}-{:?}",
+            "all3dscan-interchange-{}-{:?}-{}",
             std::process::id(),
-            format
+            format,
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = with_extension(&dir.join("scene"), format);
@@ -1303,7 +1371,13 @@ mod tests {
     #[test]
     fn a_cloud_survives_every_format_that_holds_one() {
         let scene = cloud();
-        for format in [Format::Ply, Format::PlyText, Format::Obj, Format::Pcd, Format::Asc] {
+        for format in [
+            Format::Ply,
+            Format::PlyText,
+            Format::Obj,
+            Format::Pcd,
+            Format::Asc,
+        ] {
             let back = round_trip(&scene, format);
             near(&scene, &back);
             assert_eq!(back.colors, scene.colors, "{format:?} lost the colours");
@@ -1314,7 +1388,13 @@ mod tests {
     #[test]
     fn a_mesh_survives_every_format_that_holds_triangles() {
         let scene = mesh();
-        for format in [Format::Ply, Format::PlyText, Format::Obj, Format::Stl, Format::StlText] {
+        for format in [
+            Format::Ply,
+            Format::PlyText,
+            Format::Obj,
+            Format::Stl,
+            Format::StlText,
+        ] {
             let back = round_trip(&scene, format);
             assert_eq!(
                 back.triangles(),
@@ -1324,7 +1404,11 @@ mod tests {
             // STL keeps no vertex list of its own, so the points are welded
             // back together from the corners; the shape has to match, not
             // the order.
-            assert_eq!(back.points.len(), scene.points.len(), "{format:?} changed the vertices");
+            assert_eq!(
+                back.points.len(),
+                scene.points.len(),
+                "{format:?} changed the vertices"
+            );
         }
     }
 
@@ -1356,7 +1440,10 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let scene = read(&path).unwrap();
         std::fs::remove_dir_all(&dir).ok();
-        assert_eq!(scene.points, vec![Point3::new(1.0, 2.0, 3.0), Point3::new(4.0, 5.0, 6.0)]);
+        assert_eq!(
+            scene.points,
+            vec![Point3::new(1.0, 2.0, 3.0), Point3::new(4.0, 5.0, 6.0)]
+        );
         assert_eq!(scene.colors, vec![[255, 0, 0], [0, 255, 0]]);
         assert_eq!(scene.indices, vec![0, 1, 0]);
     }
@@ -1379,7 +1466,10 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let scene = read(&path).unwrap();
         std::fs::remove_dir_all(&dir).ok();
-        assert!(scene.indices.is_empty(), "a face past the end should be dropped");
+        assert!(
+            scene.indices.is_empty(),
+            "a face past the end should be dropped"
+        );
         assert_eq!(scene.points.len(), 1);
     }
 
@@ -1390,8 +1480,13 @@ mod tests {
             ("1 2 3 1 0 0\n4 5 6 0 1 0\n", 2, true, false), // unit vectors: normals
             ("1 2 3 255 0 0\n4 5 6 12 200 7\n", 2, false, true), // 0-255 whole: colours
             // Shining3D's .p3: x y z nx ny nz intensity, with its own header.
-            ("*****\n# rows 2\n# columns 7\n*****\n\
-              -58.9 -59.6 222.7 0.0 0.0 -1.0 6.0 \n1.0 2.0 3.0 0.0 1.0 0.0 6.0 \n", 2, true, false),
+            (
+                "*****\n# rows 2\n# columns 7\n*****\n\
+              -58.9 -59.6 222.7 0.0 0.0 -1.0 6.0 \n1.0 2.0 3.0 0.0 1.0 0.0 6.0 \n",
+                2,
+                true,
+                false,
+            ),
             // .pts: x y z intensity r g b
             ("1 2 3 -1500 255 0 0\n4 5 6 -1400 0 255 0\n", 2, false, true),
         ];
@@ -1457,7 +1552,10 @@ mod tests {
         let mut small = cloud();
         small.scale(0.001);
         let (low, high) = small.extent().unwrap();
-        assert!((high - low).norm() < 0.02, "a metres-sized cloud should measure small");
+        assert!(
+            (high - low).norm() < 0.02,
+            "a metres-sized cloud should measure small"
+        );
     }
 
     #[test]
@@ -1500,6 +1598,10 @@ mod tests {
             endsolid t\n";
         let scene = read_stl_text(text.as_bytes()).unwrap();
         assert_eq!(scene.triangles(), 2);
-        assert_eq!(scene.points.len(), 4, "the shared corners should be one vertex each");
+        assert_eq!(
+            scene.points.len(),
+            4,
+            "the shared corners should be one vertex each"
+        );
     }
 }

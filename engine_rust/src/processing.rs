@@ -263,10 +263,9 @@ fn plane_normal(near: &[Point3<f32>]) -> Option<Vector3<f32>> {
     if near.len() <= NORMAL_NEIGHBOURS {
         return None;
     }
-    let middle = near
-        .iter()
-        .fold(Vector3::<f64>::zeros(), |sum, p| sum + p.coords.cast::<f64>())
-        / near.len() as f64;
+    let middle = near.iter().fold(Vector3::<f64>::zeros(), |sum, p| {
+        sum + p.coords.cast::<f64>()
+    }) / near.len() as f64;
     // The covariance of the neighbourhood, whose least eigenvector is the
     // normal. Only the upper triangle is built; it is symmetric.
     let mut covariance = nalgebra::Matrix3::<f64>::zeros();
@@ -337,7 +336,10 @@ pub fn pieces(points: &[Point3<f32>], gap_mm: f32) -> Result<Vec<Vec<u32>>, Proc
     }
     let mut members: HashMap<usize, Vec<u32>> = HashMap::new();
     for (at, (_, index)) in keyed.iter().enumerate() {
-        members.entry(root(&mut parent, cube_of[at])).or_default().push(*index);
+        members
+            .entry(root(&mut parent, cube_of[at]))
+            .or_default()
+            .push(*index);
     }
     let mut found: Vec<Vec<u32>> = members.into_values().collect();
     for piece in &mut found {
@@ -419,8 +421,8 @@ pub fn isolate(cloud: &Cloud, gap_mm: Option<f32>) -> Result<Isolated, Processin
     // 1. The surface it stands on, if there is one and it is not the object.
     let mut candidates: Vec<u32> = (0..n as u32).collect();
     let mut surface_removed = false;
-    if cloud.normals.len() == n {
-        if let Some(plane) = crate::fitting::fit_plane(
+    if cloud.normals.len() == n
+        && let Some(plane) = crate::fitting::fit_plane(
             &cloud.points,
             &cloud.normals,
             &candidates,
@@ -432,27 +434,28 @@ pub fn isolate(cloud: &Cloud, gap_mm: Option<f32>) -> Result<Isolated, Processin
                 // answer: a tool that moves under you is not usable.
                 seed: 0x1501A7E,
             },
-        ) {
-            // The normal faces the sensor, so the object is on the positive
-            // side: in front of a wall, above a desk.
-            let in_front: Vec<u32> = candidates
-                .iter()
-                .copied()
-                .filter(|&k| {
-                    (cloud.points[k as usize] - plane.origin).dot(&plane.normal)
-                        > SURFACE_BAND_MM
-                })
-                .collect();
-            if in_front.len() as f32 >= n as f32 * LEAST_LEFT {
-                candidates = in_front;
-                surface_removed = true;
-            }
+        )
+    {
+        // The normal faces the sensor, so the object is on the positive
+        // side: in front of a wall, above a desk.
+        let in_front: Vec<u32> = candidates
+            .iter()
+            .copied()
+            .filter(|&k| {
+                (cloud.points[k as usize] - plane.origin).dot(&plane.normal) > SURFACE_BAND_MM
+            })
+            .collect();
+        if in_front.len() as f32 >= n as f32 * LEAST_LEFT {
+            candidates = in_front;
+            surface_removed = true;
         }
     }
 
     // 2. The largest piece of what is left.
-    let kept_points: Vec<Point3<f32>> =
-        candidates.iter().map(|&k| cloud.points[k as usize]).collect();
+    let kept_points: Vec<Point3<f32>> = candidates
+        .iter()
+        .map(|&k| cloud.points[k as usize])
+        .collect();
     let found = pieces(&kept_points, gap)?;
     let Some(largest) = found.first() else {
         return Ok(whole("nothing left to judge"));
@@ -678,11 +681,19 @@ mod tests {
     /// A cloud with colours and normals per point, for the isolation tests.
     fn dressed(points: Vec<Point3<f32>>, normals: Vec<Vector3<f32>>) -> Cloud {
         let n = points.len();
-        Cloud { points, colors: vec![[200, 200, 200]; n], normals }
+        Cloud {
+            points,
+            colors: vec![[200, 200, 200]; n],
+            normals,
+        }
     }
 
     /// A ball of `across` points on a sphere, centred where asked.
-    fn ball(centre: Point3<f32>, radius: f32, across: usize) -> (Vec<Point3<f32>>, Vec<Vector3<f32>>) {
+    fn ball(
+        centre: Point3<f32>,
+        radius: f32,
+        across: usize,
+    ) -> (Vec<Point3<f32>>, Vec<Vector3<f32>>) {
         let (mut points, mut normals) = (Vec::new(), Vec::new());
         for i in 0..across {
             for j in 0..across {
@@ -721,7 +732,11 @@ mod tests {
         points.extend(far);
         let found = pieces(&points, 12.0).unwrap();
         assert_eq!(found.len(), 2, "two separated balls should be two pieces");
-        assert_eq!(found[0].len(), near_count, "both balls have the same number of points");
+        assert_eq!(
+            found[0].len(),
+            near_count,
+            "both balls have the same number of points"
+        );
         // Largest first, and every point accounted for exactly once.
         let mut all: Vec<u32> = found.iter().flatten().copied().collect();
         all.sort_unstable();
@@ -754,11 +769,21 @@ mod tests {
         normals.extend(clutter_normals);
 
         let found = isolate(&dressed(points, normals), None).unwrap();
-        assert!(found.surface_removed, "the flat surface should have been taken out");
-        assert_eq!(found.cloud.points.len(), kept_count,
-                   "should be exactly the ball: {} of {} kept", found.cloud.points.len(), kept_count);
-        assert!(found.kept.iter().all(|&k| k as usize >= desk),
-                "a desk point survived isolation");
+        assert!(
+            found.surface_removed,
+            "the flat surface should have been taken out"
+        );
+        assert_eq!(
+            found.cloud.points.len(),
+            kept_count,
+            "should be exactly the ball: {} of {} kept",
+            found.cloud.points.len(),
+            kept_count
+        );
+        assert!(
+            found.kept.iter().all(|&k| k as usize >= desk),
+            "a desk point survived isolation"
+        );
         assert_eq!(found.cloud.colors.len(), found.cloud.points.len());
         assert_eq!(found.cloud.normals.len(), found.cloud.points.len());
     }
@@ -770,7 +795,10 @@ mod tests {
         let (points, normals) = sheet(350.0, 120.0, 3.0);
         let whole = points.len();
         let found = isolate(&dressed(points, normals), None).unwrap();
-        assert!(!found.surface_removed, "it removed the very thing being scanned");
+        assert!(
+            !found.surface_removed,
+            "it removed the very thing being scanned"
+        );
         assert_eq!(found.cloud.points.len(), whole);
     }
 
@@ -785,7 +813,10 @@ mod tests {
         }
         let found = isolate(&dressed(points, normals), None).unwrap();
         assert!(!found.surface_removed);
-        assert!(found.pieces >= 4, "the scattered bits should be separate pieces");
+        assert!(
+            found.pieces >= 4,
+            "the scattered bits should be separate pieces"
+        );
         assert_eq!(found.cloud.points.len(), object);
     }
 
@@ -808,10 +839,17 @@ mod tests {
         let (bit, _) = ball(Point3::new(350.0, 0.0, 300.0), 6.0, 6);
         points.extend(bit);
         let n = points.len();
-        let bare = Cloud { points, colors: vec![[9, 9, 9]; n], normals: Vec::new() };
+        let bare = Cloud {
+            points,
+            colors: vec![[9, 9, 9]; n],
+            normals: Vec::new(),
+        };
         let found = isolate(&bare, None).unwrap();
         assert_eq!(found.cloud.points.len(), object);
-        assert!(found.cloud.normals.is_empty(), "normals were invented from nowhere");
+        assert!(
+            found.cloud.normals.is_empty(),
+            "normals were invented from nowhere"
+        );
     }
 
     #[test]
@@ -829,7 +867,10 @@ mod tests {
 
     #[test]
     fn a_silly_gap_is_refused() {
-        let cloud = dressed(ball(Point3::origin(), 10.0, 10).0, ball(Point3::origin(), 10.0, 10).1);
+        let cloud = dressed(
+            ball(Point3::origin(), 10.0, 10).0,
+            ball(Point3::origin(), 10.0, 10).1,
+        );
         assert!(isolate(&cloud, Some(0.0)).is_err());
         assert!(isolate(&cloud, Some(f32::NAN)).is_err());
     }
@@ -839,13 +880,20 @@ mod tests {
         let mut points = Vec::new();
         for x in 0..40 {
             for y in 0..40 {
-                points.push(Point3::new(x as f32 * 2.0 - 40.0, y as f32 * 2.0 - 40.0, 300.0));
+                points.push(Point3::new(
+                    x as f32 * 2.0 - 40.0,
+                    y as f32 * 2.0 - 40.0,
+                    300.0,
+                ));
             }
         }
         let normals = estimate_normals(&points, 5.0, -Vector3::z()).unwrap();
         assert_eq!(normals.len(), points.len());
         let judged = normals.iter().filter(|n| n.norm() > 0.5).count();
-        assert!(judged > points.len() * 9 / 10, "only {judged} normals were worked out");
+        assert!(
+            judged > points.len() * 9 / 10,
+            "only {judged} normals were worked out"
+        );
         for normal in normals.iter().filter(|n| n.norm() > 0.5) {
             assert!(
                 (normal.z + 1.0).abs() < 0.05,
@@ -865,7 +913,10 @@ mod tests {
         for towards in [Vector3::z(), -Vector3::z()] {
             let normals = estimate_normals(&points, 3.0, towards).unwrap();
             for normal in normals.iter().filter(|n| n.norm() > 0.5) {
-                assert!(normal.dot(&towards) >= 0.0, "{normal:?} faces away from {towards:?}");
+                assert!(
+                    normal.dot(&towards) >= 0.0,
+                    "{normal:?} faces away from {towards:?}"
+                );
             }
         }
     }
@@ -889,12 +940,20 @@ mod tests {
         }
         let normals = estimate_normals(&points, 0.5, -Vector3::z()).unwrap();
         let judged = normals.iter().filter(|n| n.norm() > 0.5).count();
-        assert!(judged > points.len() / 2, "only {judged} of {} were judged", points.len());
+        assert!(
+            judged > points.len() / 2,
+            "only {judged} of {} were judged",
+            points.len()
+        );
     }
 
     #[test]
     fn an_empty_cloud_has_no_normals_and_does_not_fall_over() {
-        assert!(estimate_normals(&[], 2.0, -Vector3::z()).unwrap().is_empty());
+        assert!(
+            estimate_normals(&[], 2.0, -Vector3::z())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     use super::*;

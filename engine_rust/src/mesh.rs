@@ -96,7 +96,10 @@ impl Default for CloudSurfaceSettings {
         // Measured on a real POP 4 scan: the points spanned 270 x 152 x 131
         // mm, the untrimmed surface 297 x 233 x 214, and trimming the
         // thinnest tenth brought it back to 276 x 156 x 129.
-        Self { depth: 8, trim: 0.10 }
+        Self {
+            depth: 8,
+            trim: 0.10,
+        }
     }
 }
 
@@ -138,7 +141,9 @@ pub fn cloud_surface(
     Ok((
         Surface {
             vertices: vertices
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|v| Point3::new(v[0], v[1], v[2]))
                 .collect(),
             normals: builder.normals().as_slice().to_vec(),
@@ -292,8 +297,13 @@ mod tests {
     #[test]
     fn poisson_fits_a_surface_to_a_cloud_with_no_views_behind_it() {
         let (points, normals) = oriented_ball(25.0, 60);
-        let (surface, _) = cloud_surface(&points, &normals, CloudSurfaceSettings::default()).unwrap();
-        assert!(surface.triangles() > 1000, "only {} triangles", surface.triangles());
+        let (surface, _) =
+            cloud_surface(&points, &normals, CloudSurfaceSettings::default()).unwrap();
+        assert!(
+            surface.triangles() > 1000,
+            "only {} triangles",
+            surface.triangles()
+        );
         for across in surface_extent(&surface) {
             assert!(
                 (across - 50.0).abs() < 1.5,
@@ -301,7 +311,12 @@ mod tests {
             );
         }
         assert_eq!(surface.normals.len(), surface.vertices.len() * 3);
-        assert!(surface.indices.iter().all(|&i| (i as usize) < surface.vertices.len()));
+        assert!(
+            surface
+                .indices
+                .iter()
+                .all(|&i| (i as usize) < surface.vertices.len())
+        );
     }
 
     #[test]
@@ -315,10 +330,24 @@ mod tests {
             .filter(|(p, _)| p.z > 0.0)
             .map(|(p, n)| (*p, *n))
             .unzip();
-        let untrimmed =
-            cloud_surface(&points, &normals, CloudSurfaceSettings { depth: 8, trim: 0.0 }).unwrap();
-        let trimmed =
-            cloud_surface(&points, &normals, CloudSurfaceSettings { depth: 8, trim: 0.25 }).unwrap();
+        let untrimmed = cloud_surface(
+            &points,
+            &normals,
+            CloudSurfaceSettings {
+                depth: 8,
+                trim: 0.0,
+            },
+        )
+        .unwrap();
+        let trimmed = cloud_surface(
+            &points,
+            &normals,
+            CloudSurfaceSettings {
+                depth: 8,
+                trim: 0.25,
+            },
+        )
+        .unwrap();
         assert_eq!(untrimmed.1.vertices, 0, "nothing should be cut at trim 0");
         assert!(trimmed.1.vertices > 0, "trimming removed nothing");
         assert!(
@@ -339,8 +368,20 @@ mod tests {
     #[test]
     fn poisson_refuses_settings_it_cannot_work_with() {
         let (points, normals) = oriented_ball(25.0, 20);
-        for silly in [CloudSurfaceSettings { depth: 2, trim: 0.1 }, CloudSurfaceSettings { depth: 8, trim: 1.5 }] {
-            assert!(cloud_surface(&points, &normals, silly).is_err(), "{silly:?}");
+        for silly in [
+            CloudSurfaceSettings {
+                depth: 2,
+                trim: 0.1,
+            },
+            CloudSurfaceSettings {
+                depth: 8,
+                trim: 1.5,
+            },
+        ] {
+            assert!(
+                cloud_surface(&points, &normals, silly).is_err(),
+                "{silly:?}"
+            );
         }
     }
     use super::*;

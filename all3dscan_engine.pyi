@@ -87,6 +87,215 @@ class Pop4Sensor:
     @property
     def closed(self) -> bool: ...
 
+class PikaSensor:
+    """The Creality Pika over USB: its infrared depth camera, as the driver
+    hands it over.
+
+    The Pika sends two buffers per frame period. capture() waits for a period to
+    complete and returns the first of its two buffers — the first one the driver
+    gave up, not the brighter one. second() is the other, and difference() is
+    second minus first, which is where the projected pattern is if the two
+    buffers are two exposures at all.
+
+    The order they arrive in is not which is which: over one 24-buffer run the
+    dimmer of the pair came first in nine periods and second in two. The device
+    labels each buffer itself — exposure_slots is that label, and it is what
+    says which buffer is ambient and which pattern-lit. Without it, neither is
+    called either. There is no laser decoder yet, so a Pika frame is an infrared
+    image rather than a range image: no points, no depth, no colour.
+    """
+
+    def __init__(self, fps: int | None = None) -> None:
+        """Opens the depth node and starts it streaming at fps (pika_default_fps
+        by default), which the camera may round to the rate it really runs at.
+        Raises OSError with the reason if there is no Pika to read."""
+    def __enter__(self) -> "PikaSensor": ...
+    def __exit__(self, *exc_info: object) -> None: ...
+    def capture(self, timeout_ms: int = 1000) -> npt.NDArray[np.uint8] | None:
+        """Waits up to timeout_ms for one frame period to complete and returns
+        the first of its two buffers as a (height, width) uint8 array; None if
+        none came, which last_error says the reason for."""
+    def difference(self) -> npt.NDArray[np.int16]:
+        """The newest period's second buffer minus its first, as a
+        (height, width) int16 array. Where the projected pattern is, if the two
+        buffers are two exposures at all — which of the two is which is only
+        known when exposure_slots says so, so the sign is part of the answer. A
+        (0, 0) array before the first capture."""
+    def second(self) -> npt.NDArray[np.uint8]:
+        """The newest period's second buffer: the one the driver handed over
+        after the one capture() returned, as a (height, width) uint8 array. A
+        (0, 0) array before the first capture, like difference().
+
+        Not called the ambient or unlit buffer: exposure_slots is what says
+        which of the two is which, and only when the device said so."""
+    def illuminate(self, preset: str) -> None:
+        """Drives the projector with a named illumination preset — the names
+        are pika_illumination_presets(), and "speckle-lit" is the combination
+        measured on the bench to produce the alternation in level the depth
+        camera's two buffers per period show. Raises OSError when a gate did not
+        take the value it
+        was told, which is the difference between a lit projector and a scan
+        with nothing projected in it. A modifier the unit's own work mode pins
+        is not an error: it shows up in unrestored_illumination instead."""
+    def dark(self) -> None:
+        """Puts the emitters out: the gates to 0 first, then the modifiers and
+        the exposure back to what they were found at. close() does this on the
+        way down, so a scanner this engine lit does not stay lit."""
+    def set_exposure(self, value: int) -> None:
+        """Asks the unit to integrate at `value` — the infrared exposure, which
+        the device reports as 10..3000 in steps of 10 and holds at 1000 until
+        something asks otherwise.
+
+        The alternation in level the Pika's two buffers per period show is only
+        visible if the dimmer of them still has something to integrate, and the
+        exposure it was measured at on the bench is not the default. A value the
+        unit will not take is not an error: what it holds instead shows up in
+        unrestored_illumination. dark() puts the exposure back with the light."""
+    @property
+    def lit(self) -> bool:
+        """Whether a gate reads non-zero: the projector is emitting light."""
+    @property
+    def lit_gates(self) -> list[int]:
+        """Which gates those are, so a light left on can be named."""
+    @property
+    def illumination(self) -> list[tuple[int, int]]:
+        """What the illumination properties read as, as (property, value).
+        Only properties this session has written or probed are in it; a sensor
+        that has only captured has asked nothing of the unit and reads empty."""
+    def probe_illumination(self) -> list[tuple[int, int]]:
+        """Reads every illumination property off the unit and writes none of
+        them, returning what it holds as (property, value) pairs.
+
+        This is the question "what did the last program leave behind?". A
+        scanner this engine lit is dark by the time close() returns; a scanner
+        something else died inside is still shining, and this is how the next
+        program finds out. After it, lit and lit_gates speak for the device
+        rather than for this session."""
+    @property
+    def unrestored_illumination(self) -> list[tuple[int, int, int]]:
+        """Properties the device left off target, as (property, value it holds,
+        value wanted). A gate in that list is light; a modifier is the unit
+        holding its own mode."""
+    @property
+    def illumination_refusals(self) -> list[tuple[int, str]]:
+        """Writes the device refused, as (property, reason) pairs."""
+
+    def close(self) -> None:
+        """Puts the emitters out, then lets the camera go. Calls after this
+        raise ValueError."""
+    @property
+    def levels_alternate(self) -> bool:
+        """Whether the newest period's two buffers really sit at different
+        exposure levels. False means the two of it cannot be told apart, so
+        difference() is noise and the frame should be dropped. Says nothing
+        about which of the two is which."""
+    @property
+    def exposure_slots(self) -> tuple[int, int] | None:
+        """The device's own exposure label for the newest period's two buffers,
+        in the order they arrived: 0 is ambient, 1 is pattern-lit. (0, 1) is
+        therefore not the same period as (1, 0).
+
+        None means the metadata did not give a safe answer for that period —
+        missing, late, or self-contradictory — which is unknown identity, not a
+        guess to be sorted out by brightness. A label is accepted only when the
+        V4L2 packet that carried it names that exact buffer and its clock lies
+        inside metadata_window_us."""
+    @property
+    def exposure_slots_validated(self) -> bool:
+        """Whether exposure_slots came from that packet ownership and time
+        window. False means the newest period has no safe identity — not that a
+        fallback label is being shown as though it were measured."""
+    @property
+    def metadata_error(self) -> str:
+        """What the metadata node last said against itself; empty when it has
+        been reading cleanly. Read this when exposure_slots_validated is False:
+        a non-empty answer says there was no metadata to label the buffers with,
+        which is a different fault from the device labelling them ambiguously."""
+    @property
+    def metadata_window_us(self) -> int:
+        """The window metadata records are accepted by, in microseconds: half
+        the negotiated frame period, floored at the delay the device's own
+        record burst measures at (0 to 3518 us over one measured run)."""
+    @property
+    def metadata_streamed(self) -> bool:
+        """Whether the depth node's metadata companion opened and is streaming.
+
+        Check this first when exposure_slots answers None for every period: it
+        is the difference between the device having nothing to say about a
+        buffer and this program never having asked for it."""
+    @property
+    def metadata_records(self) -> int:
+        """How many metadata records the node has produced since this sensor
+        opened. Non-zero with exposure_slots still None means the records
+        arrived and did not survive association; zero with metadata_streamed
+        true means the node is open and saying nothing."""
+    @property
+    def metadata_record_bytes(self) -> int:
+        """What the metadata node says one record is, in bytes; 0 when it
+        streams a format that does not describe a record width, which is what a
+        UVC payload-header stream does."""
+    @property
+    def dropped_buffers(self) -> int:
+        """Buffers the camera sent that could not be paired — one of a period
+        missing — since opening."""
+    @property
+    def errored_buffers(self) -> int:
+        """Buffers refused because the driver said they came through damaged,
+        since opening. Counted apart from dropped_buffers: this is the device
+        reporting a fault, that is this reader failing to keep up."""
+    @property
+    def sequence_gaps(self) -> int:
+        """Buffers the driver's own numbering says were delivered and never
+        arrived, since opening. A stream can look even by timestamp and still
+        have holes in it, and this is the only way to see them. A driver that
+        does not number its buffers leaves this at zero, which is not a promise
+        that none are missing."""
+    @property
+    def missing_buffers(self) -> int:
+        """The buffers the driver's numbering says are missing from the newest
+        period, between the two that were paired. Non-zero means the two buffers
+        of the frame being looked at are not neighbours in the stream, however
+        close their timestamps are."""
+    @property
+    def last_buffer_flags(self) -> int:
+        """The flags the driver stamped the newest buffer it handed over with,
+        raw. errored_buffers is the one of these the pairing acts on:
+        V4L2_BUF_FLAG_ERROR, 0x40, "buffer is ready, but the data contained
+        within is corrupted". The bits beside it mean something else — 0x4 is
+        DONE, 0x1 that the buffer is mapped — and the timestamp bits say how to
+        read the timestamps the pairing splits periods on. A Pika on the bench
+        2026-11-24 stamped every buffer 0x00012001."""
+    @property
+    def gap_us(self) -> int:
+        """How far apart the newest period's two buffers were, microseconds."""
+    @property
+    def pair_threshold_us(self) -> int:
+        """The gap the pairer is currently using to separate one frame period
+        from the next, in microseconds. It starts at half the negotiated frame
+        period and widens when the buffers themselves show that periods sit
+        further apart than that."""
+    @property
+    def width(self) -> int: ...
+    @property
+    def height(self) -> int: ...
+    @property
+    def fps(self) -> int:
+        """The rate the depth camera agreed to run at, which is not always the
+        one asked for."""
+    @property
+    def frame_index(self) -> int: ...
+    @property
+    def connected(self) -> bool:
+        """Whether the depth node is still there; False once it has unplugged,
+        after which capture() never gives another frame."""
+    @property
+    def backend(self) -> str: ...
+    @property
+    def last_error(self) -> str:
+        """Why the last call that failed did, such as a capture returning None."""
+    @property
+    def closed(self) -> bool: ...
+
 class Fusion:
     """Builds one point cloud out of a scan's frames.
 
@@ -156,6 +365,25 @@ def remove_speckle(
 
 def pop4_present() -> bool:
     """Whether a POP 4 is plugged in, without opening it."""
+
+def pika_present() -> bool:
+    """Whether a Pika is plugged in, without opening it."""
+
+def pika_default_fps() -> int:
+    """The rate a Pika's depth camera is asked for when nothing was chosen. The
+    camera may settle on a different one, which a PikaSensor's fps says."""
+
+def pika_illumination_presets() -> list[str]:
+    """The illumination presets a PikaSensor's illuminate() takes, by name.
+    "speckle-lit" is the combination measured on the bench to produce the
+    alternation in level the depth camera's two buffers per period show; the
+    others are the single emitters."""
+
+def available_sensors() -> list[str]:
+    """The sensors this machine can be asked for right now, by the key the
+    device list uses for each: "mock" always, "pop4" when a POP 4 is on USB,
+    "pika" when a Pika's depth node is. Opening one that is not here raises
+    OSError saying why."""
 
 class MockDepthSensor:
     """The mock depth camera from hw_cpp.

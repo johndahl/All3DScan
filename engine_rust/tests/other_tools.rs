@@ -8,10 +8,12 @@
 
 use std::path::{Path, PathBuf};
 
-use all3dscan_engine::interchange::{read, Scene};
+use all3dscan_engine::interchange::{Scene, read};
 
 fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/from_other_tools").join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/from_other_tools")
+        .join(name)
 }
 
 /// Every vertex's distance from the middle of the box it fills. For a
@@ -47,7 +49,10 @@ fn blenders_own_files_read_as_the_sphere_blender_made() {
         // Blender splits vertices at its seams when it exports PLY, so the
         // count varies by format; every corner must still point somewhere.
         assert!(
-            scene.indices.iter().all(|&i| (i as usize) < scene.points.len()),
+            scene
+                .indices
+                .iter()
+                .all(|&i| (i as usize) < scene.points.len()),
             "{name} has a triangle pointing past its vertices"
         );
     }
@@ -67,9 +72,17 @@ fn the_text_and_binary_forms_of_one_file_agree() {
 #[test]
 fn a_colour_per_vertex_written_by_another_tool_comes_through() {
     let scene = read(&fixture("blender_icosphere.ply")).unwrap();
-    assert!(scene.has_colors(), "Blender wrote a colour per vertex and it was lost");
     assert!(
-        scene.colors.iter().collect::<std::collections::HashSet<_>>().len() > 1,
+        scene.has_colors(),
+        "Blender wrote a colour per vertex and it was lost"
+    );
+    assert!(
+        scene
+            .colors
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            > 1,
         "every vertex came back the same colour"
     );
 }

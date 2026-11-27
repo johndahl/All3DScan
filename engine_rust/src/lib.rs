@@ -5,6 +5,11 @@ pub mod fusion;
 pub mod hw;
 pub mod interchange;
 pub mod mesh;
+pub mod pika;
+pub mod pika_calibration;
+pub mod pika_metadata;
+pub mod pika_replay;
+
 pub mod processing;
 
 /// All3DScan's processing engine, imported by the PyQt6 GUI.
@@ -27,6 +32,8 @@ mod all3dscan_engine {
 
     use crate::processing::ProcessingError;
     use crate::{fitting, fusion, hw, interchange, mesh, processing};
+
+    type Projected<'py> = (Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<bool>>);
 
     /// The mock depth camera from hw_cpp.
     ///
@@ -453,6 +460,419 @@ mod all3dscan_engine {
         }
     }
 
+    /// The Creality Pika over USB: its infrared depth camera, as the driver
+    /// hands it over.
+    ///
+    /// The Pika sends two buffers per frame period. capture() waits for a period
+    /// to complete and hands back the first of its two buffers — the first one
+    /// the driver gave up, not the brighter one; second() is the other, and
+    /// difference() is second minus first, which is where the projected pattern
+    /// is if the two buffers are two exposures at all. Which of them is which
+    /// has not been measured, so neither is called lit or ambient. There is no
+    /// laser decoder yet, so a Pika frame is an infrared image rather than a
+    /// range image: no points, no depth, no colour.
+    #[pyclass(frozen)]
+    struct PikaSensor {
+        // None once closed. Captures from different threads take turns.
+        sensor: Mutex<Option<hw::PikaSensor>>,
+        // Kept outside the lock, so reading them never waits on a capture.
+        width: u32,
+        height: u32,
+        fps: u32,
+        frame_index: AtomicU64,
+    }
+
+    #[pymethods]
+    impl PikaSensor {
+        #[new]
+        #[pyo3(signature = (fps = None))]
+        fn new(py: Python<'_>, fps: Option<u32>) -> PyResult<Self> {
+            let sensor = py
+                .detach(|| hw::PikaSensor::open(fps.unwrap_or_else(hw::pika_default_fps)))
+                .map_err(|e| PyOSError::new_err(e.what().to_owned()))?;
+            let (width, height, fps) = (sensor.width(), sensor.height(), sensor.fps());
+            Ok(Self {
+                sensor: Mutex::new(Some(sensor)),
+                width,
+                height,
+                fps,
+                frame_index: AtomicU64::new(0),
+            })
+        }
+
+        /// Waits up to timeout_ms for one frame period to complete, and hands
+        /// back the first of its two buffers as a (height, width) uint8 array.
+        /// None if no period completed in time, which last_error says the reason
+        /// for.
+        #[pyo3(signature = (timeout_ms = 1000))]
+        fn capture<'py>(
+            &self,
+            py: Python<'py>,
+            timeout_ms: i32,
+        ) -> PyResult<Option<Bound<'py, PyArray2<u8>>>> {
+            let ir = py.detach(|| -> PyResult<Option<Vec<u8>>> {
+                let Some(frame) = self
+                    .with(|sensor| sensor.capture(timeout_ms))?
+                    .map_err(|e| PyOSError::new_err(e.what().to_owned()))?
+                else {
+                    return Ok(None);
+                };
+                self.frame_index.store(frame.index, Ordering::Relaxed);
+                Ok(Some(frame.ir))
+            })?;
+            ir.map(|ir| gray_image(py, ir, self.height, self.width))
+                .transpose()
+        }
+
+        /// The newest period's second buffer minus its first, as int16. Where
+        /// the projected pattern is, if the two buffers are two exposures at
+        /// all; which of the two is which is only known when exposure_slots
+        /// says so, so the sign is part of the answer. Empty — a (0, 0) array —
+        /// before the first capture.
+        fn difference<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<i16>>> {
+            let values = self.with(|sensor| sensor.difference())?;
+            let (height, width) = self.image_shape(values.len());
+            PyArray1::<i16>::from_vec(py, values).reshape([height, width])
+        }
+
+        /// The newest period's second buffer: the one the driver handed over
+        /// after the one capture() returned, as a (height, width) uint8 array.
+        /// Empty — a (0, 0) array — before the first capture, like difference().
+        ///
+        /// Not called the ambient or unlit buffer: exposure_slots is what says
+        /// which of the two is which, and only when the device said so.
+        fn second<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u8>>> {
+            let pixels = self.with(|sensor| sensor.second())?;
+            let (height, width) = self.image_shape(pixels.len());
+            PyArray1::<u8>::from_vec(py, pixels).reshape([height, width])
+        }
+
+        /// The device's exposure tags for the newest period, in arrival order.
+        /// `(0, 1)` means its first buffer is ambient and second pattern-lit;
+        /// `(1, 0)` is the reverse. None means metadata was missing, late, or
+        /// contradictory. Tags are accepted only when their V4L2 packet sequence
+        /// identifies the corresponding image buffer and their clocks lie inside
+        /// the association window.
+        #[getter]
+        fn exposure_slots(&self) -> PyResult<Option<(u16, u16)>> {
+            self.with(|sensor| sensor.exposure_slots().map(|slots| (slots[0], slots[1])))
+        }
+
+        /// Whether `exposure_slots` was validated by packet ownership and its
+        /// time window. False means the newest period has no safe identity, not
+        /// that a fallback label is being presented as measured.
+        #[getter]
+        fn exposure_slots_validated(&self) -> PyResult<bool> {
+            self.with(|sensor| sensor.exposure_slots_validated())
+        }
+
+        /// What the metadata node last said against itself — empty when it has
+        /// been reading cleanly. Read this with `exposure_slots_validated`
+        /// being False: a non-empty answer here says there was no metadata to
+        /// label the buffers with, which is a different fault from the device
+        /// labelling them ambiguously.
+        #[getter]
+        fn metadata_error(&self) -> PyResult<String> {
+            self.with(|sensor| sensor.metadata_error())
+        }
+
+        /// The window metadata records are associated by, in microseconds: half
+        /// the negotiated frame period, floored at the delay the device's own
+        /// record burst measures at.
+        #[getter]
+        fn metadata_window_us(&self) -> PyResult<u64> {
+            self.with(|sensor| sensor.metadata_window_us())
+        }
+
+        /// Whether the depth node's metadata companion opened and is streaming.
+        /// False means the device's own label for each buffer was never there to
+        /// ask for — a different fault from a label that arrives late or
+        /// contradicts itself, and the one to check first when exposure_slots
+        /// answers None for every period.
+        #[getter]
+        fn metadata_streamed(&self) -> PyResult<bool> {
+            self.with(|sensor| sensor.metadata_streamed())
+        }
+
+        /// How many metadata records the node has produced since this sensor
+        /// opened. Non-zero with exposure_slots still None means the records
+        /// arrived and did not survive association; zero with metadata_streamed
+        /// true means the node is open and saying nothing.
+        #[getter]
+        fn metadata_records(&self) -> PyResult<u64> {
+            self.with(|sensor| sensor.metadata_records())
+        }
+
+        /// What the metadata node says one record is, in bytes; 0 when it
+        /// streams a format that does not describe a record width, which is what
+        /// a UVC payload-header stream does.
+        #[getter]
+        fn metadata_record_bytes(&self) -> PyResult<u32> {
+            self.with(|sensor| sensor.metadata_record_bytes())
+        }
+
+        /// Whether the newest period's two buffers really sit at different
+        /// exposure levels. False means the two of it cannot be told apart, so
+        /// difference() is noise and the frame should be dropped. Says nothing
+        /// about which of the two is which.
+        #[getter]
+        fn levels_alternate(&self) -> PyResult<bool> {
+            self.with(|sensor| sensor.levels_alternate())
+        }
+
+        /// Buffers the camera sent that could not be paired — one of a period
+        /// missing — since opening. A number that grows is a stream that is not
+        /// keeping up.
+        #[getter]
+        fn dropped_buffers(&self) -> PyResult<u64> {
+            self.with(|sensor| sensor.dropped_buffers())
+        }
+
+        /// Buffers refused because the driver said they came through damaged,
+        /// since opening. Counted apart from dropped_buffers(): this is the
+        /// device reporting a fault, that is this reader failing to keep up.
+        #[getter]
+        fn errored_buffers(&self) -> PyResult<u64> {
+            self.with(|sensor| sensor.errored_buffers())
+        }
+
+        /// Buffers the driver's own numbering says were delivered and never
+        /// arrived, since opening. A stream can look even by timestamp and still
+        /// have holes in it, and this is the only way to see them: a driver that
+        /// does not number its buffers leaves this at zero, which is not a
+        /// promise that none are missing.
+        #[getter]
+        fn sequence_gaps(&self) -> PyResult<u64> {
+            self.with(|sensor| sensor.sequence_gaps())
+        }
+
+        /// The buffers the driver's numbering says are missing from the newest
+        /// period, between the two that were paired. Non-zero means the two
+        /// buffers of the frame being looked at are not neighbours in the
+        /// stream, however close their timestamps are.
+        #[getter]
+        fn missing_buffers(&self) -> PyResult<u64> {
+            self.with(|sensor| sensor.missing_buffers())
+        }
+
+        /// The flags the driver stamped the newest buffer it handed over with,
+        /// raw. errored_buffers() is the one bit of these the pairing acts on:
+        /// V4L2_BUF_FLAG_ERROR, 0x40, "buffer is ready, but the data contained
+        /// within is corrupted". The bits beside it mean something else — 0x4 is
+        /// DONE, 0x1 that the buffer is mapped — so the count and the raw stamp
+        /// are read together, not by guessing which bit was which. A Pika on the
+        /// bench 2026-11-24 stamped every buffer 0x00012001: mapped, monotonic
+        /// timestamps, start-of-exposure source, and the corrupted bit never set.
+        #[getter]
+        fn last_buffer_flags(&self) -> PyResult<u32> {
+            self.with(|sensor| sensor.last_buffer_flags())
+        }
+
+        /// How far apart the newest period's two buffers were, in microseconds.
+        #[getter]
+        fn gap_us(&self) -> PyResult<u64> {
+            self.with(|sensor| sensor.gap_us())
+        }
+
+        /// The gap that separates the two buffers of one period from the two of
+        /// the next, at the rate the node runs at, in microseconds.
+        #[getter]
+        fn pair_threshold_us(&self) -> PyResult<u64> {
+            self.with(|sensor| sensor.pair_threshold_us())
+        }
+
+        #[getter]
+        fn width(&self) -> u32 {
+            self.width
+        }
+
+        #[getter]
+        fn height(&self) -> u32 {
+            self.height
+        }
+
+        /// The rate the depth camera agreed to run at, which is not always the
+        /// one asked for.
+        #[getter]
+        fn fps(&self) -> u32 {
+            self.fps
+        }
+
+        #[getter]
+        fn frame_index(&self) -> u64 {
+            self.frame_index.load(Ordering::Relaxed)
+        }
+
+        /// Whether the depth node is still there. False once the scanner has
+        /// unplugged, after which capture() never gives another frame: close
+        /// this one and open a new one.
+        #[getter]
+        fn connected(&self) -> bool {
+            self.lock().as_ref().is_some_and(hw::PikaSensor::connected)
+        }
+
+        #[getter]
+        fn backend(&self) -> PyResult<String> {
+            self.with(|sensor| sensor.backend_name())
+        }
+
+        /// Why the last call that failed did, such as a capture that returned None.
+        #[getter]
+        fn last_error(&self) -> PyResult<String> {
+            self.with(|sensor| sensor.last_error())
+        }
+        /// Drives the projector with a named illumination preset — the names are
+        /// pika_illumination_presets(), and "speckle-lit" is the combination
+        /// measured on the bench to produce the alternation in level the depth
+        /// camera's two buffers per period show.
+        ///
+        /// OSError says a gate did not take the value it was told, which is the
+        /// difference between a lit projector and a scan with nothing projected
+        /// in it. A modifier the unit's own work mode pins is not an error; it
+        /// shows up in unrestored_illumination instead.
+        fn illuminate(&self, py: Python<'_>, preset: &str) -> PyResult<()> {
+            py.detach(|| self.with(|sensor| sensor.illuminate(preset)))?
+                .map_err(PyOSError::new_err)
+        }
+
+        /// Puts the emitters out: the gates to 0 first, then the modifiers and
+        /// the exposure back to what they were found at. close() does this on
+        /// the way down, so a scanner this engine lit does not stay lit.
+        fn dark(&self, py: Python<'_>) -> PyResult<()> {
+            py.detach(|| self.with(|sensor| sensor.dark()))?
+                .map_err(PyOSError::new_err)
+        }
+
+        /// Asks the unit to integrate at `value` — the infrared exposure, which
+        /// the device reports as 10..3000 in steps of 10 and holds at 1000 until
+        /// something asks otherwise.
+        ///
+        /// The alternation in level the Pika's two buffers per period show is
+        /// only visible if the dimmer of them still has something to integrate,
+        /// and the exposure it was measured at on the bench is not the default.
+        /// A value
+        /// the unit will not take is not an error: what it holds instead shows up
+        /// in unrestored_illumination. dark() puts the exposure back with the
+        /// light, so a scan that needed a longer window does not leave the next
+        /// one tuned to a light that is no longer shining.
+        fn set_exposure(&self, py: Python<'_>, value: i32) -> PyResult<()> {
+            py.detach(|| self.with(|sensor| sensor.set_exposure(value)))?
+                .map_err(PyOSError::new_err)
+        }
+
+        /// Whether a gate reads non-zero: the projector is emitting light.
+        #[getter]
+        fn lit(&self) -> PyResult<bool> {
+            self.with(|sensor| sensor.lit())
+        }
+
+        /// Which gates those are, so a light left on can be named rather than
+        /// counted.
+        #[getter]
+        fn lit_gates(&self) -> PyResult<Vec<u32>> {
+            self.with(|sensor| sensor.lit_gates())
+        }
+
+        /// What the illumination properties read as, as (property, value) pairs.
+        #[getter]
+        fn illumination(&self) -> PyResult<Vec<(u32, i32)>> {
+            self.with(|sensor| sensor.illumination())
+        }
+
+        /// Reads every illumination property off the unit and writes none of
+        /// them, returning what it holds as (property, value) pairs.
+        ///
+        /// This is the question "what did the last program leave behind?". A
+        /// scanner this engine lit is dark by the time close() returns; a scanner
+        /// something else died inside is still shining, and this is how the next
+        /// program finds out. After it, `lit` and `lit_gates` speak for the
+        /// device rather than for this session.
+        fn probe_illumination(&self, py: Python<'_>) -> PyResult<Vec<(u32, i32)>> {
+            py.detach(|| self.with(|sensor| sensor.probe_illumination()))?
+                .map_err(PyOSError::new_err)
+        }
+
+        /// Properties the device left somewhere other than they were asked to
+        /// be, as (property, value it holds, value wanted). A gate in that list
+        /// is light; a modifier is the unit holding its own mode.
+        #[getter]
+        fn unrestored_illumination(&self) -> PyResult<Vec<(u32, i32, i32)>> {
+            self.with(|sensor| sensor.unrestored())
+        }
+
+        /// Writes the device refused, as (property, reason) pairs.
+        #[getter]
+        fn illumination_refusals(&self) -> PyResult<Vec<(u32, String)>> {
+            self.with(|sensor| sensor.illumination_refusals())
+        }
+
+        #[getter]
+        fn closed(&self) -> bool {
+            self.lock().is_none()
+        }
+
+        /// Lets the camera go. Calls after this raise ValueError.
+        fn close(&self, py: Python<'_>) {
+            py.detach(|| drop(self.lock().take()));
+        }
+
+        fn __enter__(slf: Py<Self>) -> Py<Self> {
+            slf
+        }
+
+        fn __exit__(
+            &self,
+            py: Python<'_>,
+            _type: Option<Bound<'_, PyAny>>,
+            _value: Option<Bound<'_, PyAny>>,
+            _traceback: Option<Bound<'_, PyAny>>,
+        ) {
+            self.close(py);
+        }
+    }
+
+    impl PikaSensor {
+        fn lock(&self) -> std::sync::MutexGuard<'_, Option<hw::PikaSensor>> {
+            self.sensor.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn with<R>(&self, f: impl FnOnce(&mut hw::PikaSensor) -> R) -> PyResult<R> {
+            match self.lock().as_mut() {
+                Some(sensor) => Ok(f(sensor)),
+                None => Err(PyValueError::new_err("the Pika is closed")),
+            }
+        }
+
+        /// The (height, width) to hand an image back as: the frame's size when
+        /// there are pixels, and (0, 0) when there are none. Before the first
+        /// capture there is no image to describe, and reshaping an empty buffer
+        /// to the frame's size would raise rather than say so.
+        fn image_shape(&self, pixels: usize) -> (usize, usize) {
+            if pixels == 0 {
+                (0, 0)
+            } else {
+                (self.height as usize, self.width as usize)
+            }
+        }
+    }
+
+    /// A row-major buffer of pixels as a (height, width) uint8 image. No
+    /// pixels means there is no image rather than one of the wrong size, so it
+    /// comes back (0, 0) instead of failing to reshape.
+    fn gray_image<'py>(
+        py: Python<'py>,
+        pixels: Vec<u8>,
+        height: u32,
+        width: u32,
+    ) -> PyResult<Bound<'py, PyArray2<u8>>> {
+        let shape = if pixels.is_empty() {
+            [0, 0]
+        } else {
+            [height as usize, width as usize]
+        };
+        PyArray1::<u8>::from_vec(py, pixels).reshape(shape)
+    }
+
     fn parse_light(light: &str) -> PyResult<hw::Light> {
         match light {
             "projector" => Ok(hw::Light::Projector),
@@ -572,7 +992,10 @@ mod all3dscan_engine {
         let found = py
             .detach(move || processing::pieces(&cloud, gap_mm))
             .map_err(value_error)?;
-        Ok(found.into_iter().map(|piece| PyArray1::from_vec(py, piece)).collect())
+        Ok(found
+            .into_iter()
+            .map(|piece| PyArray1::from_vec(py, piece))
+            .collect())
     }
 
     /// Fits one smooth surface through a point cloud, using its normals.
@@ -608,7 +1031,10 @@ mod all3dscan_engine {
                 cloud.len()
             )));
         }
-        let settings = mesh::CloudSurfaceSettings { depth: detail, trim };
+        let settings = mesh::CloudSurfaceSettings {
+            depth: detail,
+            trim,
+        };
         let (surface, trimmed) = py
             .detach(move || mesh::cloud_surface(&cloud, &directions, settings))
             .map_err(|e| PyValueError::new_err(e.what().to_owned()))?;
@@ -638,7 +1064,7 @@ mod all3dscan_engine {
         py: Python<'py>,
         points: PyArrayLike2<'py, f32, AllowTypeChange>,
         calibration: &Bound<'py, PyDict>,
-    ) -> PyResult<(Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<bool>>)> {
+    ) -> PyResult<Projected<'py>> {
         let number = |name: &str| -> PyResult<f64> {
             calibration
                 .get_item(name)?
@@ -704,6 +1130,48 @@ mod all3dscan_engine {
     #[pyfunction]
     fn pop4_present() -> bool {
         hw::Pop4Sensor::present()
+    }
+
+    /// Whether a Pika is plugged in, without opening it. Its depth node is a
+    /// V4L2 camera, so this asks the same question of the same nodes the sensor
+    /// would open.
+    #[pyfunction]
+    fn pika_present() -> bool {
+        hw::PikaSensor::present()
+    }
+
+    /// The rate a Pika's depth camera is asked for when nothing was chosen.
+    /// The camera may settle on a different one, which the sensor's fps says.
+    #[pyfunction]
+    fn pika_default_fps() -> u32 {
+        hw::pika_default_fps()
+    }
+
+    /// The illumination presets PikaSensor.illuminate() takes, by name.
+    /// "speckle-lit" is the combination measured on the bench to produce the
+    /// alternation in level the depth camera's two buffers per period show; the
+    /// others are the
+    /// single emitters, kept so a scan can be taken with one of them and the
+    /// difference read back to say what each contributes.
+    #[pyfunction]
+    fn pika_illumination_presets() -> Vec<&'static str> {
+        crate::pika::preset_names()
+    }
+
+    /// The sensors this machine can be asked for right now, by the key the
+    /// device list uses for each: "mock" always, "pop4" when a POP 4 is on
+    /// USB, "pika" when a Pika's depth node is. Opening one that is not here
+    /// raises OSError saying why.
+    #[pyfunction]
+    fn available_sensors() -> Vec<&'static str> {
+        let mut found = vec!["mock"];
+        if hw::Pop4Sensor::present() {
+            found.push("pop4");
+        }
+        if hw::PikaSensor::present() {
+            found.push("pika");
+        }
+        found
     }
 
     /// A surface handed back to Python: vertices, their normals, and the
@@ -1352,9 +1820,21 @@ mod all3dscan_engine {
     fn scan_formats() -> Vec<(&'static str, &'static str, &'static str, bool, bool)> {
         use interchange::Format;
         [
-            (Format::Ply, "ply", "PLY, binary — points, colour, normals and mesh"),
-            (Format::PlyText, "ply-text", "PLY, text — the same, readable"),
-            (Format::Stl, "stl", "STL, binary — a mesh on its own, for printing"),
+            (
+                Format::Ply,
+                "ply",
+                "PLY, binary — points, colour, normals and mesh",
+            ),
+            (
+                Format::PlyText,
+                "ply-text",
+                "PLY, text — the same, readable",
+            ),
+            (
+                Format::Stl,
+                "stl",
+                "STL, binary — a mesh on its own, for printing",
+            ),
             (Format::StlText, "stl-text", "STL, text"),
             (Format::Obj, "obj", "OBJ — a mesh or a cloud, widely read"),
             (Format::Pcd, "pcd", "PCD — the point cloud format of PCL"),
@@ -1393,7 +1873,7 @@ mod all3dscan_engine {
                 return Err(PyValueError::new_err(format!(
                     "{other} is not a scan format: try ply, ply-text, stl, stl-text, \
                      obj, pcd or asc"
-                )))
+                )));
             }
         })
     }

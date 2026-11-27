@@ -1,5 +1,5 @@
-//! The C++ sensor layer (hw_cpp), bridged with cxx: the mock depth camera
-//! and the Revopoint POP 4.
+//! The C++ sensor layer (hw_cpp), bridged with cxx: the mock depth camera,
+//! the Revopoint POP 4 and the Creality Pika.
 //!
 //! C++ owns each frame's buffers and reuses them on the next capture, so the
 //! wrapper copies a frame into Rust `Vec`s before C++ can overwrite it. The
@@ -8,6 +8,9 @@
 
 use cxx::CxxVector;
 use nalgebra::Point3;
+use std::time::{Duration, Instant};
+
+use crate::pika_metadata::{MetadataAssociator, MetadataRecord};
 
 #[cxx::bridge(namespace = "all3dscan::hw")]
 mod ffi {
@@ -110,6 +113,107 @@ mod ffi {
         #[cxx_name = "lastError"]
         fn last_error(self: &Pop4Sensor) -> &CxxString;
     }
+
+    unsafe extern "C++" {
+        include!("all3dscan/PikaSensor.h");
+
+        /// The records drained since the last read, in arrival order. The
+        /// bridge sees them through an opaque batch with indexed accessors:
+        /// cxx carries primitives and opaque types, not a struct of ours,
+        /// because a shared struct would have to be defined in the generated
+        /// header and this header is the one the bridge includes.
+        type PikaMetadataBatch;
+        fn size(self: &PikaMetadataBatch) -> usize;
+        #[cxx_name = "packetSequence"]
+        fn packet_sequence(self: &PikaMetadataBatch, index: usize) -> u32;
+        #[cxx_name = "clockNs"]
+        fn clock_ns(self: &PikaMetadataBatch, index: usize) -> u64;
+        #[cxx_name = "fieldCount"]
+        fn field_count(self: &PikaMetadataBatch, index: usize) -> usize;
+        fn field(self: &PikaMetadataBatch, index: usize, which: usize) -> u16;
+
+        type PikaSensor;
+
+        #[cxx_name = "openPikaSensor"]
+        fn open_pika_sensor(fps: u32) -> Result<UniquePtr<PikaSensor>>;
+        #[cxx_name = "pikaPresent"]
+        fn pika_present() -> bool;
+        /// The rate to ask for when no rate was chosen; 0 means the same thing
+        /// to open_pika_sensor.
+        #[cxx_name = "pikaDefaultFps"]
+        fn pika_default_fps() -> u32;
+
+        /// Waits up to timeout_ms for the depth camera's next buffer. False if
+        /// none came, or the node went away; last_error() says which.
+        fn read(self: Pin<&mut PikaSensor>, timeout_ms: i32) -> bool;
+        /// The newest buffer's pixels, row-major, and the kernel's timestamp
+        /// for them. Both valid until the next read().
+        fn buffer(self: &PikaSensor) -> &CxxVector<u8>;
+        #[cxx_name = "bufferTimestampUs"]
+        fn buffer_timestamp_us(self: &PikaSensor) -> u64;
+        /// What the driver said about that buffer rather than what can be
+        /// computed from it: its own number for the buffer, the flags it came
+        /// back with, and whether it marked the pixels damaged. A jump in the
+        /// number is a buffer that never reached this reader, and a damaged
+        /// buffer is the device saying so before any pixel is looked at.
+        #[cxx_name = "bufferSequence"]
+        fn buffer_sequence(self: &PikaSensor) -> u32;
+        #[cxx_name = "bufferFlags"]
+        fn buffer_flags(self: &PikaSensor) -> u32;
+        #[cxx_name = "bufferError"]
+        fn buffer_error(self: &PikaSensor) -> bool;
+        /// Everything the metadata node has ready now, as one batch. These
+        /// records arrive in bursts after the image transfer they describe —
+        /// measured at 0 to 3.5 ms after that buffer's own kernel stamp — and
+        /// packetSequence is the V4L2 packet number that identifies the image
+        /// they belong to.
+        #[cxx_name = "takeMetadataBatch"]
+        fn take_metadata_batch(self: Pin<&mut PikaSensor>) -> UniquePtr<PikaMetadataBatch>;
+        #[cxx_name = "metadataError"]
+        fn metadata_error(self: &PikaSensor) -> &CxxString;
+        /// Whether the depth node's metadata companion opened and is streaming.
+        /// False means the device's own label for each buffer was never there to
+        /// ask for, which is a different fault from a label that arrives late.
+        #[cxx_name = "supportsMetadata"]
+        fn metadata_streamed(self: &PikaSensor) -> bool;
+        #[cxx_name = "metadataRecordBytes"]
+        fn metadata_record_bytes(self: &PikaSensor) -> u32;
+        #[cxx_name = "metadataRecords"]
+        fn metadata_records(self: &PikaSensor) -> u64;
+        fn width(self: &PikaSensor) -> u32;
+        fn height(self: &PikaSensor) -> u32;
+        /// The rate the camera agreed to run at, which the pairing threshold
+        /// is taken from.
+        fn fps(self: &PikaSensor) -> u32;
+        fn connected(self: &PikaSensor) -> bool;
+        /// Whether the vendor control the illumination properties live on is
+        /// there, and negotiated a transfer wide enough to write one. Asking
+        /// again costs nothing once it has answered.
+        #[cxx_name = "illuminationReady"]
+        fn illumination_ready(self: Pin<&mut PikaSensor>) -> bool;
+        /// One int32 property over that control. False when the device refused
+        /// it, which last_error() says the reason for.
+        #[cxx_name = "setProperty"]
+        fn set_property(self: Pin<&mut PikaSensor>, property: u32, value: i32) -> bool;
+        /// The same read back. The return is the three-way answer the policy
+        /// needs and cannot infer from a number: 1 put a value in `value`, 0 is
+        /// the device answering without one — which is not the same as its
+        /// holding 0, because 0 is a value a gate holds — and -1 is the
+        /// transport failing, which last_error() says the reason for.
+        #[cxx_name = "readProperty"]
+        fn read_property(self: Pin<&mut PikaSensor>, property: u32, value: &mut i32) -> i32;
+        #[cxx_name = "backendName"]
+        fn backend_name(self: &PikaSensor) -> &CxxString;
+        #[cxx_name = "lastError"]
+        fn last_error(self: &PikaSensor) -> &CxxString;
+    }
+}
+
+/// The frame rate the Pika's depth camera is asked for when nothing was
+/// chosen. The C++ side owns the number (kPikaDefaultFps); the bridge cannot
+/// reach a constexpr, so it reaches the function that returns it.
+pub fn pika_default_fps() -> u32 {
+    ffi::pika_default_fps()
 }
 
 // SAFETY: a MockDepthSensor is plain data (its frame buffers and random state)
@@ -122,6 +226,11 @@ unsafe impl Send for ffi::MockDepthSensor {}
 // them. It is not thread-safe, but calls go through & and &mut, so they never
 // overlap.
 unsafe impl Send for ffi::Pop4Sensor {}
+
+// SAFETY: a PikaSensor holds one V4L2 file descriptor and plain buffers, none
+// of which is tied to the thread that opened the node. It is not thread-safe,
+// but calls go through & and &mut, so they never overlap.
+unsafe impl Send for ffi::PikaSensor {}
 
 /// One frame, copied out of the sensor's C++ buffers. The images are
 /// row-major, `width` x `height` pixels, but for the colour image, which is
@@ -445,6 +554,496 @@ impl Pop4Sensor {
     }
 }
 
+/// The Creality Pika over USB, from hw_cpp.
+///
+/// The C++ side reads the depth camera's buffers one at a time, with what the
+/// driver said about each of them; putting them back together into frame periods
+/// happens here, where that can be tested without a scanner (see [crate::pika]).
+/// A frame is one period: its infrared image is the period's first buffer, and
+/// [PikaSensor::difference] is its second minus its first — which is where the
+/// projected pattern is, if the two buffers are two exposures at all. Which of
+/// them is which is only said when the device itself said it for that period,
+/// which is what [PikaSensor::exposure_slots] reports; otherwise neither is
+/// named for a light state here. The Pika has no laser decoder yet, so its
+/// frames carry no points or depth.
+pub struct PikaSensor {
+    inner: cxx::UniquePtr<ffi::PikaSensor>,
+    pairer: crate::pika::Pairer,
+    /// Matches metadata packets to the image buffers that produced them. The
+    /// association is deliberately separate from pairing: a period may be
+    /// correctly paired by timestamps while its identity remains unknown.
+    metadata: MetadataAssociator,
+    /// The projector's gates, and what they were before this engine asked for
+    /// anything. See [PikaSensor::illuminate] and [PikaSensor::dark].
+    illumination: crate::pika::Illuminator,
+    width: u32,
+    height: u32,
+    fps: u32,
+    frame_index: u64,
+    /// The period the newest frame was made from, for difference().
+    last: Option<crate::pika::Period>,
+}
+
+impl PikaSensor {
+    /// Opens the Pika's depth node and starts it streaming at `fps`, which the
+    /// camera may round to the rate it really runs at. Err says why there is
+    /// no Pika to read.
+    pub fn open(fps: u32) -> Result<Self, cxx::Exception> {
+        let sensor = ffi::open_pika_sensor(fps)?;
+        // The rate the node agreed to, not the one asked for: the pairing
+        // threshold and the warm-up both come from the period the camera
+        // really runs at.
+        let (width, height, fps) = (sensor.width(), sensor.height(), sensor.fps());
+        let window_us = if fps > 0 {
+            1_000_000u64 / fps as u64 / 2
+        } else {
+            16_000
+        };
+        Ok(Self {
+            width,
+            height,
+            fps,
+            pairer: crate::pika::Pairer::new(width as usize, height as usize, fps),
+            metadata: MetadataAssociator::new(window_us),
+            illumination: crate::pika::Illuminator::default(),
+            inner: sensor,
+            frame_index: 0,
+            last: None,
+        })
+    }
+
+    /// Whether a Pika is plugged in, without opening it.
+    pub fn present() -> bool {
+        ffi::pika_present()
+    }
+
+    /// Waits up to `timeout_ms` for one exposure period to complete, reading
+    /// buffers until it has both of them. `Ok(None)` if none came in time;
+    /// [PikaSensor::last_error] says why, and [PikaSensor::connected] says
+    /// whether the scanner is still there.
+    pub fn capture(&mut self, timeout_ms: i32) -> Result<Option<Frame>, cxx::Exception> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
+        loop {
+            if let Some(period) = self.pairer.take() {
+                // The projector takes ~0.2 s to settle once its gates are
+                // written, and a period inside that ramp is the spin-up dip:
+                // both of its buffers are dark, so it pairs, it looks like a
+                // frame, and it says nothing was projected. The ramp is a span
+                // of the stream's own time, not a count of periods — see
+                // [crate::pika::Pairer::settled].
+                if !self.pairer.settled(&period) {
+                    continue;
+                }
+                self.frame_index += 1;
+                let frame = Frame {
+                    index: self.frame_index,
+                    width: self.width,
+                    height: self.height,
+                    points: Vec::new(),
+                    colors: Vec::new(),
+                    depth_mm: vec![0; (self.width * self.height) as usize],
+                    // The period's first buffer — the one the driver handed
+                    // over first, not the brighter of the two. The device's own
+                    // label for it is [PikaSensor::exposure_slots], and it is
+                    // only an answer when that says so.
+                    ir: period.first.bytes.clone(),
+                    rgb: Vec::new(),
+                    rgb_width: 0,
+                    rgb_height: 0,
+                };
+                self.last = Some(period);
+                return Ok(Some(frame));
+            }
+
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            let ms = left.as_millis().min(i32::MAX as u128) as i32;
+            if self.inner.pin_mut().read(ms) {
+                let sequence = self.inner.buffer_sequence();
+                let timestamp_us = self.inner.buffer_timestamp_us();
+                self.metadata.push_image(sequence, timestamp_us);
+                let batch = self.inner.pin_mut().take_metadata_batch();
+                let records = (0..batch.size())
+                    .map(|index| MetadataRecord {
+                        packet_sequence: batch.packet_sequence(index),
+                        clock_ns: batch.clock_ns(index),
+                        fields: (0..batch.field_count(index))
+                            .map(|which| batch.field(index, which))
+                            .collect(),
+                    })
+                    .collect::<Vec<_>>();
+                drop(batch);
+                self.metadata.push_records(records);
+                // Every tracked buffer's tag is re-read, not just this
+                // buffer's: the device's burst for a buffer lands 0-3.5 ms
+                // after that buffer's own stamp, so the records that answer
+                // for a buffer are still arriving while the period it belongs
+                // to is being collected. Reading once at the drain after the
+                // dequeue would leave the late half of that burst unused.
+                for (tagged, slot) in self.metadata.tags() {
+                    self.pairer.set_exposure_slot(tagged, slot);
+                }
+                self.pairer.push(
+                    self.inner.buffer().as_slice(),
+                    crate::pika::BufferInfo {
+                        timestamp_us,
+                        sequence,
+                        error: self.inner.buffer_error(),
+                    },
+                );
+            } else if !self.inner.connected() {
+                // The node is gone; waiting longer would only spin here.
+                return Ok(None);
+            }
+        }
+    }
+
+    /// The newest period's second buffer minus its first, as signed values so a
+    /// pixel darker in the second one still counts. Empty before the first
+    /// frame.
+    pub fn difference(&self) -> Vec<i16> {
+        self.last
+            .as_ref()
+            .map(crate::pika::difference)
+            .unwrap_or_default()
+    }
+
+    /// The newest period's second buffer: the one the driver handed over after
+    /// the one capture() returned. Empty before the first frame.
+    ///
+    /// It is not called the unlit or ambient buffer: [PikaSensor::exposure_slots]
+    /// is what says which of the two is which, and only when the device said so
+    /// for that period. What the two buffers of a Pika period are — two exposures
+    /// of one scene, two views, two patterns, one scene twice — is what the
+    /// difference's sign is for, and naming them before that is known is what
+    /// makes a decoder read the wrong half of the pair.
+    pub fn second(&self) -> Vec<u8> {
+        self.last
+            .as_ref()
+            .map(|period| period.second.bytes.clone())
+            .unwrap_or_default()
+    }
+
+    /// The device's exposure tags for the newest period, in arrival order.
+    /// 0 is ambient and 1 is pattern-lit; None means its metadata was missing,
+    /// late, or self-contradictory. A tag is accepted only when its V4L2 packet
+    /// sequence identifies this exact image buffer and its clock lies inside the
+    /// association window.
+    pub fn exposure_slots(&self) -> Option<[u16; 2]> {
+        self.last.as_ref().and_then(|period| period.exposure_slots)
+    }
+
+    /// Whether [PikaSensor::exposure_slots] came from matching metadata packets.
+    /// False means one or both buffers had no safe packet-identified tag, so the
+    /// period's identity is unknown rather than merely unvalidated.
+    pub fn exposure_slots_validated(&self) -> bool {
+        self.last
+            .as_ref()
+            .is_some_and(|period| period.exposure_slots.is_some())
+    }
+
+    /// What the metadata node last said against itself — empty when it has
+    /// been reading cleanly. This is the difference between "the device tagged
+    /// this buffer ambiguously" and "there is no metadata to tag it with": a
+    /// run with unknown exposure identity and an error here is a run whose
+    /// metadata node is not answering, which is worth saying out loud rather
+    /// than reporting as an unlabelled stream.
+    pub fn metadata_error(&self) -> String {
+        self.inner.metadata_error().to_string_lossy().into_owned()
+    }
+
+    /// The window metadata records are associated by: half the negotiated
+    /// frame period, floored at what the device's own burst delay measures at.
+    pub fn metadata_window_us(&self) -> u64 {
+        self.metadata.window_us()
+    }
+
+    /// Whether the depth node's metadata companion opened and is streaming.
+    ///
+    /// This is the difference between the device having nothing to say about a
+    /// buffer and the engine never having asked: both leave [exposure_slots]
+    /// answering None, and only one of them is a fault in this program. The
+    /// Pika's metadata node is a UVC payload-header stream that reports a packet
+    /// size and no record width, and a node opened for it that insisted on one
+    /// was refused — which looked, from here, exactly like a device that labels
+    /// nothing.
+    pub fn metadata_streamed(&self) -> bool {
+        self.inner.metadata_streamed()
+    }
+
+    /// What the metadata node says one record is, in bytes; 0 when it streams a
+    /// format that does not describe a record width, which is what a UVC
+    /// payload-header stream does.
+    pub fn metadata_record_bytes(&self) -> u32 {
+        self.inner.metadata_record_bytes()
+    }
+
+    /// How many metadata records the node has produced since this sensor opened.
+    /// Non-zero with [exposure_slots] still None means the records arrived and
+    /// did not survive association; zero with [metadata_streamed] true means the
+    /// node is open and silent.
+    pub fn metadata_records(&self) -> u64 {
+        self.inner.metadata_records()
+    }
+
+    /// How far apart the newest period's two buffers were, in microseconds.
+    /// The measured gap inside a period is ~3.1 ms at every rate; much more
+    /// than the pairing threshold says the two buffers were not really one
+    /// period, which is what levels_alternate() is there to catch.
+    pub fn gap_us(&self) -> u64 {
+        self.last.as_ref().map(|period| period.gap_us).unwrap_or(0)
+    }
+
+    /// Whether the newest period's two buffers really sit at different
+    /// exposure levels: false means the two of it are not distinguishable at
+    /// all, so difference() is noise and the frame should be dropped. Says
+    /// nothing about which of the two is which — see [PikaSensor::second].
+    pub fn levels_alternate(&self) -> bool {
+        self.last
+            .as_ref()
+            .is_some_and(|period| period.levels_differ)
+    }
+
+    /// The buffers the driver's own numbering says are missing from the newest
+    /// period, between the two that were paired. Non-zero means the two buffers
+    /// of the frame being looked at are not neighbours in the stream, however
+    /// close their timestamps are — a case the timestamps cannot report.
+    pub fn missing_buffers(&self) -> u64 {
+        self.last
+            .as_ref()
+            .map(|period| period.missing_between() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Buffers the camera sent that could not be paired — one of a period
+    /// missing — since opening.
+    pub fn dropped_buffers(&self) -> u64 {
+        self.pairer.dropped()
+    }
+
+    /// Buffers refused because the driver said they were damaged, counted apart
+    /// from [PikaSensor::dropped_buffers]: this one is the device reporting a
+    /// fault, the other is this reader failing to keep up.
+    pub fn errored_buffers(&self) -> u64 {
+        self.pairer.errored()
+    }
+
+    /// Buffers the driver's numbering says were delivered and never arrived,
+    /// across the whole run. A stream can look even by timestamp and still have
+    /// holes in it; this is the only way to see them.
+    pub fn sequence_gaps(&self) -> u64 {
+        self.pairer.sequence_gaps()
+    }
+
+    /// The flags the driver stamped the newest buffer it handed over with, raw.
+    /// The pairing reads one bit out of them — damaged pixels, which is what
+    /// [PikaSensor::errored_buffers] counts — and this is the whole of what the
+    /// driver said, for when that count moves and which bit it was matters.
+    /// V4L2_BUF_FLAG_ERROR is 0x4; the timestamp bits say how to read the
+    /// timestamps the pairing splits periods on.
+    pub fn last_buffer_flags(&self) -> u32 {
+        self.inner.buffer_flags()
+    }
+
+    /// The camera's width and height, and the rate it agreed to run at.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn fps(&self) -> u32 {
+        self.fps
+    }
+
+    /// The gap the pairer currently uses to separate one frame period from the
+    /// next. Worth reading when [PikaSensor::dropped_buffers] grows: buffers
+    /// arriving further apart than this are what costs a period.
+    pub fn pair_threshold_us(&self) -> u64 {
+        self.pairer.threshold_us()
+    }
+
+    pub fn frame_index(&self) -> u64 {
+        self.frame_index
+    }
+
+    /// Whether the depth node is still there. False once the scanner has
+    /// unplugged, after which capture() never gives another frame.
+    pub fn connected(&self) -> bool {
+        !self.inner.is_null() && self.inner.connected()
+    }
+
+    pub fn backend_name(&self) -> String {
+        self.inner.backend_name().to_string_lossy().into_owned()
+    }
+
+    /// Why the last call that failed did.
+    pub fn last_error(&self) -> String {
+        self.inner.last_error().to_string_lossy().into_owned()
+    }
+
+    /// Drives the projector with a named preset — see [crate::pika::PRESETS],
+    /// where "speckle-lit" is the combination measured on this unit to produce
+    /// the alternation in level the depth camera's two buffers per period show.
+    ///
+    /// Ok says every gate took the value it was told. A refused modifier is not
+    /// an error, because the unit's own work mode pins some of them; what
+    /// decides whether a scan has anything projected into it is whether a gate
+    /// is on, which [PikaSensor::lit] answers from what the unit read back.
+    ///
+    /// The projector's settling window starts again either way, so the periods
+    /// after a change are the ramp rather than a run of frames that look like
+    /// nothing was projected.
+    pub fn illuminate(&mut self, preset: &str) -> Result<(), String> {
+        let Some(values) = crate::pika::preset_values(preset) else {
+            return Err(format!(
+                "unknown illumination preset {preset:?}; the engine knows {}",
+                crate::pika::preset_names().join(", ")
+            ));
+        };
+        if !self.inner.pin_mut().illumination_ready() {
+            return Err(self.inner.last_error().to_string_lossy().into_owned());
+        }
+        let outcome = self
+            .illumination
+            .apply(&mut VendorControl(&mut self.inner), values);
+        self.pairer.restart_settling();
+        self.metadata.clear();
+        outcome
+    }
+
+    /// Puts the emitters out: the gates to 0 first, then the modifiers and the
+    /// exposure back to what they were found at. [Drop] does this on the way
+    /// down, so a scanner this engine lit does not stay lit after it lets go.
+    pub fn dark(&mut self) -> Result<(), String> {
+        if !self.illumination.touched() {
+            return Ok(());
+        }
+        let outcome = self.illumination.dark(&mut VendorControl(&mut self.inner));
+        self.pairer.restart_settling();
+        self.metadata.clear();
+        outcome
+    }
+
+    /// Asks the unit to integrate at `value` — the infrared exposure, which the
+    /// device reports as 10..3000 in steps of 10 and holds at
+    /// [crate::pika::EXPOSURE_DEFAULT] until something asks otherwise.
+    ///
+    /// This belongs with the emitters because the two are one decision: the
+    /// alternation in level the Pika's two buffers per period show is only
+    /// visible if the dimmer of them still has something to integrate, and the
+    /// exposure the alternation was measured at on the bench is not the default.
+    /// The engine does not second-guess the device's range — a value it will not
+    /// take shows up in [PikaSensor::unrestored_illumination] as what it holds
+    /// instead. [PikaSensor::dark] puts the exposure back with the light.
+    pub fn set_exposure(&mut self, value: i32) -> Result<(), String> {
+        if !self.inner.pin_mut().illumination_ready() {
+            return Err(self.inner.last_error().to_string_lossy().into_owned());
+        }
+        let outcome = self
+            .illumination
+            .set_exposure(&mut VendorControl(&mut self.inner), value);
+        self.pairer.restart_settling();
+        self.metadata.clear();
+        outcome
+    }
+
+    /// Whether a gate reads non-zero: the projector is emitting light.
+    pub fn lit(&self) -> bool {
+        self.illumination.lit()
+    }
+
+    /// Which gates those are, so a light left on can be named rather than
+    /// counted.
+    pub fn lit_gates(&self) -> Vec<u32> {
+        self.illumination.lit_gates()
+    }
+
+    /// What the illumination properties read as, as (property, value).
+    pub fn illumination(&self) -> Vec<(u32, i32)> {
+        self.illumination.read_back().to_vec()
+    }
+
+    /// Reads every illumination property off the unit and writes none of them,
+    /// returning what it holds as (property, value).
+    ///
+    /// This is the question "what did the last program leave behind?" — [Drop]
+    /// darks what this engine asked for, but a scanner left shining by something
+    /// that died has never been read by this sensor, so [PikaSensor::lit] has
+    /// nothing to answer with until something is. After this, `lit` and
+    /// `lit_gates` speak for the device rather than for this session.
+    pub fn probe_illumination(&mut self) -> Result<Vec<(u32, i32)>, String> {
+        if !self.inner.pin_mut().illumination_ready() {
+            return Err(self.inner.last_error().to_string_lossy().into_owned());
+        }
+        self.illumination
+            .survey(&mut VendorControl(&mut self.inner));
+        Ok(self.illumination.read_back().to_vec())
+    }
+
+    /// Properties the device left somewhere other than they were asked to be,
+    /// as (property, value it holds, value wanted). A gate in that list is
+    /// light; a modifier is the unit holding its own mode.
+    pub fn unrestored(&self) -> Vec<(u32, i32, i32)> {
+        self.illumination
+            .unrestored()
+            .iter()
+            .map(|left| (left.property, left.held, left.wanted))
+            .collect()
+    }
+
+    /// Writes the device refused, with the reason it gave.
+    pub fn illumination_refusals(&self) -> Vec<(u32, String)> {
+        self.illumination.refusals().to_vec()
+    }
+}
+
+/// The vendor control as [crate::pika::Properties]: the bridge calls, with the
+/// C++ error text as the reason a write did not land.
+struct VendorControl<'a>(&'a mut cxx::UniquePtr<ffi::PikaSensor>);
+
+/// What the C++ readProperty came back as — the same three numbers as
+/// kReadValue/kReadNoValue/kReadFailed in all3dscan/PikaSensor.h, which the
+/// bridge cannot carry as constants.
+const PROPERTY_READ: i32 = 1;
+const PROPERTY_ANSWERED_NOTHING: i32 = 0;
+
+impl crate::pika::Properties for VendorControl<'_> {
+    fn get_property(&mut self, property: u32) -> Result<Option<i32>, String> {
+        let mut value = 0;
+        match self.0.pin_mut().read_property(property, &mut value) {
+            PROPERTY_READ => Ok(Some(value)),
+            // The device answered this property with no payload. Not a 0, and
+            // not a failure: the policy leaves such a property out of the
+            // read-back rather than restoring a value it never read.
+            PROPERTY_ANSWERED_NOTHING => Ok(None),
+            _ => Err(self.0.last_error().to_string_lossy().into_owned()),
+        }
+    }
+
+    fn set_property(&mut self, property: u32, value: i32) -> Result<(), String> {
+        if self.0.pin_mut().set_property(property, value) {
+            return Ok(());
+        }
+        Err(self.0.last_error().to_string_lossy().into_owned())
+    }
+}
+
+impl Drop for PikaSensor {
+    fn drop(&mut self) {
+        // The emitters go out before the node closes. A scanner left shining
+        // hands the next run a lit baseline and calls it ambient, which is the
+        // failure the bench tools guard hardest against. The C++ destructor
+        // stops and closes the node after this runs, so the vendor control is
+        // still open to write to.
+        let _ = self.dark();
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -504,8 +1103,10 @@ mod tests {
         let left = cal.project([-40.0, 0.0, 400.0]).unwrap();
         let middle = cal.project([0.0, 0.0, 400.0]).unwrap();
         let right = cal.project([40.0, 0.0, 400.0]).unwrap();
-        assert!(left.0 < middle.0 && middle.0 < right.0,
-                "{left:?} {middle:?} {right:?} are not in order");
+        assert!(
+            left.0 < middle.0 && middle.0 < right.0,
+            "{left:?} {middle:?} {right:?} are not in order"
+        );
         let up = cal.project([0.0, -40.0, 400.0]).unwrap();
         let down = cal.project([0.0, 40.0, 400.0]).unwrap();
         assert!(up.1 < down.1, "down should be further down the image");
@@ -521,16 +1122,22 @@ mod tests {
     #[test]
     fn the_lens_bending_is_applied_and_grows_towards_the_edge() {
         let cal = real_color_calibration();
-        let straight = ColorCalibration { distortion: [0.0; 5], ..cal };
+        let straight = ColorCalibration {
+            distortion: [0.0; 5],
+            ..cal
+        };
         // In the middle the bending is nothing; out at the edge it matters.
         let middle_bent = cal.project([0.0, 0.0, 400.0]).unwrap();
         let middle_straight = straight.project([0.0, 0.0, 400.0]).unwrap();
-        let middle_gap = (middle_bent.0 - middle_straight.0).hypot(middle_bent.1 - middle_straight.1);
+        let middle_gap =
+            (middle_bent.0 - middle_straight.0).hypot(middle_bent.1 - middle_straight.1);
         let edge_bent = cal.project([110.0, 90.0, 400.0]).unwrap();
         let edge_straight = straight.project([110.0, 90.0, 400.0]).unwrap();
         let edge_gap = (edge_bent.0 - edge_straight.0).hypot(edge_bent.1 - edge_straight.1);
-        assert!(edge_gap > middle_gap + 1.0,
-                "bending should grow towards the edge: {middle_gap} then {edge_gap}");
+        assert!(
+            edge_gap > middle_gap + 1.0,
+            "bending should grow towards the edge: {middle_gap} then {edge_gap}"
+        );
     }
     use super::*;
 
@@ -667,5 +1274,43 @@ mod tests {
         let mut sensor = MockDepthSensor::new(16, 12, 3).unwrap();
         let captured = std::thread::spawn(move || sensor.capture().points.len());
         assert!(captured.join().unwrap() > 0);
+    }
+
+    /// Compiles only if `T` may be moved to another thread, which is what the
+    /// GUI's capture worker needs the sensor wrappers to be.
+    fn assert_send<T: Send>() {}
+
+    #[test]
+    fn a_pika_can_be_handed_to_the_thread_that_reads_it() {
+        assert_send::<PikaSensor>();
+    }
+
+    #[test]
+    fn the_pika_default_rate_is_one_the_pairing_can_work_with() {
+        // The threshold the pairing splits on has to sit between the ~3.1 ms
+        // inside a period and the ~5.2 ms between periods, which at 120 fps is
+        // the tightest the camera is set to run at. A default outside that
+        // would pair every buffer wrong, and nothing downstream would say so.
+        let fps = pika_default_fps();
+        assert!(fps > 0 && fps <= 120, "unusable default: {fps} fps");
+        let pairer = crate::pika::Pairer::new(4, 4, fps);
+        assert_eq!(pairer.threshold_us(), 1_000_000 / fps as u64 / 2);
+        assert!(pairer.threshold_us() > 3_100, "splits inside a period");
+        // The projector's ramp is a span of the stream's time, so it has to be
+        // at least one period long for any period to be skipped at this rate.
+        assert!(crate::pika::PROJECTOR_SETTLE_US >= 1_000_000 / fps as u64);
+    }
+
+    #[test]
+    fn a_pika_that_is_not_there_says_why_rather_than_panicking() {
+        if PikaSensor::present() {
+            // Plugged in, so opening it belongs to the hardware test rather
+            // than to a machine that may be someone else's bench.
+            return;
+        }
+        let Err(error) = PikaSensor::open(0) else {
+            panic!("a Pika opened on a machine that says there is none");
+        };
+        assert!(!error.what().is_empty(), "an open failure must say why");
     }
 }
