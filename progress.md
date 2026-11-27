@@ -2480,4 +2480,15 @@ byte-identical before and after (1568 points, sha256 6cf23d52...). Bench still
 required to confirm the angled target now traces cleanly without the rank
 refusal.
 
+Follow-up on the bench: the angled target now reconstructs live (536 points from
+16 periods), but periods where every traced position inverted out of range came
+back `no-points` with an empty `problems`, so the live view said "Nothing
+reconstructed: no reason given" - unhelpful when the geometry had a reason.
+`reconstruct` now names it: when a scene traces fitted lines but keeps no points,
+it reports the rejection counts ("no traced position came back inside the
+calibration's supported range (78 out-of-range); a line may have dropped out and
+shifted the ranks..."). Mirrored in the Rust engine; the replay parity test is
+unaffected (it only compares points on the reconstructed scene). The safety net
+that the subset acceptance leans on is now visible rather than silent.
+
 

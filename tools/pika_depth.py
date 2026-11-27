@@ -1063,9 +1063,17 @@ def reconstruct(summary, calibration, distance_mm=None):
         if distance_mm is not None:
             point['distance_error_mm'] = depth - float(distance_mm)
         points.append(point)
+    counts = count_rejections(rejected)
+    if not points and rejected:
+        reasons = ', '.join('%d %s' % (n, reason)
+                            for reason, n in sorted(counts.items()))
+        problems.append('no traced position came back inside the calibration\'s '
+                        'supported range (%s); a line may have dropped out and '
+                        'shifted the ranks, or the target is outside the range '
+                        'the calibration was fitted for' % reasons)
     return {'status': 'reconstructed' if points else 'no-points',
             'points': points, 'rejected': rejected,
-            'counts': count_rejections(rejected), 'problems': []}
+            'counts': counts, 'problems': problems}
 
 
 

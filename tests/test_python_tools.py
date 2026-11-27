@@ -6559,6 +6559,10 @@ class PikaDepthTests(unittest.TestCase):
         self.assertEqual(result["points"], [])
         self.assertEqual(result["counts"].get("out-of-range"),
                          2 * len(self.ROWS))
+        # The geometry refused it, and says so: the live view must not fall back
+        # to "no reason given" when there is a reason anyone could act on.
+        self.assertTrue(any("supported range" in problem
+                            for problem in result["problems"]))
 
     def test_a_holdout_within_the_tolerance_validates_the_calibration(self):
         # The holdout is a capture the fit was not shown, at a distance the sweep

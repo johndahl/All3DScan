@@ -387,6 +387,14 @@ pub fn reconstruct(summary: &Value, calibration: &PikaDepthCalibration) -> Recon
         *counts.entry(entry.reason.clone()).or_default() += 1;
         counts
     });
+    if points.is_empty() && !rejected.is_empty() {
+        let reasons = counts
+            .iter()
+            .map(|(reason, n)| format!("{} {}", n, reason))
+            .collect::<Vec<_>>()
+            .join(", ");
+        problems.push(format!("no traced position came back inside the calibration's supported range ({}); a line may have dropped out and shifted the ranks, or the target is outside the range the calibration was fitted for", reasons));
+    }
     ReconstructionResult {
         status: if points.is_empty() {
             "no-points".into()
@@ -396,7 +404,7 @@ pub fn reconstruct(summary: &Value, calibration: &PikaDepthCalibration) -> Recon
         points,
         rejected,
         counts,
-        problems: Vec::new(),
+        problems,
     }
 }
 
@@ -754,6 +762,38 @@ mod tests {
                 .problems
                 .iter()
                 .any(|problem| problem.contains("no fit for"))
+        );
+    }
+
+    #[test]
+    fn explains_a_scene_whose_positions_are_all_out_of_range() {
+        // A scene that traces fitted lines but whose positions all invert
+        // outside the supported range comes back with no points - and must say
+        // why, not leave the live view to fall back to "no reason given". The
+        // real m4 scene is loaded so the settings guard passes, then every
+        // across-position is pushed far off the line.
+        let calibration =
+            load_calibration("../captures/m4/depth_calibration_geometry.json").unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("captures/m4/flat-250mm/scene.json");
+        let mut summary: Value = serde_json::from_str(&fs::read_to_string(root).unwrap()).unwrap();
+        for track in summary["tracks"].as_array_mut().unwrap() {
+            for row in track["rows"].as_array_mut().unwrap() {
+                row[1] = Value::from(1_000_000.0);
+            }
+        }
+        let result = reconstruct(&summary, &calibration);
+        assert_eq!(result.status, "no-points");
+        assert!(result.points.is_empty());
+        assert!(
+            result
+                .problems
+                .iter()
+                .any(|problem| problem.contains("supported range")),
+            "{:?}",
+            result.problems
         );
     }
 
