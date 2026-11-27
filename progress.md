@@ -2536,27 +2536,30 @@ What the calibration actually describes:
   cx/cy and RGB cx/cy are **absent**, the IR->RGB tz is **absent**; only the IR fx
   and RGB fx/fy echo inside config records. No clean intrinsic quadruple and no
   baseline hide in the store.
-- The De stream's **two buffers per period** are *not* cleanly lit/ambient. A
-  live `speckle-lit` capture (192=6,3=1,152=1, exposure 2000) showed **both**
-  buffers of every period lit (mean ~34-35, max 216-255), differing by MAD ~15.7
-  against a same-slot baseline of ~0.94. A *static* projected pattern seen by two
-  cameras would cross-correlate at a disparity; this pair **decorrelates** (block
-  match std 162, hits the search bounds), which is what a *changing* pattern on one
-  sensor produces. A projector-off run was **inconclusive**: the scene is IR-black
-  (exposure 3000 still mean 16, max 20), so the pair is identical only because
-  there is no IR texture to parallax. The metadata splits the slots on a stable
-  per-slot field[1] (3084 vs 3340, identical across runs) and field[4]'s low bit,
-  while field[2] tracks exposure (9515 -> 24271) - consistent with two exposures
-  of one sensor, but not proof. **So: one IR sensor with two exposures per period
-  is the best-supported reading, but a second IR imager is not disproven** because
-  the test scene carried no IR texture.
+- The De stream's **two buffers per period** are *not* two viewpoints and *not*
+  cleanly lit/ambient. A live `line-mode-0` capture in **Laser Lines Scan** mode
+  (192=0, gate 3=1, exposure 2000) put real laser lines on the sensor (max 255,
+  ~1400-1500 bright px/frame) and showed the two buffers of every period carry
+  **two different projected line patterns**, not one pattern shifted:
+  pattern **A** = lines at columns {392, 473, 576, 680} (4 lines), pattern **B** =
+  {514, 535, 551, 651, 742} (5 lines), each rock-stable across its own buffers and
+  **alternating** A,B,B,A,A,B down the stream. Two IR imagers looking at one
+  static projected pattern would show the *same* line set shifted by a disparity;
+  the set itself changes (4 vs 5 lines, non-rigid), which is what **one projector
+  cycling two states** in front of **one IR sensor** produces - structured-light
+  coding, exactly the per-stripe model in `tools/pika_depth.py`. An earlier
+  `speckle-lit` run decorrelated for the same reason (two different patterns, not
+  two views). A projector-off run was inconclusive only because the desk scene is
+  IR-black (exposure 3000 still mean 16, max 20).
 
-Conclusion (corrected): **the Pika does have a usable stereo pair - IR + RGB -
-and its calibration is fully readable in 4027.** Whether a *second IR* imager
-exists (for IR-IR stereo) is **unresolved**: the best evidence points to one IR
-sensor with two exposures per period, but the IR-black test scene could not
-produce a parallax measurement, so it is not disproven. The decisive evidence
-that is solid:
+Conclusion (corrected, then resolved by the laser-lines capture): **the Pika has
+one IR imager and one RGB imager - two physical cameras - and their stereo pair
+(IR<->RGB) is fully readable in 4027.** The De stream's two buffers per period are
+**two states of one projected pattern seen by one IR sensor**, not two IR
+viewpoints: with the laser lines on they carry two *different* line patterns
+(A/B) that alternate, which only one projector + one sensor explains. So there is
+**no IR-IR stereo**; the device's real stereo pair is **IR + RGB**. The decisive
+evidence:
 
 - The device enumerates as exactly **two UVC functions** - "Creality Pika De"
   (the infrared camera, GREY/MJPG 1280x960) and "Creality Pika RG" (the colour
@@ -2607,11 +2610,14 @@ the working depth path today. The newly-confirmed IR<->RGB stereo calibration
 (4027) is a *separate* candidate path worth prototyping: triangulate the
 projected pattern between the IR and RGB views using the 19.3 mm baseline.
 
-Definitive next test for the IR-IR question (not yet done): with a *textured*
-IR target in view, cover each physical IR lens in turn on the live Pika and see
-which De buffer slot changes. If two slots map to two lenses, there are two IR
-imagers; if one slot always changes, it is one sensor with two exposures. The
-IR-black desk scene blocked the passive version of this test.
+How the IR-IR question was settled: the passive parallax test the IR-black desk
+scene had blocked was run properly by switching the unit into **Laser Lines Scan**
+mode (`pika_session.py --mode laser --lit line-mode-0 --exposure 2000`) so the
+projector actually throws lines. The two buffers of a period then carried two
+*different* line patterns (A/B) rather than one pattern at two disparities, which
+is the one-projector/one-sensor signature. A physical lens-occlusion check (cover
+each IR lens, watch which slot goes dark) remains available as belt-and-braces
+confirmation but is no longer needed to answer the question.
 
 
 Note: `src/decoder/StereoRig.{h,cpp}` is a complete stereo rig (KL, KR, DL, DR,
