@@ -517,72 +517,79 @@ blocked by anything this matrix found - but it inherits the finding
 below.
 
 **Observation the matrix did not ask for, and it matters more than
-the verdict.** Measured on raw frames - mean of 32 lit minus mean of
-the control, rows 450-520, no rendering stretch - today's 150 mm
-scene carries **twelve full-strength lines**, not seven: diffs of
-~120 at columns 181, 269, 356, 441, 527, 615, 704, 782, 867, 953,
-1038, 1126, a uniform ~85 px grid running to the frame edge. The
-tracker traced the first seven. The target today is a **wall that
-fills the view** (operator, at the bench, correcting an inference of
-this log that the fan ran past a card edge): the twelve are therefore
-the projected pattern itself - `line-mode-0` puts at least twelve
-full-strength lines on the wall. And the m4 target, the operator
-confirms, was **a wall as well** - so the seven-vs-twelve difference
-is not a card-vs-wall difference at all. The two sessions requested
-byte-identical illumination (`as_read_back` of `line-mode-0`, gate 3
-at 1, exposure 1000, every other gate 0), and a full-width raw scan
-of the m4 scenes finds **only seven lines** - nothing past column 709
-at 150 mm or 828 at 250 mm above 6/255 - where today's wall carries
-twelve at 3-4x the returned light. What changed between 2026-11-22
-and today is **unresolved** (a different wall position, partial
-obstruction of the projector window back then, a device state change
-- all candidates, none tested).
+the verdict.** Measured **per frame** (lit minus control, band max over rows 450-520,
+at the twelve candidate columns 181, 269, 356, 441, 527, 615, 704,
+782, 867, 953, 1038, 1126), the truth is structural:
 
-What is *not* a casualty: the seven m4 lines sit at the same angular
-positions as the leftmost seven of today's twelve - mean spacing 86.2
-against 87.2 px, per-line offsets -10 to -4 px drifting with scanner
-pose. The calibration's seven identities still name the same physical
-lines; the five to their right have never had an identity.
+```
+frame f0   [  2,   2,   2,   2,   2,   9,  21, 240, 239, 239, 240, 240]
+frame f1   [239, 240, 240, 239, 240, 240, 240,   2,   2,   2,   2,   2]
+```
 
-The faint inter-line features are **ghosts from the projector
-optics**, confirmed by the operator at the bench and quantified raw:
-+5 to +25 at exposure 1000 (5-20 % of a true line), +14 to +46 at
-exposure 2000; the one at column 1005 crossed the tracker's floor in
-cell B and was tracked as the eighth line. They were first seen in
-`difference.png`, which is min/max-stretched and whose mid-gray
-plateau is zero - a visual "50 % companion" is not a 50 % companion,
-and the raw measure is what the numbers above are from.
+**The projector multiplexes its fan into at least two groups and
+alternates them between frames.** Today: group L is the seven lines
+at columns 181-704, group R is five lines at 782-1126; each frame
+shows one group at full strength and essentially nothing of the
+other. The alternation is not phase-locked to capture (cell E runs
+L,R,L,R,...,L,L), so any capture stream mixes phases. Both groups
+run **clipped at 240** at exposure 1000.
 
-Two things today's scene does not resolve, stated as open: why
-2026-11-22's wall showed seven lines at +20 to +41 raw where today's
-shows twelve at ~120 under a byte-identical request (line count and
-brightness changed together - one finding, not two); and what makes
-the tracker's choice of seven out of twelve principled rather
-than incidental. The `flat-150mm` line at column ~450 was that
-session's weak line raw as well (+20 against +24 to +41) - the
-column ~448 dropout visible in the numbers even in the run that
-traced it.
+The twelve-line figure in an earlier revision of this log was a
+phase-mixing artifact of averaging frames: means over 32 frames show
+all twelve at ~120 levels, which no single frame ever did. The scene
+summary saw correctly all along - its per-observation count is 7-8
+lines. Averaging across multiplex phases is invalid arithmetic, and
+this log committed that error twice (the stretched PNG first, the
+frame mean second); the per-frame measure is what the numbers here
+rest on.
 
-A second layer of the same finding, from the saved `scene.json` files:
-the detector's own candidate lists stop at column ~706 in every cell -
-the five full-strength raw lines at 782 to 1126 never reach the
-tracker at all. So the seven-of-twelve choice is made by detection,
-not selection. Also visible there: cell D's tilt split the scene
-detector into **22 candidates** (a tilted line smears in the row
-projection) and the tracker still reported seven; cell A carries a
-candidate at 437 seen in only 3 of 15 observations beside the real
-one at 443; cells E and F carry 609/613/623 splits that look like the
-same smear or a ghost. What filter prunes the right-half lines and
-what keeps seven out of 22 in cell D are unresolved code questions
-for `pika_scene`.
+The m4 scenes, same per-frame measure, show **group L only** (60-100
+levels, no clipping) alternating with **fully dark frames** - the R
+group was not lit at all in November. Same preset, same gate reads,
+same exposure. Whether the R group is a device state, a firmware
+behaviour, or something else is **unresolved**, and it is the largest
+open question this bench has produced: half of today's frames carry
+a line set that has never been calibrated and never had an identity.
 
-What this does to the dropout question: the pattern is at least
-twelve lines, scenes differ in how many a target intercepts, ghosts
-sit between the true lines, and one true line in m4 ran at half
-strength. "Six traced, everything renumbered" is exactly the failure
-the identity decoding exists to survive, and this session showed the
-sensor can carry more true lines than the calibration names. That is
-a rig-state and software-hardening finding, not a fix.
+What survives from the earlier revisions, checked per frame: the
+seven L lines of m4 and the seven L lines of today sit at the same
+angular positions (mean spacing 86.2 against 87.2 px, offsets -10 to
+-4 px drifting with pose), so the calibration's seven identities
+still name the same physical lines - of group L.
+
+The inter-line faint features are **ghosts from the projector
+optics** (operator-confirmed at the bench) and an order of magnitude
+weaker than a true line in the same frame: +5 to +25 at exposure
+1000, +14 to +46 at exposure 2000, against 240 for a real line. The
+one at column 1005 crossed the tracker's floor in cell B and was
+tracked as an eighth line. They were first seen in `difference.png`,
+which is min/max-stretched and whose mid-gray plateau is zero - a
+visual "50 % companion" is not a 50 % companion.
+
+The saved `scene.json` files add: cell D's tilt split the detector
+into **22 candidates** (a tilted line smears in the projection) and
+the tracker reported seven; cell A carries a candidate at 437 seen in
+only 3 of 15 observations beside the real one at 443; cells E and F
+carry 609/613/623 splits. Whether those splits are phase-mixing,
+ghosts or tilt smear is not yet separated.
+
+**The selection principle this argues for** (operator's direction,
+this session): never pick lines by position heuristics. Decide per
+frame; use the hardware's intrinsic information - the calibrated
+angular grid of the projector, fitted to the frame's own alignment -
+to say which candidates lie on the projected grid; use intensity to
+separate true lines (hundreds of levels, often clipped) from ghosts
+(a few tens); and group frames by multiplex phase rather than
+summarising across phases.
+
+What this does to the dropout question: a frame that catches the
+multiplex between groups, or a line that dims mid-slot (the
+`flat-150mm` line at ~450 runs 39-42 against 60-100 in every L frame
+of m4), produces "fewer lines" as real projector behaviour, and
+identity decoding is the layer that has to survive it. Any pipeline
+that averages or merges without regard to phase is mixing two
+different projections - including the frame-mean analyses this very
+log first wrote down.
 
 Tool state this run exposed, fixed and tested before the matrix was
 run (`04e376d`, `c8f3e8a`): `bench03` crashed at start (`--min-lines`

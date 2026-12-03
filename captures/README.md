@@ -286,13 +286,15 @@ Six cells, each a lit capture plus its closed-gate control, driven by
 `bench_results.md` (the rendered sheet), and `cellX-traced.png/` holds
 the traced overlay for each cell. Verdict and mechanism notes live in
 the protocol's BENCH-03 run log; the headline for anyone re-reading
-raw frames: **7/7 lines in every cell**, but the 150 mm scene today -
-a **wall** filling the view, per the operator - carries **twelve
-full-strength lines** (raw diffs ~120 at columns 181 through 1126;
-the tracker reports the first seven). A few faint inter-line
-features sit between lines (+5 to +25 at exposure 1000, +14 to +46 at
-2000; the one at column 1005 was tracked in `cellB-lit` as an eighth
-line) - optical ghosts, operator-confirmed. The m4 captures, also a
-wall and a byte-identical request, show exactly seven lines at 3-4x
-less light and no extras - see the protocol's BENCH-03 run log for
-what that does and does not establish.
+raw frames: **7/7 lines in every cell**, and the structural finding is
+under the headline: **the projector alternates two line groups
+between frames** - group L, seven lines at columns 181-704, and
+group R, five at 782-1126, each frame showing one group clipped at
+240 (exposure 1000). Frame means mix the phases and show twelve
+lines; no single frame ever does. The m4 captures show group L only,
+alternating with fully dark frames, at 60-100 levels unclipped -
+same byte-identical request. Faint optical ghosts sit between lines
+(+5 to +25 at exposure 1000, +14 to +46 at 2000; column 1005 tracked
+in `cellB-lit` as an eighth line). Both sessions' target was a wall
+filling the view, per the operator. See the protocol's BENCH-03 run
+log for what that does and does not establish.

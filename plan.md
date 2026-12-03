@@ -113,13 +113,14 @@ is the first work item of the step.
    drops out at 150 mm (column ≈448) and why a different one drops between
    repeats — BENCH-03 **ran 2026-12-03 and did not reproduce it**: 7/7 lines
    in all six cells, verdict *finding* (run log in the protocol). What the
-   matrix did surface, raw on the frames: today's 150 mm wall shows
-   twelve full-strength lines and the tracker reports seven; m4's wall,
-   under a byte-identical request, showed only seven at 3–4× less light —
-   count and brightness changed together between sessions, unexplained.
-   M4's seven match today's leftmost seven angularly, so the calibration
-   still names real lines; five fan lines have never had an identity, and
-   optics ghosts sit between the lines (one tracked in cell B).
+   matrix did surface, per frame: **the projector alternates two line
+   groups between frames** — L (seven lines, the calibrated set) and R
+   (five lines, never calibrated), each frame one group clipped at 240;
+   m4 showed L only, alternating with dark frames, same request. Frame
+   means fake a twelve-line pattern (this log fell for it twice). Ghosts
+   are optical and ~10× weaker than true lines. Selection must be per
+   frame, grid-based (calibrated projector angles) and intensity-classed —
+   the operator's rule and the evidence agree.
 4. **Increment G** — *done 2026-12-03, committed with this plan*: multi-hypothesis
    position decoding (`decode_line_identities`) replaced the trusted rank
    fallback; rank is now used only when the scene's identities are exactly the

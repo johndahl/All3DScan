@@ -4024,48 +4024,57 @@ drop a line, so by the rule fixed before the run the verdict is
 six changes tested reproduces or clears it at this rig. BENCH-02's
 150 mm placement is no longer blocked, with the caveat below.
 
-The matrix also surfaced something it did not ask about, and reading it
-honestly took three passes - which is the lesson, so the passes are
+The matrix also surfaced something it did not ask about, and reading
+it honestly took four passes - which is the lesson, so the passes are
 recorded. Pass one read a "faint companion beside every line" off
 `cellA-traced.png`. Pass two noticed `difference.png` is min/max
 stretched (`stretch_array` maps min..max to 0..255), so the picture's
 mid-gray plateau **is zero** and a visually-50 % companion is not a
-50 % companion. Pass three measured raw means (32 lit minus 32
-control, rows 450-520) and found the thing that actually matters:
-**today's 150 mm scene has twelve full-strength lines** - diffs of
-~120 at columns 181 through 1126 on a ~85 px grid - and the tracker
-reports seven. The target, the operator confirmed, is a **wall
-filling the view**, so those twelve are the projected pattern itself:
-`line-mode-0` puts at least twelve full-strength lines out, and
-"seven lines" was never the projector's count. The m4 target, the
-operator also confirms, was a **wall**, not a card - so the two
-sessions differ in what the device threw, not in what stood in front
-of it: byte-identical illumination requests, m4's wall showing seven
-lines at +20 to +41 raw with nothing past column 709, today's wall
-showing twelve at ~120. Line count and brightness changed together,
-and what changed is unresolved (wall position, a partly obstructed
-projector window back then, a device state change - candidates, none
-tested). What survived the check: m4's seven sit at the same angular
-positions as the leftmost seven of today's twelve (mean spacing 86.2
-vs 87.2 px, offsets drifting -10 to -4 px with pose), so the
-calibration's seven identities still name the same physical lines;
-the five to their right have never had an identity. The few faint
-inter-line features (+5 to +25 at exposure 1000, +14 to +46 at 2000;
-the one at column 1005 crossed the tracker's floor in cell B and
-became the eighth track) are **ghosts from the projector optics** -
-operator-confirmed at the bench, and 5-20 % of a true line raw. The
-`flat-150mm` weak line at column ~450 (+20 vs +24 to +41) was already
-there in m4's raw numbers.
+50 % companion. Pass three measured raw **frame means** and found
+"twelve full-strength lines". Pass four measured **per frame** and
+found the thing that is actually there:
 
-Consequence, stated carefully: the vendor pattern is at least twelve
-lines, scenes intercept different counts of it, ghosts sit between
-the true lines, and a tracker contract that says seven is picking
-seven out of what may be twelve. "Six traced, everything renumbered"
-is the exact exposure increment G exists to survive, and whether the
-tracker's choice of seven is principled or incidental is unresolved
-and belongs next to step 5's captures. Also unresolved: why the same
-request put seven lines at +20-41 on a wall in November and twelve at
-~120 on a wall today.
+**The projector multiplexes its fan into at least two groups and
+alternates them between frames.** Group L is seven lines (columns
+181-704), group R is five (782-1126). Each frame shows one group,
+**clipped at 240** at exposure 1000, and essentially nothing of the
+other; the alternation drifts against the capture stream (cell E:
+L,R,L,R,...,L,L). "Twelve lines" was pass three mixing the two
+phases by averaging - invalid arithmetic, and the scene summary's
+per-observation 7-8 lines had it right all along. The m4 scenes
+show group L only (60-100, unclipped) alternating with fully dark
+frames: the R group was not lit in November at all, under a
+byte-identical illumination request. Whether that is device state,
+firmware, or something else is **unresolved** and is the biggest
+question this session produced.
+
+The operator's two bench answers pinned the rest: the target in both
+sessions is a **wall filling the view** (no card involved), and
+cells C/D were made by **moving the scanner** (up ~10 mm; tilt ~10
+deg). What survived every pass: m4's seven lines sit at the same
+angular positions as today's seven L lines (spacing 86.2 vs 87.2 px,
+offsets -10 to -4 px with pose) - the calibration still names real
+lines, all of group L. The ghosts are optical and an order of
+magnitude weaker than a true line in the same frame (+5..+25 at
+exposure 1000, +14..+46 at 2000, against 240). The `flat-150mm`
+weak line at ~450 runs 39-42 against 60-100 in every L frame of m4 -
+a real mid-slot dimming, not a detection fluke.
+
+Consequences, stated carefully. Half of today's frames carry a
+five-line group that has never been calibrated and never had an
+identity, so any per-frame pipeline that assumes "the seven lines"
+mis-identifies every R frame; and any pipeline that averages or
+merges across frames without regard to phase mixes two different
+projections - this session's own analysis did exactly that, twice.
+The selection rule the operator set, and the one the evidence
+supports: decide per frame, score candidates against the calibrated
+angular grid of the projector (hardware intrinsics fitted to the
+frame's alignment), classify by intensity (true lines hundreds of
+levels and often clipped, ghosts a few tens), and group frames by
+multiplex phase instead of summarising across them. Whether the
+R group's sudden presence is benign for scanning is untested; the
+dropout mechanism (dim mid-slot lines, phase boundaries) is now
+concrete enough to design against.
 
 Getting the matrix runnable took two tool fixes that say more than the
 measurements do: `bench03` crashed on its first line (`--min-lines` was
