@@ -165,8 +165,12 @@ assumed — 11a):
 - **triangulation** (`pika_depth`/`pika_calibration::reconstruct`) — a few
   thousand independent samples; probably *not* worth the dispatch overhead,
   measure before porting;
-- **fusion** (TSDF integration per frame, `fusion_cpp`/`fusion.rs`) — the
-  live-scan hot path once milestone 7 runs; OpenMP today.
+- **fusion** (`FrameFusion::add`, `fusion_cpp`/`fusion.rs`) — the live-scan
+  hot path once milestone 7 runs; OpenMP today. *The 11c reality check
+  found it is ICP point-to-plane registration plus a voxel-grid
+  downsample, not TSDF, and the O(model) whole-model re-downsample
+  every add is the cost — an algorithmic problem before it is a GPU
+  one.*
 
 Subtasks, in order — each one lands green on its own:
 
@@ -188,12 +192,18 @@ Subtasks, in order — each one lands green on its own:
   the Adreno X1-85 and under llvmpipe; `ALL3DSCAN_VULKAN=0` and
   `ALL3DSCAN_VULKAN_DEVICE=gpu|cpu|any` implemented and pinned by
   tests.*
-- **11c First workload: Fusion TSDF integration** — 11a says it is the
-  live hot path by an order of magnitude, so it takes 11c's slot. Same
-  seam, parity against the OpenMP path on saved sweeps (the fusion
-  model is a float volume: parity stated in the units consumers read —
-  extracted geometry within a fraction of a voxel, as the mesh tests
-  already state it), under Turnip and llvmpipe.
+- **11c First workload: the downsample stage of `Fusion.add`** — 11a
+  says Fusion is the live hot path by an order of magnitude, and the
+  11c reality check pins what that stage actually is: voxel-grid
+  dedup (`Registration.cpp:627`), not TSDF. Parity against
+  `FrameFusion`'s own `voxelDownsample` on saved/mock clouds, stated
+  as the code implies it: same voxel set, same winner per voxel
+  (first in input order), output order free — which is what
+  "sort (key, index), keep min index per key" gives exactly.
+  **A/B requirement from the same numbers:** a CPU incremental
+  downsample (only new points' voxels touched) may retire the
+  O(model)-per-frame term for less work than a port; it is the other
+  candidate and must be measured against the GPU one, not assumed.
 - **11d Second workload: the ridge detector.** Port `pika_tracer.rs`'s
   `ridge_points` stage (convolutions + eigen + thinning — the
   GPU-fit part; `follow_curves` is sequential search and stays on CPU)
@@ -219,10 +229,10 @@ resumes, it plugs into the 11b seam and its differential test writes
 itself (bit-identical disparity vs the CPU matcher). Nothing in the
 Pika milestones waits on that.
 
-Definition of done: the Pika's hot trace stage (and fusion, if profiled
-hot) runs on the Adreno with consumer-unit parity to the CPU path on
-saved captures, numbers on the ledger, and the backend seam documented
-so a CUDA or POP 4 backend can join without redesign.
+Definition of done: the Pika's hot stages (the Fusion downsample, and
+ridge detection) run on the Adreno with consumer-unit parity to the CPU
+path on saved captures, numbers on the ledger, and the backend seam
+documented so a CUDA or POP 4 backend can join without redesign.
 
 ## Test baselines to beat
 
