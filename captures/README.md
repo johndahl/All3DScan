@@ -262,9 +262,14 @@ Full run log lives at BENCH-01 in `docs/PIKA_BENCH_PROTOCOL.md`.
 | `rule-check-fill3000` | 16 | same at exposure 3000, rule too low in frame |
 | `rule-check-fill3000b` | 16 | rule raised; scale band rows ~530-590, inside the ±100-row window |
 | `lines-rule-e1000` | 32 | lines (preset 0) + gate 156 fill together; 19 lit / 13 dark |
+| `lithold-check` | 16 | lines held lit for a manual step (2026-12-03); max 255 on-sensor while the bench eye saw nothing |
+| `gauge-lit` | 32 | 2026-12-04 retry with two white tape strips 52 mm apart: **tape is invisible in IR** (grey 16, same as card) - gauge failed, marker-line path next |
+| `gauge-control` | 32 | dark control for the above |
 
 Not scored: the rule's graduations could not be read through the imaging
 chain to the needed 0.5 mm (two comb estimators self-contradict; card
-texture sits at tick frequency). The tape-gauge completion path is in the
-protocol. `flat-lit` + `flat-control` remain valid raw material for a
-re-score without re-capturing the span itself.
+texture sits at tick frequency). The first amendment (white tape gauge) also
+failed - white tape, white card and the sensor's IR view are all grey 16;
+the gauge needs something that **absorbs** IR (black marker ink), not
+something bright. `flat-lit` + `flat-control` remain valid raw material for
+a re-score without re-capturing the span itself.

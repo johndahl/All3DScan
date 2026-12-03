@@ -325,13 +325,19 @@ only under fill light because the laser-only scene sits at grey 16-18. The
 decision band (±0.7 mm) is finer than the reading device delivers.
 
 **Amended completion path (replaces manual rule reading for this bench):**
-stick **two tape strips with edges exactly 50.0 mm apart** (set with the rule
-edge-to-edge: ±0.5 mm over 50 mm is 1%, inside the band) at principal-row
-height on the card, edges inward facing each other. Tape edges are the
-highest-contrast straight edges in any laser frame and measure to well under
-a pixel - giving px/mm at the right row with no optical tick reading at all.
-Then score: measured outer-line span in mm = 530.7 / (tape_px/50.0), against
-the fit prediction, `--lateral-span-mm/--lateral-distance-mm` as above.
+the gauge must be something that **absorbs** IR, not something bright - a
+2026-12-04 retry with two white tape strips 52 mm apart showed the tape is
+exactly as IR-bright as the card (grey 16 both, `gauge-lit`: invisible edge,
+noise-only detection). Instead draw **two vertical black marker lines**
+(fine Sharpie, gone over 2-3 times so the ink saturates - carbon ink
+absorbs IR), **52.0 mm edge to edge** (set with the rule: ±0.5 mm over
+52 mm is under 1%, inside the band), ~100 mm long, crossing the card's
+mid-height. Ink bands read as strong dark steps in ordinary laser frames
+and their edges measure to well under a pixel; the laser lines visibly
+terminate at the ink, which double-checks the gauge position. Then score:
+measured outer-line span mm = span_px / (ink_gap_px/52.0), against the fit
+prediction at the measured distance, `--lateral-span-mm/--lateral-distance-mm`
+as above.
 
 Device notes from the run (worth knowing, all observed on this unit):
 gate 6 ('flood' preset) produces **no light at all** - gate 156 is the weak
