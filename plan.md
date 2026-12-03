@@ -223,6 +223,14 @@ Subtasks, in order — each one lands green on its own:
   vectorize `centroid_rows` (553k per-row `argmax` calls, ~10× headroom)
   and optimize the Rust tracer mirror's naive convolutions (it is
   currently slower than the numpy original it mirrors, 122 vs 87 ms).
+  *Both landed (2026-12-03):* the convolutions were restructured the
+  same day (122→32 ms, `progress.md`), and the band path —
+  `centroid_rows`, `measure_pattern`, `trace_lines` — now has its
+  implementation of record in `engine_rust/src/pika_lines.rs`
+  (`pika_measure_pattern`, `pika_trace_lines`): exact decision parity
+  on a real m4 observation, refusal counts included, at 2.8×/
+  5.1× the numpy prototype. The numpy summarize glue stays Python;
+  it is not hot.
 
 **Harmonization, deferred but not forgotten:** POP 4's SGM matcher is the
 most GPU-shaped workload in the tree (`Pop4StereoCuda.cu`, with a
@@ -239,7 +247,8 @@ documented so a CUDA or POP 4 backend can join without redesign.
 
 ## Test baselines to beat
 
-- `tests/test_python_tools.py`: 396 green (was 395 before increment F's gate test)
+- `tests/test_python_tools.py`: 416 green (skipped=2); Rust `cargo test
+  --release`: 170 passed, 2 ignored
 - `build/` `ctest`: `unit_tests` + `python_tools` passing (65 C++ cases, 6621 assertions)
 - `gui_python/tests`: 235 run, 0 failed, 4 skipped (as of 2026-11-23)
 - `gui_python/app.py --smoke-test` under `QT_QPA_PLATFORM=offscreen`: exit 0

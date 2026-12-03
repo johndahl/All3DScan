@@ -3485,3 +3485,63 @@ real m4 frame (`stage_timings_on_a_saved_m4_frame`, --ignored):
 output on the real frame is unchanged. Tests: Rust 164+4+2 green,
 Python 413 green (skipped=2) with the 3 Python↔Rust parity tests
 passing under the new summation order.
+
+## 2026-12-03 — Band tracer ported to Rust (the implementation of record)
+
+The band path - `centroid_rows`, `measure_pattern`, `trace_lines` - now
+exists in `engine_rust/src/pika_lines.rs`, exposed as
+`pika_measure_pattern` and `pika_trace_lines`. Under the language-of-record
+rule this is not a mirror kept honest by numpy; it is the implementation,
+and `pika_scene.py` keeps the prototype whose bench behaviour the parity
+tests pin. What the port had to reproduce is the *decisions*: which peaks
+are lines (valley-walk prominence, shoulders merged), which band position
+joins which track (drift prediction, the second-shoulder refusal), and
+which rows are refused and why (empty, rival peak, clipped lit pixels) -
+the cost structure underneath was rebuilt.
+
+Two things the parity run caught, both worth recording:
+
+- **Rounding mode.** Rust's `.round()` is half-away-from-zero; Python's
+  `round()` is half-to-even. `int(round(predict))` centres the ±6 search
+  window of `_row_position`, so a .5 prediction shifts the whole window a
+  column and moves a row between found and refused. On the real capture
+  it showed as ±1 jitter in the weak/ambiguous counts across most tracks.
+  Fixed with `round_ties_even` at the three sites Python rounds.
+- **A fixture lesson, not a port bug:** a synthetic straight line of
+  constant brightness gives a perfectly flat band profile; the peak
+  finder (identically in both implementations) declines to call a
+  plateau that runs into the frame edge a line, because there is no
+  valley beside it. The first slant test failed for that reason and the
+  fixture, not the code, changed.
+
+Parity, `BandTracerRustParityTests` (3 tests) on a real observation from
+`captures/m4/flat-250mm` - 84 tracks, chosen because every constant in
+the tracer was tuned on that bench:
+
+| Quantity | Result |
+| --- | --- |
+| `measure_pattern`: center, window, columns, first/last column, saturated_columns | identical |
+| `measure_pattern`: median_row, per-column profile rows | within 0.01 px |
+| `trace_lines`: track count, ids, points | identical (84 tracks) |
+| `trace_lines`: weak / ambiguous / clipped refusal counts | identical per track |
+| `trace_lines`: refined rows | same along values, across within 0.01 px |
+
+Timings on the same capture (mean of 3, per observation / per mean frame,
+16 observations):
+
+| Stage | Python | Rust | |
+| --- | --- | --- | --- |
+| `measure_pattern` | 4.8 ms/obs | 1.7 ms/obs | 2.8× |
+| `trace_lines` (lit-guarded) | 30.8 ms | 6.0 ms | 5.1× |
+
+The 11e "vectorize centroid_rows" item is thereby retired on the CPU side:
+the row-argmax is one pass down contiguous rows in the Rust module, and
+the numpy original is no longer a performance target. What remains of the
+summarize stage in Python is the correlation/bookkeeping glue, which the
+profile does not rank as hot.
+
+Tests: Rust 170 passed + 2 ignored; Python 416 green (skipped=2); ctest
+2/2. Unchanged and still true: no shaped-target capture exists, so the
+step-7 tracer-switch decision still waits on the bench, and this port
+changes no production default - it makes the Rust band tracer ready to
+be that default when the decision is made.

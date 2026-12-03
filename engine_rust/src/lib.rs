@@ -7,6 +7,7 @@ pub mod interchange;
 pub mod mesh;
 pub mod pika;
 pub mod pika_calibration;
+pub mod pika_lines;
 pub mod pika_metadata;
 pub mod pika_replay;
 pub mod pika_tracer;
@@ -33,7 +34,7 @@ mod all3dscan_engine {
     use pyo3::types::{PyDict, PyList};
 
     use crate::processing::ProcessingError;
-    use crate::{compute, fitting, fusion, hw, interchange, mesh, pika_tracer, processing};
+    use crate::{compute, fitting, fusion, hw, interchange, mesh, pika_lines, pika_tracer, processing};
 
     type Projected<'py> = (Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<bool>>);
 
@@ -1196,6 +1197,157 @@ mod all3dscan_engine {
             dict.set_item("ambiguous", 0)?;
             dict.set_item("clipped", 0)?;
             dict.set_item("arc", track.arc)?;
+            dict.set_item("id", track.id)?;
+            out.append(dict)?;
+        }
+        Ok((out, axis))
+    }
+
+    /// Every laser line in one already-subtracted observation, in Rust:
+    /// the same measurement tools/pika_scene.py's measure_pattern returns.
+    /// One pass over contiguous rows instead of a numpy call per column
+    /// per window - the 11a profile showed that expression, not the
+    /// algorithm, was what cost 46% of the summarize stage.
+    ///
+    /// Returns a list of dicts with the Python tool's keys: center,
+    /// window, columns, first_column, last_column, median_row, min_row,
+    /// max_row, profile (column -> centroid row), saturated_columns,
+    /// peak_signal.
+    #[pyfunction]
+    #[pyo3(signature = (pattern, lit, *, min_signal = 1.0, saturated_at = 250.0,
+                        min_prominence = 8.0, min_separation = 4))]
+    fn pika_measure_pattern<'py>(
+        py: Python<'py>,
+        pattern: PyArrayLike2<'py, f64, AllowTypeChange>,
+        lit: PyArrayLike2<'py, f64, AllowTypeChange>,
+        min_signal: f64,
+        saturated_at: f64,
+        min_prominence: f64,
+        min_separation: usize,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let array = pattern.as_array();
+        let (rows, cols) = (array.nrows(), array.ncols());
+        let image = pika_tracer::Gray::new(rows, cols, array.iter().copied().collect());
+        let lit_array = lit.as_array();
+        if (lit_array.nrows(), lit_array.ncols()) != (rows, cols) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "the lit frame and the pattern must be the same shape",
+            ));
+        }
+        let lit_image = pika_tracer::Gray::new(
+            lit_array.nrows(),
+            lit_array.ncols(),
+            lit_array.iter().copied().collect(),
+        );
+        let lines = pika_lines::measure_pattern(
+            &image,
+            &lit_image,
+            min_signal,
+            saturated_at,
+            min_prominence,
+            min_separation,
+        );
+        let out = PyList::empty(py);
+        for line in lines {
+            let dict = PyDict::new(py);
+            dict.set_item("center", line.center)?;
+            dict.set_item("window", (line.window.0, line.window.1))?;
+            dict.set_item("columns", line.columns)?;
+            dict.set_item("first_column", line.first_column)?;
+            dict.set_item("last_column", line.last_column)?;
+            dict.set_item("median_row", line.median_row)?;
+            dict.set_item("min_row", line.min_row)?;
+            dict.set_item("max_row", line.max_row)?;
+            let profile = PyDict::new(py);
+            for (column, row) in line.profile {
+                profile.set_item(column, row)?;
+            }
+            dict.set_item("profile", profile)?;
+            dict.set_item("saturated_columns", line.saturated_columns)?;
+            dict.set_item("peak_signal", line.peak_signal)?;
+            out.append(dict)?;
+        }
+        Ok(out)
+    }
+
+    /// Follow the laser lines band by band and read them row by row, in
+    /// Rust: the band tracer tools/pika_scene.py's trace_lines, same
+    /// decisions, rebuilt cost structure. Returns (tracks, axis); each
+    /// track carries the Python tool's keys (points, rows, row_step,
+    /// span, width, mid, mid_along, drift, slope, residual, peak, weak,
+    /// ambiguous, clipped, id). `lit`, when given, is the lit frame the
+    /// difference came from - it is what lets a row built on clipped
+    /// pixels be refused rather than read.
+    #[pyfunction]
+    #[pyo3(signature = (pattern, *, lit = None, min_signal = 1.0, axis = None,
+                        band = None, max_jump = 32.0, min_span = 0.5,
+                        row_step = 4, saturated_at = 250.0))]
+    fn pika_trace_lines<'py>(
+        py: Python<'py>,
+        pattern: PyArrayLike2<'py, f64, AllowTypeChange>,
+        lit: Option<PyArrayLike2<'py, f64, AllowTypeChange>>,
+        min_signal: f64,
+        axis: Option<&str>,
+        band: Option<usize>,
+        max_jump: f64,
+        min_span: f64,
+        row_step: usize,
+        saturated_at: f64,
+    ) -> PyResult<(Bound<'py, PyList>, String)> {
+        let array = pattern.as_array();
+        let (rows, cols) = (array.nrows(), array.ncols());
+        let image = pika_tracer::Gray::new(rows, cols, array.iter().copied().collect());
+        let lit_image = match lit {
+            Some(lit) => {
+                let lit_array = lit.as_array();
+                if (lit_array.nrows(), lit_array.ncols()) != (rows, cols) {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "the lit frame is {}x{} and the pattern is {}x{}: \
+                         the clip guard has to compare the same pixel of each",
+                        lit_array.nrows(),
+                        lit_array.ncols(),
+                        rows,
+                        cols
+                    )));
+                }
+                Some(pika_tracer::Gray::new(
+                    lit_array.nrows(),
+                    lit_array.ncols(),
+                    lit_array.iter().copied().collect(),
+                ))
+            }
+            None => None,
+        };
+        let (tracks, axis) = pika_lines::trace_lines(
+            &image,
+            min_signal,
+            band,
+            max_jump,
+            min_span,
+            axis,
+            row_step,
+            lit_image.as_ref(),
+            saturated_at,
+        );
+        let out = PyList::empty(py);
+        for track in tracks {
+            let dict = PyDict::new(py);
+            let points: Vec<[f64; 2]> = track.points.iter().map(|p| [p.0, p.1]).collect();
+            let rows_refined: Vec<[f64; 2]> = track.rows.iter().map(|p| [p.0, p.1]).collect();
+            dict.set_item("points", PyList::new(py, points)?)?;
+            dict.set_item("rows", PyList::new(py, rows_refined)?)?;
+            dict.set_item("row_step", track.row_step)?;
+            dict.set_item("span", track.span)?;
+            dict.set_item("width", track.width)?;
+            dict.set_item("mid", track.mid)?;
+            dict.set_item("mid_along", track.mid_along)?;
+            dict.set_item("drift", track.drift)?;
+            dict.set_item("slope", track.slope)?;
+            dict.set_item("residual", track.residual)?;
+            dict.set_item("peak", track.peak)?;
+            dict.set_item("weak", track.weak)?;
+            dict.set_item("ambiguous", track.ambiguous)?;
+            dict.set_item("clipped", track.clipped)?;
             dict.set_item("id", track.id)?;
             out.append(dict)?;
         }

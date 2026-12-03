@@ -67,7 +67,7 @@ impl Gray {
         Gray { rows, cols, values }
     }
 
-    fn at(&self, row: usize, col: usize) -> f64 {
+    pub fn at(&self, row: usize, col: usize) -> f64 {
         self.values[row * self.cols + col]
     }
 
@@ -691,7 +691,7 @@ fn median(mut values: Vec<f64>) -> f64 {
 }
 
 /// How many columns clear the threshold in each row.
-fn row_profile(pattern: &Gray, min_signal: f64) -> Vec<f64> {
+pub fn row_profile(pattern: &Gray, min_signal: f64) -> Vec<f64> {
     (0..pattern.rows)
         .map(|r| {
             (0..pattern.cols)

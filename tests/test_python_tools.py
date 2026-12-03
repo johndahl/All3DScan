@@ -8616,6 +8616,99 @@ class CurveTracerRustParityTests(unittest.TestCase):
         self.assertEqual(rust_axis, "vertical")
 
 
+class BandTracerRustParityTests(unittest.TestCase):
+    """The Rust band tracer must answer like the prototype, on real data.
+
+    `engine_rust/src/pika_lines.rs` is the implementation of record for
+    the band tracer and the per-line measurement; `pika_scene.py` carries
+    the prototype that established the behaviour on the bench. Parity is
+    stated in the units the consumers read - the same lines found, mid
+    within half a pixel, per-column centroid rows within a hundredth -
+    not in numpy intermediates. Pinned against a real bench capture
+    (captures/m4/flat-250mm), not just synthetics, because every
+    constant in the tracer was tuned there.
+    """
+
+    CAPTURE = ROOT / "captures" / "m4" / "flat-250mm"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scene = load_module("pika_scene_for_band_parity", ROOT / "tools" / "pika_scene.py")
+        try:
+            import all3dscan_engine
+        except ImportError:
+            raise unittest.SkipTest("all3dscan_engine not installed")
+        cls.engine = all3dscan_engine
+        if not cls.CAPTURE.is_dir():
+            raise unittest.SkipTest("no bench capture on disk")
+        cls.recording = cls.scene.load_recording(str(cls.CAPTURE))
+        width = cls.recording["negotiated"]["width"]
+        height = cls.recording["negotiated"]["height"]
+        cls.width, cls.height = width, height
+        replay, _rejects, _summary = cls.scene.observations(cls.recording, None, True)
+        grouped = [o for o in replay
+                   if o.get("lit") is not None and o.get("ambient") is not None]
+        if not grouped:
+            raise unittest.SkipTest("capture has no labelled lit/ambient pair")
+        observation = grouped[0]
+        lit_bytes = cls.scene.buffer_of(cls.recording, observation["lit"])
+        ambient_bytes = cls.scene.buffer_of(cls.recording, observation["ambient"])
+        lit = np.frombuffer(lit_bytes, dtype=np.uint8).reshape(height, width)
+        ambient = np.frombuffer(ambient_bytes, dtype=np.uint8).reshape(height, width)
+        cls.lit = lit.astype(np.float64)
+        cls.pattern = cls.scene.pattern_difference(lit, ambient).astype(np.float64)
+
+    def test_measure_pattern_agrees_on_every_line_on_real_bench_data(self):
+        python_lines = self.scene.measure_pattern(self.pattern, self.lit,
+                                                  min_signal=1.0)
+        rust_lines = self.engine.pika_measure_pattern(self.pattern, self.lit,
+                                                      min_signal=1.0)
+        self.assertEqual(len(rust_lines), len(python_lines))
+        self.assertGreater(len(rust_lines), 0, "no lines found at all")
+        for rust, python in zip(rust_lines, python_lines):
+            self.assertEqual(rust["center"], python["center"])
+            self.assertEqual(list(rust["window"]), list(python["window"]))
+            self.assertEqual(rust["columns"], python["columns"])
+            self.assertEqual(rust["first_column"], python["first_column"])
+            self.assertEqual(rust["last_column"], python["last_column"])
+            self.assertEqual(rust["saturated_columns"], python["saturated_columns"])
+            self.assertLess(abs(rust["median_row"] - python["median_row"]), 0.01)
+            self.assertLess(abs(rust["peak_signal"] - python["peak_signal"]), 0.001)
+            for column, row in python["profile"].items():
+                self.assertIn(column, rust["profile"])
+                self.assertLess(abs(rust["profile"][column] - row), 0.01,
+                                "column %d: rust %s vs python %s"
+                                % (column, rust["profile"][column], row))
+
+    def test_trace_lines_agrees_on_tracks_and_refusal_counts(self):
+        python_tracks, py_axis = self.scene.trace_lines(self.pattern,
+                                                        min_signal=1.0, lit=self.lit)
+        rust_tracks, rust_axis = self.engine.pika_trace_lines(self.pattern,
+                                                              lit=self.lit,
+                                                              min_signal=1.0)
+        self.assertEqual(rust_axis, py_axis)
+        self.assertEqual(len(rust_tracks), len(python_tracks))
+        self.assertGreater(len(rust_tracks), 0)
+        for rust, python in zip(rust_tracks, python_tracks):
+            self.assertEqual(rust["id"], python["id"])
+            self.assertLess(abs(rust["mid"] - python["mid"]), 0.5,
+                            "track %d mid" % python["id"])
+            self.assertLess(abs(rust["span"] - python["span"]), 0.05)
+            for key in ("weak", "ambiguous", "clipped"):
+                self.assertEqual(rust[key], python[key], key)
+            self.assertEqual(len(rust["rows"]), len(python["rows"]))
+            for (r_row, r_across), (p_row, p_across) in zip(rust["rows"],
+                                                            python["rows"]):
+                self.assertEqual(int(r_row), int(p_row))
+                self.assertLess(abs(r_across - p_across), 0.01)
+
+    def test_a_shape_mismatch_is_refused_not_guessed(self):
+        with self.assertRaises(ValueError):
+            self.engine.pika_trace_lines(self.pattern,
+                                         lit=self.lit[:10, :10],
+                                         min_signal=1.0)
+
+
 class PikaCablePullTests(unittest.TestCase):
     """The BENCH-06 verdict, tested as written.
 
