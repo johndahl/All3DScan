@@ -8862,3 +8862,152 @@ class VulkanComputeSeamTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+class SummarizeRustParityTests(unittest.TestCase):
+    """The whole summarize phase, once through the Python prototype and
+    once through the Rust engine, on a real recording.
+
+    This is the parity gate for the phase switch (plan step 7): the
+    scene measurement that today happens inside ``pika_depth`` and
+    ``pika_scene`` in Python has to come back identical from the
+    engine's single ``pika_summarize`` call before the GUI's scan
+    session takes that path.  Not bit-identity of intermediate
+    arithmetic - the contract is what consumers read: the scene's own
+    threshold, axis and shape verdicts, the per-observation line
+    counts, every merged line's center/window/columns/median, every
+    track's decision columns and its repeat numbers.
+    """
+
+    CAPTURE = ROOT / "captures" / "m4" / "flat-250mm"
+
+    #: Consumer tolerances. Centers, windows, columns, counts are
+    #: integers and compared exactly; medians and levels are the same
+    #: readings summed in a different order, so only f64 reassociation
+    #: separates them.
+    ABS = 1e-9
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scene = load_module("pika_scene_for_summarize_parity",
+                                ROOT / "tools" / "pika_scene.py")
+        try:
+            import all3dscan_engine
+        except ImportError:
+            raise unittest.SkipTest("all3dscan_engine not installed")
+        cls.engine = all3dscan_engine
+        if not cls.CAPTURE.is_dir():
+            raise unittest.SkipTest("no bench capture on disk")
+        recording = cls.scene.load_recording(str(cls.CAPTURE))
+        width = cls.width = recording["negotiated"]["width"]
+        height = cls.height = recording["negotiated"]["height"]
+        replay, _rejects, _summary = cls.scene.observations(recording, None, True)
+        lit, ambient = [], []
+        for observation in replay:
+            if observation.get("lit") is None or observation.get("ambient") is None:
+                continue
+            lit.append(np.frombuffer(
+                cls.scene.buffer_of(recording, observation["lit"]),
+                dtype=np.uint8).reshape(height, width))
+            ambient.append(np.frombuffer(
+                cls.scene.buffer_of(recording, observation["ambient"]),
+                dtype=np.uint8).reshape(height, width))
+        if len(lit) < 3:
+            raise unittest.SkipTest("capture has too few lit/ambient pairs")
+        cls.lit, cls.ambient = lit, ambient
+        cls.patterns = [l.astype(np.int32) - a.astype(np.int32)
+                        for l, a in zip(lit, ambient)]
+
+    def compare(self, expected, got, path="summary"):
+        """Walk both structures: ints exact, floats within ABS, None
+        matched against None, dicts matched key for key."""
+        if isinstance(expected, dict):
+            self.assertEqual(set(expected), set(got), f"{path}: keys differ")
+            for key in expected:
+                self.compare(expected[key], got[key], f"{path}[{key!r}]")
+            return
+        if isinstance(expected, (list, tuple)):
+            self.assertEqual(len(expected), len(got), f"{path}: length")
+            for index, (a, b) in enumerate(zip(expected, got)):
+                self.compare(a, b, f"{path}[{index}]")
+            return
+        if expected is None or got is None:
+            self.assertIs(expected, got, f"{path}: {expected!r} vs {got!r}")
+            return
+        if isinstance(expected, bool) or isinstance(got, bool):
+            self.assertEqual(bool(expected), bool(got), f"{path}")
+            return
+        if isinstance(expected, int) and isinstance(got, int):
+            self.assertEqual(expected, got, f"{path}")
+            return
+        if isinstance(expected, str) or isinstance(got, str):
+            self.assertEqual(expected, got, f"{path}")
+            return
+        self.assertAlmostEqual(float(expected), float(got), delta=self.ABS,
+                               msg=f"{path}: {expected!r} vs {got!r}")
+
+    def run_summary(self, control_mean=None):
+        expected = self.scene.summarize_patterns(
+            list(self.patterns), list(self.lit), self.width, self.height,
+            meta={}, control_mean=control_mean)
+        kwargs = {}
+        if control_mean is not None:
+            kwargs["control_mean"] = control_mean
+        got = self.engine.pika_summarize(list(self.lit), list(self.ambient),
+                                         **kwargs)
+        # The harness-only keys of the prototype's result (the recording
+        # identity analyze() merges in) are not the engine's; the
+        # control note carries bench bookkeeping the engine never
+        # sees. Compare what both produce.
+        for key, value in expected.items():
+            if key not in got:
+                self.fail(f"the engine summary dropped key {key!r}")
+            if key == "control":
+                if value is None:
+                    self.assertIsNone(got[key], "engine invented a control note")
+                    continue
+                for control_key in ("correlation", "pattern_mean_after"):
+                    if control_key in value:
+                        self.assertIn(control_key, got[key])
+                        self.compare(value[control_key], got[key][control_key],
+                                     f"control[{control_key!r}]")
+                continue
+            self.compare(value, got[key], key)
+        for key in got:
+            if key not in expected:
+                self.fail(f"the engine summary invented key {key!r}")
+
+    def test_the_default_band_measurement_survives_the_port(self):
+        self.run_summary()
+
+    def test_the_curve_tracer_survives_the_port(self):
+        expected = self.scene.summarize_patterns(
+            list(self.patterns), list(self.lit), self.width, self.height,
+            meta={}, tracer="curves")
+        got = self.engine.pika_summarize(list(self.lit), list(self.ambient),
+                                         tracer="curves")
+        for key, value in expected.items():
+            if key not in got or key == "control":
+                continue
+            self.compare(value, got[key], key)
+
+    def test_control_subtraction_happens_inside_the_engine(self):
+        # The standing light of the first observation stands in for a
+        # control recording's mean: the engine must report the
+        # correlation before subtracting and the mean after, and then
+        # measure the whole summary on what is left.
+        control = self.patterns[0].astype(np.float64)
+        expected = self.scene.summarize_patterns(
+            list(self.patterns), list(self.lit), self.width, self.height,
+            meta={}, control_mean=control)
+        got = self.engine.pika_summarize(list(self.lit), list(self.ambient),
+                                         control_mean=control)
+        for key, value in expected.items():
+            if key not in got or key == "control":
+                continue
+            self.compare(value, got[key], key)
+        for control_key in ("correlation", "pattern_mean_after"):
+            self.assertIn(control_key, got["control"])
+            self.compare(expected["control"][control_key],
+                         got["control"][control_key], control_key)
+        # And the correlation is not the trivial one: subtracting
+        # without correlating first is the bug this half pins.
+        self.assertGreater(expected["control"]["correlation"], 0.99)

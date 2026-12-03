@@ -3589,3 +3589,82 @@ input, not a pipeline stage.
 No code changed in this entry; plan.md step 7 was reworded to say
 "phase switch, not stage swap" before anyone made the obvious wrong
 edit.
+
+## 2026-12-03 — Summarize phase as one Rust entry point (`pika_summarize`)
+
+The scene measurement moved to the engine whole, as the straightness
+rule requires (CLAUDE.md, 2026-12-03): one call in, one summary out, no
+Python stage between the difference and the numbers.
+
+**What landed.** `engine_rust/src/pika_summary.rs` (~780 lines): the
+signal threshold from the scene's own p99 with clipped pixels excluded,
+the axis decision on the mean pattern, per-observation line measurement
+(on top of the already-ported `pika_lines`), the greedy closest-pair
+line merge with per-column medians, the blob-vs-lines shape verdict
+(connected pieces, covariance elongation, span fraction), the threshold
+sweep, control correlation-before-subtract, tracing on the mean
+pattern behind the max-lit clip guard, and each track's `repeat`
+across observations. The pyo3 binding takes the **u8 lit and ambient
+frames** — the difference itself is taken inside the engine, so the
+bench harness hands over exactly what the sensor produced. The Python
+`summarize_patterns` stays as the prototype and the harness view.
+
+**The gate.** `SummarizeRustParityTests` (3) compares the two whole
+summaries on the real `captures/m4/flat-250mm`, 16 observations: every
+key both produce, floats within 1e-9, ints exact, None matched against
+None — for the band tracer, the curve tracer, and with control
+subtraction. The harness-only keys (`analyze`'s meta merge, the control
+note's recording/observations/rejects fields) are not the engine's and
+are not compared; the engine returns `control: None` exactly when no
+control was given, because a reader branches on that.
+
+**The parity gate earned its keep.** Two port bugs and one fixture
+trap, none visible to the stage tests alone:
+
+- The shape covariance's cross term was summed but never divided by
+  n, so elongation came back 9074 where the prototype said 11.0. The
+  unit fixtures were all axis-aligned — cross term exactly zero — so
+  only the real capture could see it. A 3-px-thick diagonal unit test
+  now covers the case (a *perfect* rank-1 staircase is a bad fixture:
+  numpy's `eigh` and the closed form both hit the 1e-6 clamp there and
+  agree at 41231; real lines have thickness).
+- `track_repeat` transposes the opposite way from measurement: for
+  horizontal lines a track's `along` is a *column* of the frame as it
+  stands, so feeding it the measure-oriented frames scored 0
+  observations out of 16. The Rust version gathers the row or column
+  per axis instead of transposing — one line per observation per
+  track, not a fresh 10 MB copy of the frame.
+- Rounding mode again: `int(round(mid_along))` is half-to-even in
+  Python; `round_ties_even` used there too.
+
+**Measured** (16 observations of 1280×960, m4, best of 3):
+
+| path | numpy prototype | Rust engine |
+|---|---|---|
+| summarize, band tracer | 520 ms | **305 ms** (1.7×) |
+| summarize, curve tracer | 1907 ms | **349 ms** (5.5×) |
+
+Splitting the Rust call: `trace=False` gives 296 ms, so tracing plus
+repeats is ~14 ms and the remaining ~296 ms is bookkeeping — sixteen
+full-frame sorts for the p99, the per-observation transposes and
+copies, the four-sweep re-profiling. The obvious next CPU wins (a
+selection instead of a full sort for p99; transposing once per
+observation instead of per use) are **not taken**: this is the phase
+landing, not its optimization, and nothing here is hot enough yet to
+justify the risk. Recorded, not assumed.
+
+**Tests.** Rust `cargo test --release`: 175 passed, 2 ignored (+5 new
+unit tests). Python `tests/test_python_tools.py`: 419 OK (skipped=2,
++3 parity). ctest 2/2 (build-test had to be reconfigured — scratchpad
+venv/Catch2 wipe, as CLAUDE.md warns). GUI
+`unittest discover -s gui_python/tests`: 293, 0 failed, 15 skipped.
+
+**What this does and does not do for step 7.** The reconstruct phase's
+measurement half now exists in the engine. The phase still has not
+switched: switching is one step, gated as step 7 says (step 5's
+known-shape captures first), and the remaining half of the phase —
+`pika_reconstruct`, identity decode and triangulation from summary
+plus calibration JSON to points, with the decode currently living in
+Python — has to be ported before there is a whole to switch. Nothing
+in `pika_depth.py` or the GUI changed; the Python chain is still what
+runs, and now provably agrees with an engine path that doesn't.

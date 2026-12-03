@@ -10,6 +10,7 @@ pub mod pika_calibration;
 pub mod pika_lines;
 pub mod pika_metadata;
 pub mod pika_replay;
+pub mod pika_summary;
 pub mod pika_tracer;
 pub mod compute;
 
@@ -1354,12 +1355,273 @@ mod all3dscan_engine {
         Ok((out, axis))
     }
 
-    /// The illumination presets PikaSensor.illuminate() takes, by name.
+    /// The summarize phase, whole, in one call: lit/ambient periods in,
+    /// the scene summary out. This is the single crossing the straight
+    /// pipeline makes (CLAUDE.md, 2026-12-03): the difference, the
+    /// scene's own threshold, the axis, the per-line measurement,
+    /// their merging across observations, the tracing and the repeat
+    /// all happen inside the engine, in Rust, with no Python stage in
+    /// between. `tools/pika_scene.py`'s `summarize_patterns` is the
+    /// prototype this is pinned against; it stays the harness view.
+    ///
+    /// `lit_frames` and `ambient_frames` are parallel lists of whole
+    /// GREY frames, one pair per observation. Returns the summary dict
+    /// with the prototype's keys (min_signal, signal_level, line_axis,
+    /// shape, threshold_sweep, lines_per_observation, lines, tracks
+    /// with `repeat`, control, pattern_mean, pattern_max, clipped
+    /// pixels, profile numbers); the recording-derived `meta` fields
+    /// stay with the harness that knows them.
+    #[pyfunction]
+    #[pyo3(signature = (lit_frames, ambient_frames, *, min_signal = None,
+                        saturated_at = 250.0, min_prominence = 8.0,
+                        min_separation = 4, trace = true, tracer = "lines",
+                        control_mean = None))]
+    fn pika_summarize<'py>(
+        py: Python<'py>,
+        lit_frames: Vec<PyArrayLike2<'py, u8, AllowTypeChange>>,
+        ambient_frames: Vec<PyArrayLike2<'py, u8, AllowTypeChange>>,
+        min_signal: Option<f64>,
+        saturated_at: f64,
+        min_prominence: f64,
+        min_separation: usize,
+        trace: bool,
+        tracer: &str,
+        control_mean: Option<PyArrayLike2<'py, f64, AllowTypeChange>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if lit_frames.len() != ambient_frames.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{} lit frames and {} ambient frames: an observation needs \
+                 both halves of its period",
+                lit_frames.len(),
+                ambient_frames.len()
+            )));
+        }
+        let mut patterns = Vec::new();
+        let mut lits = Vec::new();
+        let mut shape: Option<(usize, usize)> = None;
+        for (lit, ambient) in lit_frames.iter().zip(ambient_frames.iter()) {
+            let (lit_array, ambient_array) = (lit.as_array(), ambient.as_array());
+            let frame_shape = (lit_array.nrows(), lit_array.ncols());
+            if (ambient_array.nrows(), ambient_array.ncols()) != frame_shape {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "an ambient frame is {}x{} over a lit frame of {}x{}",
+                    ambient_array.nrows(),
+                    ambient_array.ncols(),
+                    frame_shape.0,
+                    frame_shape.1
+                )));
+            }
+            if let Some(expected) = shape {
+                if frame_shape != expected {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "a frame is {}x{}, not the {}x{} the observations are",
+                        frame_shape.0,
+                        frame_shape.1,
+                        expected.0,
+                        expected.1
+                    )));
+                }
+            } else {
+                shape = Some(frame_shape);
+            }
+            patterns.push(pika_tracer::Gray::new(
+                frame_shape.0,
+                frame_shape.1,
+                lit_array
+                    .iter()
+                    .zip(ambient_array.iter())
+                    .map(|(l, a)| *l as f64 - *a as f64)
+                    .collect(),
+            ));
+            lits.push(pika_tracer::Gray::new(
+                frame_shape.0,
+                frame_shape.1,
+                lit_array.iter().copied().map(|v| v as f64).collect(),
+            ));
+        }
+        let (height, width) = shape.unwrap_or((0, 0));
+        let control_given = control_mean.is_some();
+        let control = control_mean.map(|control| {
+            let array = control.as_array();
+            pika_tracer::Gray::new(array.nrows(), array.ncols(), array.iter().copied().collect())
+        });
+        let summary = crate::pika_summary::summarize(
+            &patterns,
+            &lits,
+            width,
+            height,
+            min_signal,
+            saturated_at,
+            min_prominence,
+            min_separation,
+            trace,
+            tracer,
+            control.as_ref(),
+        );
+        let dict = PyDict::new(py);
+        dict.set_item("min_signal", summary.min_signal)?;
+        dict.set_item("min_signal_given", summary.min_signal_given)?;
+        dict.set_item("saturated_at", summary.saturated_at)?;
+        dict.set_item("min_prominence", summary.min_prominence)?;
+        dict.set_item("min_separation", summary.min_separation)?;
+        dict.set_item("pattern_mean", summary.pattern_mean)?;
+        dict.set_item(
+            "signal_level",
+            match summary.signal_level {
+                Some(level) => level.into_pyobject(py)?.into_any(),
+                None => py.None().into_bound(py),
+            },
+        )?;
+        dict.set_item("pattern_max", summary.pattern_max)?;
+        dict.set_item("clipped_pixels", summary.clipped_pixels)?;
+        dict.set_item("lit_clipped_pixels", summary.lit_clipped_pixels)?;
+        let shape_dict = PyDict::new(py);
+        shape_dict.set_item("blobs", summary.shape.blobs)?;
+        shape_dict.set_item("line_like", summary.shape.fields.as_ref().map_or(false, |f| f.line_like))?;
+        if let Some(fields) = summary.shape.fields.as_ref() {
+            shape_dict.set_item("median_area", fields.median_area)?;
+            shape_dict.set_item("median_span", fields.median_span)?;
+            shape_dict.set_item("median_height", fields.median_height)?;
+            shape_dict.set_item("widest_span", fields.widest_span)?;
+            shape_dict.set_item("tallest_height", fields.tallest_height)?;
+            shape_dict.set_item("widest_span_fraction", fields.widest_span_fraction)?;
+            shape_dict.set_item("orientation", &fields.orientation)?;
+            shape_dict.set_item("median_elongation", fields.median_elongation)?;
+            shape_dict.set_item(
+                "median_neighbour_distance",
+                match fields.median_neighbour_distance {
+                    Some(distance) => distance.into_pyobject(py)?.into_any(),
+                    None => py.None().into_bound(py),
+                },
+            )?;
+        } else if let Some(note) = summary.shape.note.as_ref() {
+            shape_dict.set_item("note", note)?;
+        }
+        dict.set_item("shape", shape_dict)?;
+        dict.set_item("line_axis", &summary.line_axis)?;
+        dict.set_item("line_axis_note", &summary.line_axis_note)?;
+        dict.set_item("rows_with_signal", summary.rows_with_signal)?;
+        dict.set_item("profile_median", summary.profile_median)?;
+        dict.set_item("profile_widest", summary.profile_widest)?;
+        let sweep = PyList::empty(py);
+        for row in &summary.threshold_sweep {
+            let entry = PyDict::new(py);
+            entry.set_item("multiple", row.multiple)?;
+            entry.set_item("threshold", row.threshold)?;
+            entry.set_item("rows_with_signal", row.rows_with_signal)?;
+            entry.set_item("median_width", row.median_width)?;
+            entry.set_item("widest_row", row.widest_row)?;
+            entry.set_item("peaks", row.peaks)?;
+            sweep.append(entry)?;
+        }
+        dict.set_item("threshold_sweep", sweep)?;
+        dict.set_item("lines_per_observation", summary.lines_per_observation)?;
+        // No control given: the prototype's control key is None, and a
+        // reader branches on it - "the difference is then the whole
+        // difference, standing offsets included".
+        if !control_given {
+            dict.set_item("control", py.None())?;
+        } else {
+            let control_dict = PyDict::new(py);
+            control_dict.set_item(
+                "correlation",
+                match summary.control.correlation {
+                    Some(value) => value.into_pyobject(py)?.into_any(),
+                    None => py.None().into_bound(py),
+                },
+            )?;
+            control_dict.set_item(
+                "pattern_mean_after",
+                match summary.control.pattern_mean_after {
+                    Some(value) => value.into_pyobject(py)?.into_any(),
+                    None => py.None().into_bound(py),
+                },
+            )?;
+            dict.set_item("control", control_dict)?;
+        }
+        let lines = PyList::empty(py);
+        for line in &summary.lines {
+            let entry = PyDict::new(py);
+            entry.set_item("center", line.center)?;
+            entry.set_item("window", (line.window.0, line.window.1))?;
+            entry.set_item("observations", line.observations)?;
+            entry.set_item("columns", line.columns)?;
+            entry.set_item("first_column", line.first_column)?;
+            entry.set_item("last_column", line.last_column)?;
+            entry.set_item("median_row", line.median_row)?;
+            entry.set_item("min_row", line.min_row)?;
+            entry.set_item("max_row", line.max_row)?;
+            let profile = PyDict::new(py);
+            for (column, row) in &line.profile {
+                profile.set_item(*column, *row)?;
+            }
+            entry.set_item("profile", profile)?;
+            entry.set_item("saturated_columns", line.saturated_columns)?;
+            entry.set_item("peak_signal", line.peak_signal)?;
+            lines.append(entry)?;
+        }
+        dict.set_item("lines", lines)?;
+        let tracks = PyList::empty(py);
+        for (track, repeat) in &summary.tracks {
+            let entry = PyDict::new(py);
+            match track {
+                crate::pika_summary::SummaryTrack::Band(band) => {
+                    let points: Vec<[f64; 2]> =
+                        band.points.iter().map(|p| [p.0, p.1]).collect();
+                    let rows: Vec<[f64; 2]> = band.rows.iter().map(|p| [p.0, p.1]).collect();
+                    entry.set_item("points", PyList::new(py, points)?)?;
+                    entry.set_item("rows", PyList::new(py, rows)?)?;
+                    entry.set_item("row_step", band.row_step)?;
+                    entry.set_item("span", band.span)?;
+                    entry.set_item("width", band.width)?;
+                    entry.set_item("mid", band.mid)?;
+                    entry.set_item("mid_along", band.mid_along)?;
+                    entry.set_item("drift", band.drift)?;
+                    entry.set_item("slope", band.slope)?;
+                    entry.set_item("residual", band.residual)?;
+                    entry.set_item("peak", band.peak)?;
+                    entry.set_item("weak", band.weak)?;
+                    entry.set_item("ambiguous", band.ambiguous)?;
+                    entry.set_item("clipped", band.clipped)?;
+                    entry.set_item("id", band.id)?;
+                }
+                crate::pika_summary::SummaryTrack::Curve(curve) => {
+                    let samples: Vec<[f64; 2]> =
+                        curve.points.iter().map(|p| [p.0, p.1]).collect();
+                    entry.set_item("points", PyList::new(py, samples.clone())?)?;
+                    entry.set_item("rows", PyList::new(py, samples)?)?;
+                    entry.set_item("row_step", curve.row_step)?;
+                    entry.set_item("span", curve.span)?;
+                    entry.set_item("width", curve.width)?;
+                    entry.set_item("mid", curve.mid)?;
+                    entry.set_item("mid_along", curve.mid_along)?;
+                    entry.set_item("drift", curve.drift)?;
+                    entry.set_item("slope", curve.slope)?;
+                    entry.set_item("residual", curve.residual)?;
+                    entry.set_item("peak", curve.peak)?;
+                    entry.set_item("weak", 0)?;
+                    entry.set_item("ambiguous", 0)?;
+                    entry.set_item("clipped", 0)?;
+                    entry.set_item("arc", curve.arc)?;
+                    entry.set_item("id", curve.id)?;
+                }
+            }
+            let repeat_dict = PyDict::new(py);
+            repeat_dict.set_item("observations", repeat.observations)?;
+            repeat_dict.set_item("spread", repeat.spread)?;
+            repeat_dict.set_item("std", repeat.std)?;
+            entry.set_item("repeat", repeat_dict)?;
+            tracks.append(entry)?;
+        }
+        dict.set_item("tracks", tracks)?;
+        Ok(dict)
+    }
     /// "speckle-lit" is the combination measured on the bench to produce the
     /// alternation in level the depth camera's two buffers per period show; the
     /// others are the
     /// single emitters, kept so a scan can be taken with one of them and the
     /// difference read back to say what each contributes.
+    /// The illumination presets PikaSensor.illuminate() takes, by name.
     #[pyfunction]
     fn pika_illumination_presets() -> Vec<&'static str> {
         crate::pika::preset_names()

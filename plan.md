@@ -147,7 +147,12 @@ is the first work item of the step.
    one entry point taking raw periods plus the calibration JSON and
    returning the cloud — difference, summarize, identity decode,
    triangulation, all in Rust — with the Python chain retiring as the
-   prototype in the same step. Fitting the calibration (`--fit`,
+   prototype in the same step. Half of that entry point exists:
+   `pika_summarize` (difference→scene summary, whole-summary parity
+   gated 2026-12-03). What is missing is `pika_reconstruct` — identity
+   decode and triangulation from summary plus calibration JSON to
+   points, both still Python — and the switch itself waits on step 5.
+   Fitting the calibration (`--fit`,
    cross-validation) stays Python: it is bench harness, and its JSON is
    a pipeline *input*, not a pipeline stage.
 
@@ -241,8 +246,14 @@ Subtasks, in order — each one lands green on its own:
   implementation of record in `engine_rust/src/pika_lines.rs`
   (`pika_measure_pattern`, `pika_trace_lines`): exact decision parity
   on a real m4 observation, refusal counts included, at 2.8×/
-  5.1× the numpy prototype. The numpy summarize glue stays Python;
-  it is not hot.
+  5.1× the numpy prototype. The summarize glue crossed to the engine
+  with it — not for speed but because the straightness rule says the
+  phase moves whole: `engine_rust/src/pika_summary.rs` is one entry
+  point (`pika_summarize`) taking lit/ambient frames and returning the
+  scene summary, whole-summary parity on m4 to 1e-9 for band, curves
+  and control subtraction, 520→305 ms and 1907→349 ms
+  (`progress.md`, 2026-12-03). The numpy chain stays as the prototype
+  and harness view until step 7 switches it off in one step.
 
 **Harmonization, deferred but not forgotten:** POP 4's SGM matcher is the
 most GPU-shaped workload in the tree (`Pop4StereoCuda.cu`, with a

@@ -90,7 +90,7 @@ fn valley(profile: &[f64], peak: usize, direction: isize) -> f64 {
 }
 
 /// Rows/positions where the profile peaks - one entry per projected line.
-fn line_centers(profile: &[f64], min_score: f64, min_prominence: f64, min_separation: usize) -> Vec<usize> {
+pub(crate) fn line_centers(profile: &[f64], min_score: f64, min_prominence: f64, min_separation: usize) -> Vec<usize> {
     let mut peaks: Vec<usize> = Vec::new();
     if profile.len() < 3 {
         return peaks;
@@ -143,7 +143,7 @@ fn line_window(centers: &[usize], index: usize) -> (isize, isize) {
 }
 
 /// numpy's median: mean of the two middle values for an even count.
-fn median_of(values: &[f64]) -> f64 {
+pub(crate) fn median_of(values: &[f64]) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let n = sorted.len();
@@ -326,7 +326,7 @@ pub fn measure_pattern(
 /// of what the sensor can record. The position is a centroid, not an
 /// argmax: a distance fit asks about movements of a fraction of a
 /// column.
-fn row_position(
+pub(crate) fn row_position(
     row: &[f64],
     predict: f64,
     min_signal: f64,
