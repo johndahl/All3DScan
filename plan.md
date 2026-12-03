@@ -170,11 +170,14 @@ assumed — 11a):
 
 Subtasks, in order — each one lands green on its own:
 
-- **11a Cost profile first.** Per-stage wall-clock of the Pika pipeline on
-  this laptop (difference/mean, trace via `pika_tracer.rs`, reconstruct,
-  `Fusion.add`) against saved captures, numbers in `progress.md`. The
-  profile fixes the port order; nothing below is committed until it says
-  the stage is hot.
+- **11a Cost profile first.** *Done (2026-12-03): `tools/pika_gpu_profile.py`
+  on the saved m4 sweep, numbers in `progress.md`. The live hot path is
+  `Fusion.add` (320 ms per 640×480 add against a 33 ms/frame budget);
+  curve tracing is next (87–122 ms/frame — Python numpy vs the Rust
+  mirror, which is currently the slower one); triangulation (2.9 ms) is
+  confirmed not worth porting; and the summarize stage's 37.7 ms/frame is
+  46 % `centroid_rows` — per-row numpy overhead, a CPU vectorization win,
+  not a GPU candidate.*
 - **11b Generic Vulkan compute layer in the engine.** Loader bootstrap
   (compute queue; prefer the Adreno, allow llvmpipe explicitly for CI),
   persistent device buffers, host staging, and the build seam: GLSL→SPIR-V
@@ -182,20 +185,28 @@ Subtasks, in order — each one lands green on its own:
   committed `.spv` blobs with a `cargo:warning` and a no-Vulkan stub —
   the same optional-toolchain shape as the existing nvcc/libturbojpeg
   gates. No workload yet; this is the seam everything else plugs into.
-- **11c First workload: the ridge detector.** Port `pika_tracer.rs`'s
-  `ridge_points` stage to compute shaders. Parity is stated the way the
-  curve-tracer parity tests already state it — same tracks in the units
-  the consumers read (positions within a fraction of a pixel on saved
-  m4/curved captures), not bit-identity — and runs under Turnip and
-  llvmpipe. CPU stays the oracle and the fallback: a backend chain
-  Vulkan → CPU today, with the slot after CPU named CUDA for whoever
-  adds it on an x86+CUDA box.
-- **11d Fusion TSDF integration, if 11a says it is hot.** Same seam, same
-  parity discipline against the OpenMP path on saved sweeps.
+- **11c First workload: Fusion TSDF integration** — 11a says it is the
+  live hot path by an order of magnitude, so it takes 11c's slot. Same
+  seam, parity against the OpenMP path on saved sweeps (the fusion
+  model is a float volume: parity stated in the units consumers read —
+  extracted geometry within a fraction of a voxel, as the mesh tests
+  already state it), under Turnip and llvmpipe.
+- **11d Second workload: the ridge detector.** Port `pika_tracer.rs`'s
+  `ridge_points` stage (convolutions + eigen + thinning — the
+  GPU-fit part; `follow_curves` is sequential search and stays on CPU)
+  with parity stated the way the curve-tracer parity tests state it —
+  same tracks in the units the consumers read (positions within a
+  fraction of a pixel on saved m4/curved captures), Turnip + llvmpipe.
+  CPU stays the oracle and the fallback: a backend chain Vulkan → CPU
+  today, with the slot after CPU named CUDA for whoever adds it on an
+  x86+CUDA box.
 - **11e Numbers before tuning.** Vulkan vs CPU wall-clock per stage on
   the Adreno recorded in `progress.md` before any tuning claim; tuning
   candidates (workgroup shapes, shared-memory convolution tiling) only
-  after.
+  after. Two CPU fixes the profile already licenses, independent of GPU:
+  vectorize `centroid_rows` (553k per-row `argmax` calls, ~10× headroom)
+  and optimize the Rust tracer mirror's naive convolutions (it is
+  currently slower than the numpy original it mirrors, 122 vs 87 ms).
 
 **Harmonization, deferred but not forgotten:** POP 4's SGM matcher is the
 most GPU-shaped workload in the tree (`Pop4StereoCuda.cu`, with a
