@@ -8516,6 +8516,106 @@ class FusionDepthBindingAuditTests(unittest.TestCase):
         self.assertIn("model_points", dict(result))
 
 
+class CurveTracerRustParityTests(unittest.TestCase):
+    """The Rust mirror of the curve tracer must answer like the Python one.
+
+    `engine_rust/src/pika_tracer.rs` mirrors `pika_scene.trace_curves`: same
+    ridge detector, same follower, same merge, same track dict shape. The
+    plan makes that mirror a condition of any live use of the curve tracer,
+    so the two are pinned against each other on the same synthetic frames
+    the Python tests use: same tracks, same positions within a fraction of
+    a pixel, same arc. Bit-identity is not the contract - the consumers
+    (identity decoding, triangulation) read the numbers, so the parity is
+    stated in the units they read them in.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scene = load_module("pika_scene_for_rust_parity", ROOT / "tools" / "pika_scene.py")
+        try:
+            import all3dscan_engine
+        except ImportError:
+            raise unittest.SkipTest("all3dscan_engine not installed")
+        cls.engine = all3dscan_engine
+
+    @staticmethod
+    def quarter_circle():
+        height, width = 60, 80
+        image = np.zeros((height, width))
+        truth = []
+        for index in range(400):
+            theta = index / 399.0 * np.pi / 2
+            row = 8.0 + 44.0 * np.sin(theta)
+            col = 8.0 + 44.0 * np.cos(theta)
+            truth.append((row, col))
+            for r in range(max(0, int(row) - 3), min(height, int(row) + 4)):
+                for c in range(max(0, int(col) - 3), min(width, int(col) + 4)):
+                    image[r, c] += 40.0 * np.exp(
+                        -0.5 * (((r - row) ** 2 + (c - col) ** 2) / 1.6 ** 2))
+        return image, truth
+
+    @staticmethod
+    def coverage(tracks, truth):
+        samples = [sample for track in tracks for sample in track["rows"]]
+        if not samples:
+            return 0.0
+        hits = 0
+        for row, col in truth[::8]:
+            nearest = min((s[0] - row) ** 2 + (s[1] - col) ** 2
+                          for s in samples) ** 0.5
+            if nearest <= 3.0:
+                hits += 1
+        return hits / len(truth[::8])
+
+    def test_a_line_through_a_bend_traces_the_same_way_both_ways(self):
+        image, truth = self.quarter_circle()
+        python_tracks, py_axis = self.scene.trace_curves(image, min_signal=1.0,
+                                                         axis="vertical")
+        rust_tracks, rust_axis = self.engine.pika_trace_curves(image, min_signal=1.0,
+                                                               axis="vertical")
+        self.assertEqual(rust_axis, py_axis)
+        self.assertEqual(len(rust_tracks), len(python_tracks))
+        self.assertGreaterEqual(self.coverage(rust_tracks, truth), 0.9)
+        for rust, py in zip(rust_tracks, python_tracks):
+            self.assertEqual(rust["id"], py["id"])
+            self.assertLess(abs(rust["mid"] - py["mid"]), 0.5)
+            self.assertLess(abs(rust["arc"] - py["arc"]), 3.0)
+            self.assertLess(abs(rust["drift"] - py["drift"]), 2.0)
+
+    def test_a_bending_line_agrees_on_every_field_a_consumer_reads(self):
+        height, width = 60, 80
+        image = np.zeros((height, width))
+        for row in range(height):
+            col = 40.0 + 0.6 * row + 6.0 * np.sin(row / 9.0)
+            for column in range(max(0, int(col) - 4), min(width, int(col) + 5)):
+                image[row, column] += 40.0 * np.exp(-0.5 * ((column - col) / 1.6) ** 2)
+        py_tracks, _py_axis = self.scene.trace_curves(image, min_signal=1.0, axis="vertical")
+        rust_tracks, _rust_axis = self.engine.pika_trace_curves(image, min_signal=1.0,
+                                                                axis="vertical")
+        self.assertEqual(len(rust_tracks), len(py_tracks))
+        for rust, py in zip(rust_tracks, py_tracks):
+            for key in ("mid", "mid_along", "span", "arc"):
+                self.assertLess(abs(rust[key] - py[key]), 1.0, key)
+            for key in ("slope", "residual", "peak", "width"):
+                self.assertLess(abs(rust[key] - py[key]), 0.2, key)
+
+    def test_the_axis_decision_agrees_when_nobody_passes_one(self):
+        # Seven lines running top to bottom: both implementations must call
+        # the pattern vertical on their own, or a live caller gets one axis
+        # from the tools and another from the engine.
+        height, width = 120, 160
+        image = np.zeros((height, width))
+        for line in range(7):
+            col = 15.0 + line * 22.0
+            for row in range(height):
+                for c in range(max(0, int(col) - 1), min(width, int(col) + 2)):
+                    image[row, c] = 60.0
+        _py_tracks, py_axis = self.scene.trace_curves(image, min_signal=1.0)
+        _rust_tracks, rust_axis = self.engine.pika_trace_curves(image, min_signal=1.0)
+        self.assertEqual(rust_axis, py_axis)
+        self.assertEqual(rust_axis, "vertical")
+
+
 class PikaCablePullTests(unittest.TestCase):
     """The BENCH-06 verdict, tested as written.
 

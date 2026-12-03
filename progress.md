@@ -3270,3 +3270,43 @@ will have to be made explicitly, and it can no longer be made by accident.
 Suites re-run after the change: test_python_tools 406 (system python3; +2
 skipped where the module is absent, the 2 audit tests run under `.venv`),
 `cargo test --release` green, GUI 293 run 0 failed.
+
+## 2026-12-03 — Rust mirror of the curve tracer (plan step 6, Rust half)
+
+`engine_rust/src/pika_tracer.rs` mirrors `pika_scene.trace_curves`: Steger
+ridge detection (Gaussian-Hessian, dominant eigenpair, sub-pixel Newton
+step, thinning along the normal), the active follower that re-detects the
+ridge at every step, and the merge of overlapping follows — with the
+numpy conventions that make parity testable carried over deliberately
+(`np.convolve(...,'valid')` on edge-replicated data, `np.rint`'s
+half-to-even, stable sorts on ties, numpy's even-count median). The
+bench-derived tuning constants are pinned in the mirror with the
+measurements that set them (seed strength 4.0 from the m4 seven-line
+recovery, not a guess).
+
+Exposed to Python as `pika_trace_curves(pattern, min_signal=, axis=,
+min_length=)` returning `(tracks, axis)` with the same track dict keys
+the tools emit — so the step-7 tracer-switch decision can be made against
+either implementation, and the Rust engine can trace without a Python
+round trip when the native backend (milestone 6) arrives.
+
+Verified, not assumed:
+- Rust tests (4): straight-line localization at three slopes (mean error
+  < 0.5 px), the quarter-circle fixture at coverage ≥ 0.9 through the
+  bend, two seeds on one stroke merging to one track, ids following mid
+  order. All passed on first run of the mirror.
+- Python↔Rust parity (3, `CurveTracerRustParityTests`, skipped where the
+  module is absent): on the same synthetic frames both return the same
+  track count, axis, ids, and fields in the units the consumers read —
+  mid within 0.5 px, arc within 3 px, slope/residual/width/peak within
+  0.2. Green first run.
+- The *contract* is the parity, not the bit pattern: the consumers are
+  identity decoding and triangulation, which read the numbers.
+
+Not in this step: widening the calibration fit's distance coverage —
+that needs bench captures at more distances and is gated on the BENCH
+runs like the rest of step 5's shape work.
+
+Suites: venv `test_python_tools` 411 (parity +3), system python3 406
+(4 skipped without the module), `cargo test --release` 161 (+4), `ctest`
+2/2, GUI 293 run 0 failed.

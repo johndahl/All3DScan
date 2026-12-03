@@ -9,6 +9,7 @@ pub mod pika;
 pub mod pika_calibration;
 pub mod pika_metadata;
 pub mod pika_replay;
+pub mod pika_tracer;
 
 pub mod processing;
 
@@ -28,10 +29,10 @@ mod all3dscan_engine {
     };
     use pyo3::exceptions::{PyOSError, PyValueError};
     use pyo3::prelude::*;
-    use pyo3::types::PyDict;
+    use pyo3::types::{PyDict, PyList};
 
     use crate::processing::ProcessingError;
-    use crate::{fitting, fusion, hw, interchange, mesh, processing};
+    use crate::{fitting, fusion, hw, interchange, mesh, pika_tracer, processing};
 
     type Projected<'py> = (Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<bool>>);
 
@@ -1145,6 +1146,59 @@ mod all3dscan_engine {
     #[pyfunction]
     fn pika_default_fps() -> u32 {
         hw::pika_default_fps()
+    }
+
+    /// Trace the laser lines of a lit-minus-ambient pattern as curves,
+    /// mirroring tools/pika_scene.py's trace_curves: ridge detection plus a
+    /// follower that re-detects the ridge at every step, so a line that
+    /// bends toward horizontal or is interrupted by speckle survives where
+    /// the band tracer loses it.
+    ///
+    /// Returns (tracks, axis). Each track is a dict with the same keys the
+    /// Python tools' tracks have - points and rows (the same (along, across)
+    /// pairs, ordered along the curve), row_step, span, width, mid,
+    /// mid_along, drift, slope, residual, peak, weak, ambiguous, clipped,
+    /// arc, id - so a consumer written against one reads the other.
+    /// `min_signal` defaults to 1.0, `axis` to the pattern's own
+    /// ("vertical" or "horizontal"), and `min_length` to a quarter of the
+    /// frame's along-extent, exactly as in the Python tool.
+    #[pyfunction]
+    #[pyo3(signature = (pattern, *, min_signal = 1.0, axis = None, min_length = None))]
+    fn pika_trace_curves<'py>(
+        py: Python<'py>,
+        pattern: PyArrayLike2<'py, f64, AllowTypeChange>,
+        min_signal: f64,
+        axis: Option<&str>,
+        min_length: Option<f64>,
+    ) -> PyResult<(Bound<'py, PyList>, String)> {
+        let array = pattern.as_array();
+        let (rows, cols) = (array.nrows(), array.ncols());
+        let image = pika_tracer::Gray::new(rows, cols, array.iter().copied().collect());
+        let (tracks, axis) = pika_tracer::trace_curves(&image, min_signal, axis, min_length);
+        let out = PyList::empty(py);
+        for track in tracks {
+            let dict = PyDict::new(py);
+            let samples: Vec<[f64; 2]> =
+                track.points.iter().map(|p| [p.0, p.1]).collect();
+            dict.set_item("points", PyList::new(py, samples.clone())?)?;
+            dict.set_item("rows", PyList::new(py, samples)?)?;
+            dict.set_item("row_step", track.row_step)?;
+            dict.set_item("span", track.span)?;
+            dict.set_item("width", track.width)?;
+            dict.set_item("mid", track.mid)?;
+            dict.set_item("mid_along", track.mid_along)?;
+            dict.set_item("drift", track.drift)?;
+            dict.set_item("slope", track.slope)?;
+            dict.set_item("residual", track.residual)?;
+            dict.set_item("peak", track.peak)?;
+            dict.set_item("weak", 0)?;
+            dict.set_item("ambiguous", 0)?;
+            dict.set_item("clipped", 0)?;
+            dict.set_item("arc", track.arc)?;
+            dict.set_item("id", track.id)?;
+            out.append(dict)?;
+        }
+        Ok((out, axis))
     }
 
     /// The illumination presets PikaSensor.illuminate() takes, by name.

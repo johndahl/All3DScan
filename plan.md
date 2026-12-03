@@ -124,8 +124,12 @@ is the first work item of the step.
    and two tests pin it. Pika float depth does not cross any u16 buffer
    today.*
 6. **Calibration coverage + Rust parity** — the fit uses 200/300 mm captures;
-   widen, and mirror the curve-tracer contract in the Rust side before any
-   live use.
+   widen. *The Rust half is done (2026-12-03): `engine_rust/src/pika_tracer.rs`
+   mirrors `trace_curves` — ridge detector, follower and merge with the numpy
+   conventions that make parity testable — exposed as `pika_trace_curves`, and
+   pinned by 4 Rust tests plus 3 Python↔Rust parity tests (same tracks, mid
+   within 0.5 px on the same frames). Widening the fit's distance coverage
+   needs bench captures and is gated with step 5.*
 7. **Tracer switch decision** — `trace_curves` passed the flat gate with 2×
    the points and comparable error, and it is the only tracer that sees bent
    lines at all. Make it the production default *after* step 5 shows it
