@@ -17,7 +17,7 @@ built yet.
 | 2 Reliable laser-mode session | **bench-qualified** except the mid-stream cable-pull case, which needs a hand on the cable |
 | 3 Data and timing model | **done** — framing, replay, observation grouping, exposure tag; controlled distance scenes (`captures/m4`) closed the bench half |
 | 4 Calibration for reconstruction | **validated on flat targets** — held-out 250 mm recovered to 4.52 mm worst (per-line median) against a 10 mm tolerance fixed before the sweep; repeat-to-repeat bars 0.045–0.245 mm. An earlier 3.17 mm claim is withdrawn (the fit merged two different physical laser lines). Still open as *measurements*: the lateral-span check and a sweep taken end-to-end by `pika_collect_distance.py` itself |
-| 5 Laser depth offline | **in progress** — `pika_depth.py` reconstructs a distance the fit never saw and validates it; **not qualified**: no stepped or curved target reconstructed, no observation rejected on purpose, lateral scale unmeasured (XYZ provisional where depth is right), float-millimetre audit of the engine's `u16` depth buffers not done |
+| 5 Laser depth offline | **in progress** — `pika_depth.py` reconstructs a distance the fit never saw and validates it; **not qualified**: no stepped or curved target reconstructed, no observation rejected on purpose, lateral scale unmeasured (XYZ provisional where depth is right); the float-millimetre audit of the `u16` depth path is **done** (2026-12-03) and fixed one silent-cast defect in `Fusion.add` |
 | 6 Native Pika sensor backend | not started |
 | 7 Tracking on laser data | not started |
 | 8 App workflow | not started (the window previews one recorded capture; that is all) |
@@ -116,8 +116,13 @@ is the first work item of the step.
 5. **Increment H + milestone 5's shape gates** — capture stepped and curved
    targets at known geometry (no such capture exists; everything on disk is
    flat), reconstruct them, and validate against the known shape rather than
-   a single distance. Then: one observation deliberately rejected on purpose,
-   and the float-millimetre audit of the engine's `u16` depth buffers.
+   a single distance. Then: one observation deliberately rejected on purpose.
+   *The float-millimetre audit of the engine's `u16` depth buffers is done
+   (2026-12-03): every crossing walked, one real defect found and fixed —
+   `Fusion.add`'s `depth_mm` silently cast float/negative inputs into u16
+   (a -1 mm depth could be kept at ~65535 mm); the binding now demands u16
+   and two tests pin it. Pika float depth does not cross any u16 buffer
+   today.*
 6. **Calibration coverage + Rust parity** — the fit uses 200/300 mm captures;
    widen, and mirror the curve-tracer contract in the Rust side before any
    live use.

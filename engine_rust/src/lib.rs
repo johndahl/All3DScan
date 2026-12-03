@@ -1266,8 +1266,17 @@ mod all3dscan_engine {
             points: PyArrayLike2<'py, f32, AllowTypeChange>,
             colors: PyArrayLike2<'py, u8, AllowTypeChange>,
             normals: PyArrayLike2<'py, f32, AllowTypeChange>,
-            depth_mm: Option<PyArrayLike2<'py, u16, AllowTypeChange>>,
+            depth_mm: Option<PyArrayLike2<'py, u16>>,
         ) -> PyResult<Bound<'py, PyDict>> {
+            // depth_mm is TypeMustMatch on purpose, where points/colors/normals
+            // are AllowTypeChange: it is the one argument carrying a metric
+            // measurement. Probed on 2026-12-03, AllowTypeChange accepted a
+            // float depth image and cast it elementwise into u16 - a negative
+            // float came back as a huge positive one (numpy's invalid-value
+            // cast, RuntimeWarning and no error), i.e. a depth of -1 mm could
+            // be kept as a view at 65535 mm. Truncation the caller never
+            // asked for and nothing downstream can undo. A wrong dtype here
+            // is now a TypeError, and the call sites all pass u16 already.
             // Copied while attached: other Python threads may change the
             // arrays once the GIL is released.
             let frame = processing::Cloud {

@@ -8473,6 +8473,49 @@ class TestPikaStereo(unittest.TestCase):
         self.assertAlmostEqual(np.median(depth[valid]), 500.0, delta=10.0)
 
 
+class FusionDepthBindingAuditTests(unittest.TestCase):
+    """The float-millimetre audit, pinned at the boundary it found.
+
+    Probed on 2026-12-03, `Fusion.add` with `depth_mm` declared
+    `AllowTypeChange` accepted a float depth image and cast it elementwise
+    into u16: a negative float came back as a huge positive one (numpy's
+    invalid-value cast - a RuntimeWarning and no error), so a -1 mm depth
+    could be kept as a fusion view at 65535 mm. The binding now requires the
+    u16 the call sites already pass. These tests exercise the real built
+    module, not a mock of it.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import all3dscan_engine
+        except ImportError:
+            raise unittest.SkipTest("all3dscan_engine not installed")
+        cls.engine = all3dscan_engine
+
+    def setUp(self):
+        self.pts = np.arange(12, dtype=np.float32).reshape(4, 3)
+        self.colors = np.full((4, 3), 200, np.uint8)
+        self.normals = np.tile(np.array([0.0, 0.0, -1.0], np.float32), (4, 1))
+
+    def test_a_float_depth_image_is_rejected_not_silently_cast(self):
+        # The exact planted case: -1.0 mm, which the old cast turned into a
+        # view at 65535 mm with nothing more than a warning.
+        fusion = self.engine.Fusion()
+        with self.assertRaises(TypeError):
+            fusion.add(self.pts, self.colors, self.normals,
+                       depth_mm=np.array([[-1.0, 2.0], [3.0, 4.0]]))
+        with self.assertRaises(TypeError):
+            fusion.add(self.pts, self.colors, self.normals,
+                       depth_mm=np.array([[1, 2], [3, 4]], np.int64))
+
+    def test_the_u16_image_the_call_sites_pass_is_still_accepted(self):
+        fusion = self.engine.Fusion()
+        result = fusion.add(self.pts, self.colors, self.normals,
+                            depth_mm=np.array([[1, 2], [3, 300]], np.uint16))
+        self.assertIn("model_points", dict(result))
+
+
 class PikaCablePullTests(unittest.TestCase):
     """The BENCH-06 verdict, tested as written.
 

@@ -3220,3 +3220,53 @@ green (skipped=2).
 
 Next is the two-person run itself; until it prints QUALIFIED, milestone 2
 keeps its "except the unplug case" asterisk.
+
+## 2026-12-03 — float-millimetre audit of the live depth path (milestone 5 gate, closed)
+
+The gate this file has warned about for weeks — "the whole-millimetre
+truncation is confined to the engine's u16 depth buffers, and that audit has
+not been done" — is now done, by walking every crossing where a metric depth
+changes representation on the live path, and probing the one boundary where
+the behaviour was not visible from the source alone.
+
+**Observed, crossing by crossing:**
+
+1. `hw_cpp/PikaSensor.cpp` / the POP4 sensor path: depth **arrives from the
+   device as u16 millimetres**. The metric source is already integer-mm; no
+   truncation happens on our side that the device did not do first.
+2. `hw_cpp/MockDepthSensor.cpp:176`: float z crosses with
+   `static_cast<uint16_t>(std::lround(z))` — rounds, does not truncate.
+3. `engine_rust/src/mesh.rs` and `processing.rs` `round() as u16` sites: both
+   inside `mod tests` (a synthetic ball/grid fixture). No production site.
+4. `engine_rust/src/fusion.rs`: `keep_view`/TSDF consume `Vec<u16>` by design.
+   With (1) that loses nothing beyond the device's own quantisation today.
+5. `gui_python`: the gauge/coverage read `frame.depth_mm` (display); the Pika
+   live-preview cloud is float32 points end to end — **today's Pika
+   reconstruction never crosses a u16 buffer**, confirming the earlier
+   `sparse_depth.csv 245.7737` / float-PLY finding.
+6. `engine_rust/src/lib.rs` `Fusion.add(depth_mm=...)` — **the defect the
+   audit found.** The argument was declared
+   `PyArrayLike2<u16, AllowTypeChange>`, and probing the real built module
+   showed it *accepting* float64 and int64 arrays and casting them
+   elementwise: `-1.0` was accepted with only a numpy `RuntimeWarning`
+   (invalid-value cast), i.e. a depth of -1 mm could be kept as a fusion view
+   at ~65535 mm — a silent sign-wrapped truncation at the Python→Rust
+   boundary, the exact class the audit was for.
+
+**Fixed:** `depth_mm` is now `PyArrayLike2<'py, u16>` (numpy's `TypeMustMatch`
+default). Re-probed after the change: u16 accepted, float64/int64 refused
+with `TypeError: type mismatch from=float64, to=uint16`. The two call sites
+(`app.py`, GUI tests) already pass `np.uint16`, so nothing legitimate moved.
+`points`/`colors`/`normals` keep `AllowTypeChange` — they carry shape and
+colour, not a millimetre measurement. Pinned by
+`FusionDepthBindingAuditTests` (2), which exercises the real module and skips
+where it is not installed.
+
+**Consequence for milestones 6/9:** when Pika float-millimetre depth enters
+fusion for real, this boundary now *refuses* floats rather than silently
+swallowing them — the interface is where the float-millimetre design decision
+will have to be made explicitly, and it can no longer be made by accident.
+
+Suites re-run after the change: test_python_tools 406 (system python3; +2
+skipped where the module is absent, the 2 audit tests run under `.venv`),
+`cargo test --release` green, GUI 293 run 0 failed.
