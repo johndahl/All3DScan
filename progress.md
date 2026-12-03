@@ -3841,3 +3841,67 @@ bent lines with nothing newly refusing, that is strong evidence for
 step 5's decision, gathered the way the plan says it would be — at
 the bench — just out of the usual BENCH-script order, so say so
 plainly in whatever writes the decision down.
+
+## Bench session 2026-12-04: the live view switched to the engine, BENCH-01 run partial
+
+Three things, one evening, one bench visit.
+
+**The live Pika view now runs the engine's reconstruct phase**
+(`b6ce63d`): `summarize_from_frames` became `grays_from_frames` +
+`pika_reconstruct` with the GIL released during compute, so a preview client
+keeping the GIL can no longer stall the camera thread. Points, refusals,
+rejections and problems are computed once, in Rust, and shared with every
+window. And `pika_preview.py`'s stale claim that "the Python and C++ paths
+produce the same numbers" is gone; it says which one ran.
+
+**Curves is the live tracer, on the operator's instruction** (`d9538ec`),
+as a *live experiment* and not a qualified default: `DEFAULT_TRACER =
+"curves"` in `pika_preview.py`, the preview header's tracer menu already
+existed so the live mode can be switched and A/B'd against the band tracer at
+will. This is step 7's implementation switch (gate already passed) plus the
+operator's own call on the decision switch; step 5's known-shape captures
+remain open, so the production default is still `lines`. What the operator
+sees on real objects over the following days is the evidence step 5 lacks,
+and it has no script driving it yet.
+
+**BENCH-01, first run: partial, not scored.** New placement (card on the
+table, rule read 200 mm, 1 mm graduations), clean captures under
+`captures/m5-lateral/`, unit left dark and clean. Full run log at
+BENCH-01 in `docs/PIKA_BENCH_PROTOCOL.md`; the parts that stand on their own:
+
+- All 7 lines present at the new placement; the **neighbour-gap pixel
+  fingerprint matched the fit's prediction** (smallest gap mid-pattern,
+  largest before `line-6`) before any rule reading entered - identity decode
+  held in a new pose.
+- Scale-free and robust: **observed outer-line span 530.7 px at row 487 vs
+  522-524 px predicted at any distance** - separations ~1.4% wider than the
+  fit claims, stable across rows. Inside the 2% band; the systematic offset
+  is not.
+- **Unresolved, on the record**: triangulation puts the card at z = 193 mm
+  on-axis (plane fit rms 0.79 mm) while the rule read 200 to the front face.
+  A ~7 mm front-face-to-camera-plane offset would reconcile them and would
+  be common mode in the m4 anchors - unmeasured, name recorded.
+- **The run was not scored because the reading device failed, not the
+  scanner**: two comb estimators of the rule's own graduations contradict
+  each other (1 mm ticks 7.2-7.5 px, 10 mm marks 83-87 px; a true rule
+  requires ratio exactly 10, observed 11.1-11.5). Card texture (~7 px
+  striations) and rule speculars sit at tick frequency. The decision band
+  needs 0.5 mm at 200 mm; this reading path delivers ~1.5 mm at best.
+- Amended completion path recorded in the protocol: **two tape strips with
+  edges exactly 50.0 mm apart** on the card at principal-row height; edges
+  are sub-pixel measurable in ordinary laser frames, no optical tick reading.
+  The operator ended the session before the gauge was set; the verdict stays
+  open, milestone 5's lateral caveat stays unqualified.
+- Device observations worth keeping: gate 6 ('flood' preset) is dark on this
+  unit (gate 156 is the working weak fill); the line laser is effectively
+  invisible to the eye here (lines at 255 in-sensor while the bench saw
+  nothing) - illumination state is a sensor question, never an eye question;
+  and `pika_session`'s exit-restore fights long manual steps, which is why
+  the session used hold/clear helpers (`lit_hold.py`, `lit_off.py`,
+  scratchpad).
+
+Unresolved questions from this session, stated plainly: is `fx` right to
+better than 2%? (open, pending the tape gauge); is the 7 mm reference-plane
+offset real and constant? (open); does curves beat band on curved objects
+in daily use? (open, unevidenced); does the line laser's eye-invisibility
+matter for operator guidance in the README? (open, cheap to check).

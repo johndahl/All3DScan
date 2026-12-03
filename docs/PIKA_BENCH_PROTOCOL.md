@@ -58,8 +58,10 @@ session; do not write readings into this one.
 
 ## BENCH-01 - lateral scale at one distance
 
-**Status: ready to run. This is the one measurement standing between the current
-calibration and any claim about X and Y.**
+**Status: run 2026-12-04, not scored - the reading device failed, not the
+scanner. See the run log at the end of this section before re-running; the
+manual rule-reading steps below are replaced by the tape-gauge method found
+there.**
 
 ### Purpose
 
@@ -221,7 +223,9 @@ Work top to bottom. Record as you go; do not remember.
 9. Measure the six neighbour gaps along the marked height. Match the pattern
    against the table above and write down which physical line is `line-0`. If
    the pattern does not match, the reading is inconclusive - see below.
-10. Score it, writing a **new** artifact:
+10. Score it, writing a **new** artifact. The new capture is *not* added as a
+    source - `--calibrate` refuses any hand-labelled distance (the same
+    inconsistency BENCH-02 warns about); it enters as the two scalars only:
 
     ```sh
     python3 tools/pika_depth.py --calibrate \
@@ -280,6 +284,63 @@ just because the tool exited 0.
 Confirm with `python3 tools/pika_state.py` and record the gates, the exposure
 and the mode in the results sheet. The unit goes back dark, in the mode it was
 found in.
+
+### Run log - 2026-12-04, partial, not scored
+
+Rig: A4 card on the table at a **new** placement, rule read **200 mm** from
+the unit (1 mm graduations). Captures under `captures/m5-lateral/`: the
+official pair `flat-lit` (32 frames, all line-like) + `flat-control`, plus
+rule-visualisation attempts (`rule-check*`) and a combined lines+fill capture
+(`lines-rule-e1000`). Unit left clean: all gates 0, exposure 1000, mode
+Laser Lines Scan.
+
+What the capture answered, independently of any rule reading:
+
+- **All 7 lines present** at the new placement; traced by the scene tool,
+  rows ~0-950, no problems.
+- **The gap fingerprint matched before any rule touched the rig**: observed
+  neighbour pixel gaps at row 487, [89.7, 87.3, 86.4, 87.2, 89.0, 91.0] - smallest in the
+  middle, largest before `line-6` - exactly the fit's predicted pattern, so
+  `line-0` is the leftmost line and the identity decode held in a new pose.
+- **Scale-free span**: observed outer-line pixel span at the principal row
+  (487) =
+  **530.7 px**, against **522-524 px predicted at any distance** (the pattern
+  span barely depends on depth). Observed separations are **~1.4% wider than
+  the fit predicts**, stable across rows. Within the 2% decision band, but
+  the offset is systematic, not noise.
+- **Triangulation of the same capture puts the card at z = 193 mm on-axis**
+  (plane fit rms 0.79 mm; card flat, tilted ~5° about y and ~10° about x),
+  while the rule read 200 mm to the front face. A front-face-to-camera-plane
+  offset of ~7 mm would reconcile them; no measurement pins that offset yet.
+  Whatever it is, the m4 anchors were taken the same way, so it is common
+  mode inside the calibration - but it is now on the record as unresolved.
+
+Why the run was **not scored**: the steel rule cannot be read through the
+imaging chain at the required precision. Two independent comb estimators
+contradict each other - 1 mm ticks land at 7.2-7.5 px in some bands, 10 mm
+numbered marks land at 83-87 px in others; a real rule requires ratio exactly
+10 and the estimates give 11.1-11.5. The card's own ~7 px texture and rule
+speculars live at the same frequency as the ticks, and the rule is visible
+only under fill light because the laser-only scene sits at grey 16-18. The
+decision band (±0.7 mm) is finer than the reading device delivers.
+
+**Amended completion path (replaces manual rule reading for this bench):**
+stick **two tape strips with edges exactly 50.0 mm apart** (set with the rule
+edge-to-edge: ±0.5 mm over 50 mm is 1%, inside the band) at principal-row
+height on the card, edges inward facing each other. Tape edges are the
+highest-contrast straight edges in any laser frame and measure to well under
+a pixel - giving px/mm at the right row with no optical tick reading at all.
+Then score: measured outer-line span in mm = 530.7 / (tape_px/50.0), against
+the fit prediction, `--lateral-span-mm/--lateral-distance-mm` as above.
+
+Device notes from the run (worth knowing, all observed on this unit):
+gate 6 ('flood' preset) produces **no light at all** - gate 156 is the weak
+white fill; the line laser at gate 3 is essentially invisible to the eye on
+this unit (a capture showed the lines saturated at 255 while the bench eye
+saw nothing), so illumination state must be checked with the sensor, not the
+eye; `pika_session` restores gates on exit, so long manual steps need a
+hold-then-clear helper rather than an in-session pause (see
+`scratchpad/lit_hold.py`, `scratchpad/lit_off.py`, scratchpad, ephemeral).
 
 ---
 
