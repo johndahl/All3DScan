@@ -101,6 +101,30 @@ class DistanceGauge(QWidget):
             self.distance_mm = center_distance_mm(depth_mm)
         self.update()
 
+    def set_distances(self, distances_mm: np.ndarray | None,
+                      centre_mm: float | None = None) -> None:
+        """Takes distances of reconstructed points, or None to clear.
+
+        The Pika's line scan has no depth image to hand over, only points,
+        so it feeds the same two statistics in already computed: every
+        point's distance for the histogram, and the distance of the middle
+        of the view for the marker (the caller's counterpart of
+        `center_distance_mm`, which needs a grid the points do not form).
+        """
+        if distances_mm is None:
+            self.distance_mm = None
+            self._histogram = np.zeros(self.BINS)
+        else:
+            sample = np.asarray(distances_mm, dtype=float)
+            sample = sample[np.isfinite(sample)]
+            counts, _ = np.histogram(sample, bins=self.BINS, range=self.scale_mm)
+            self._histogram = counts / counts.max() if counts.max() else counts.astype(float)
+            if centre_mm is not None and np.isfinite(centre_mm):
+                self.distance_mm = float(centre_mm)
+            else:
+                self.distance_mm = float(np.median(sample)) if sample.size else None
+        self.update()
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)

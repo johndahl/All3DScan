@@ -241,6 +241,75 @@ def preview_for_directory(directory: str | Path,
     }
 
 
+def gauge_bands(calibration: dict | None) -> tuple | None:
+    """Distance-gauge bands from a Pika calibration: (edges, scale, note).
+
+    The calibration is the only statement this rig has about what distance
+    it works at, and it makes two: `fitted_range_mm` - the distances its
+    placements actually stood at - and `supported_range_mm` - how far past
+    them the fit is trusted. The gauge's best band is the fitted range;
+    its neighbour reaches to the supported limit. The gauge's one weakness
+    is its shape: it has one band below Excellent, so the supported-but
+    unfitted stretch below the fitted low end reads as too-near there even
+    though the calibration trusts it; the note says so and the marker and
+    histogram still state the numbers.
+
+    What this does *not* establish is the scanner's own usable range: the
+    calibration's ranges describe the fit, and no bench sweep has yet said
+    where the lines stop being good (BENCH-02 is that measurement and it
+    is pending). The note says so, and goes on the gauge's tooltip.
+    """
+    if not calibration:
+        return None
+    fitted = calibration.get("fitted_range_mm")
+    supported = calibration.get("supported_range_mm")
+    if (not fitted or not supported
+            or len(fitted) != 2 or len(supported) != 2):
+        return None
+    (fit_low, fit_high), (support_low, support_high) = fitted, supported
+    if not (support_low <= fit_low <= fit_high <= support_high):
+        return None
+    pad = max(40.0, 0.1 * (support_high - support_low))
+    edges = (int(fit_low), int(fit_high), int(support_high), int(support_high))
+    scale = (int(support_low - pad), int(support_high + pad))
+    note = ("Bands are the calibration's ranges, not a bench sweep of the "
+            "scanner. Excellent is where its placements stood (%d-%d mm) and "
+            "good reaches to where its fit stops being trusted (%d mm). The "
+            "fit is trusted down to %d mm as well, though the gauge's shape "
+            "calls that stretch too-near. The scanner's own usable range is "
+            "unmeasured (BENCH-02 pending)."
+            % (fit_low, fit_high, support_high, support_low))
+    return edges, scale, note
+
+
+def distance_sample(preview: dict) -> tuple | None:
+    """The gauge's numbers for one preview: (all depths mm, centre mm or None).
+
+    The POP 4 gauge is fed a depth image and reads the middle fifth of it
+    (`center_distance_mm`). A line scan has no grid, so the same two
+    statistics come off the points instead: every point's depth for the
+    histogram, and the median depth of the points whose pixels fall in the
+    middle fifth of the frame for the marker - the middle of the view,
+    stated on the frame the calibration says the images have.
+    """
+    points = (preview.get("result") or {}).get("points") or []
+    depths = [point["depth_mm"] for point in points
+              if point.get("depth_mm") is not None]
+    if not depths:
+        return None
+    centre = None
+    intrinsics = (preview.get("calibration") or {}).get("intrinsics") or {}
+    width, height = intrinsics.get("width"), intrinsics.get("height")
+    if width and height:
+        middle = [point["depth_mm"] for point in points
+                  if point.get("depth_mm") is not None
+                  and 2 * height // 5 <= point.get("row", -1) <= 3 * height // 5
+                  and 2 * width // 5 <= point.get("column", -1)
+                  <= 3 * width // 5 + 1]
+        centre = float(np.median(middle)) if middle else None
+    return np.asarray(depths, dtype=float), centre
+
+
 def preview_for_periods(periods, calibration_path, *, illumination=None,
                         distance_mm=None, label="live", tracer="lines"):
     """Reconstruct a live stream of lit/ambient periods into a cloud.
@@ -323,7 +392,7 @@ def preview_for_periods(periods, calibration_path, *, illumination=None,
     if result is not None:
         status = "preview" if cloud else (result.get("status") or "no-preview")
 
-    return {
+    preview = {
         "status": status,
         "label": label,
         "calibration_path": str(calibration_path) if calibration_path else None,
@@ -336,3 +405,11 @@ def preview_for_periods(periods, calibration_path, *, illumination=None,
                             cloud is not None and len(cloud[0]) > 0,
                             (result or {}).get("matching")),
     }
+    # The distance gauge's numbers ride with the preview rather than being
+    # recomputed on the GUI thread: they come off the points this result
+    # already holds, and the worker is already holding them.
+    sample = distance_sample(preview)
+    preview["gauge_distances"] = sample[0] if sample else None
+    preview["gauge_centre_mm"] = sample[1] if sample else None
+    preview["gauge_bands"] = gauge_bands(calibration)
+    return preview

@@ -2752,6 +2752,57 @@ class PikaPreviewTests(unittest.TestCase):
         self.assertEqual(window._pika_display_images()[2], "level")
 
 
+class PikaGaugeFeedTests(unittest.TestCase):
+    """The distance gauge over a line-scan Pika.
+
+    A line scan has no depth image, so the gauge is fed from two other
+    places: the calibration's own ranges for the bands, and the
+    reconstructed points for the histogram and the marker. Neither is a
+    measurement of the scanner's usable range - the bands are the
+    calibration's claim about itself, and the note on the gauge has to
+    say that while the scanner's real range (BENCH-02) is unmeasured."""
+
+    CALIBRATION = {"fitted_range_mm": [200.0, 300.0],
+                   "supported_range_mm": [180.0, 320.0],
+                   "intrinsics": {"width": 1280, "height": 960}}
+
+    def test_the_calibration_bands_the_gauge(self):
+        bands = pika_preview.gauge_bands(self.CALIBRATION)
+        self.assertIsNotNone(bands)
+        edges, scale, note = bands
+        self.assertEqual(edges, (200, 300, 320, 320))
+        self.assertEqual(scale, (140, 360))
+        self.assertIn("unmeasured", note)
+        for broken in (None, {}, {"fitted_range_mm": [300.0, 200.0]},
+                       {"fitted_range_mm": [200.0, 300.0]}):
+            self.assertIsNone(pika_preview.gauge_bands(broken))
+
+    def test_distances_come_off_the_reconstructed_points(self):
+        points = [{"depth_mm": 250.0, "row": 100, "column": 100},
+                  {"depth_mm": 240.0, "row": 480, "column": 600},
+                  {"depth_mm": 260.0, "row": 500, "column": 640},
+                  {"depth_mm": 900.0, "row": 900, "column": 1200}]
+        preview = {"result": {"points": points}, "calibration": self.CALIBRATION}
+        depths, centre = pika_preview.distance_sample(preview)
+        self.assertEqual(list(depths), [250.0, 240.0, 260.0, 900.0])
+        self.assertEqual(centre, 250.0, "the marker is the median of the "
+                         "middle fifth of the frame, not of all points")
+        self.assertIsNone(pika_preview.distance_sample({"result": {"points": []}}))
+
+    def test_the_gauge_takes_points_and_gives_back_a_zone(self):
+        gauge = DistanceGauge()
+        gauge.resize(170, 400)
+        edges, scale, _note = pika_preview.gauge_bands(self.CALIBRATION)
+        gauge.set_bands(edges, scale)
+        gauge.set_distances(np.array([210.0, 240.0, 260.0]))
+        self.assertEqual(gauge.distance_mm, 240.0)  # no centre: the median
+        gauge.set_distances(np.array([210.0, 240.0]), 195.0)
+        self.assertEqual((gauge.distance_mm, gauge.zone), (195.0, "too-near"))
+        gauge.set_distances(None)
+        self.assertEqual(gauge.zone, "idle")
+        self.assertFalse(gauge.grab().isNull())
+
+
 class VideoPreviewImageTests(unittest.TestCase):
     """Numeric feeds must reach Qt as bytes it can interpret."""
 
@@ -3366,6 +3417,32 @@ class PikaLiveReconstructionTests(WindowTestCase):
                     "result": {"counts": {}}}, 0.2)
         self.assertNotIn("calibrated range",
                          window.camera_panel.pika_live_status.text())
+
+    def test_a_cloud_feeds_the_distance_gauge(self):
+        # The same result that puts a cloud on screen also puts its distances
+        # on the gauge - marker, histogram, and the calibration's bands so
+        # the gauge stops wearing the POP 4 preset's zones over a Pika.
+        window = self.open_window()
+        token = self.arm(window)
+        gauge = window.viewport.gauge
+        window._on_live_reconstructed(
+            token, {"cloud": self.cloud(), "summary": {"observations": 6},
+                    "warning": pika_preview.PREVIEW_WARNING,
+                    "gauge_bands": ((200, 300, 320, 320), (140, 360),
+                                    "provisional bands"),
+                    "gauge_distances": np.array([210.0, 240.0, 260.0]),
+                    "gauge_centre_mm": 235.0}, 0.2)
+        self.assertEqual(gauge.band_edges_mm, (200, 300, 320, 320))
+        self.assertEqual(gauge.distance_mm, 235.0)
+        self.assertEqual(gauge.zone, "excellent")
+        # An empty result takes the marker down with the cloud: a gauge
+        # reading a distance for a cloud that is no longer there describes
+        # a scene the viewport says was never built.
+        window._on_live_reconstructed(
+            token, {"cloud": None,
+                    "warning": "Nothing reconstructed: no reason given"}, 0.1)
+        self.assertIsNone(gauge.distance_mm)
+        self.assertEqual(gauge.zone, "idle")
 
 
 if __name__ == "__main__":

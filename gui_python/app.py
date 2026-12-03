@@ -1850,12 +1850,31 @@ class MainWindow(QMainWindow):
         so a calibration that was never validated says so before a cloud does."""
         path = self._live_calibration
         status = ""
+        calibration = None
         if path is not None:
             try:
-                status = json.loads(path.read_text()).get("status", "") or ""
+                calibration = json.loads(path.read_text())
+                status = calibration.get("status", "") or ""
             except (OSError, ValueError):
                 status = ""
         self.camera_panel.set_pika_calibration(str(path) if path else None, status)
+        # The distance gauge's bands over a Pika have to be the calibration's
+        # ranges: the POP 4 preset bands it may still be wearing say where a
+        # different scanner works, which reads as a fact about this one.
+        gauge = self.viewport.gauge
+        bands = None
+        try:
+            import pika_preview
+            bands = pika_preview.gauge_bands(calibration)
+        except ImportError:
+            bands = None
+        if bands is not None:
+            gauge.set_bands(bands[0], bands[1])
+            gauge.setToolTip(bands[2])
+        else:
+            gauge.setToolTip("No Pika calibration to take ranges from: the "
+                             "bands shown are POP 4 presets and say nothing "
+                             "about this scanner.")
 
     def _on_pika_calibration(self) -> None:
         """Lets the user pick the depth_calibration.json to reconstruct with.
@@ -2011,6 +2030,7 @@ class MainWindow(QMainWindow):
             self._live_cloud = None
             self.viewport.clear_cloud("Nothing reconstructed")
             self.viewport.show_warning(warning)
+            self.viewport.gauge.set_distances(None)
             self._points.setText("Points: 0")
             self.camera_panel.show_pika_live(warning)
             return
@@ -2023,6 +2043,18 @@ class MainWindow(QMainWindow):
         # banner and the points on screen have to describe the same result.
         self.viewport.show_warning(preview.get("warning") or "")
         self._points.setText(f"Points: {len(points):,}")
+        # The distance gauge takes the same two statistics off this cloud
+        # that it takes off a POP 4 depth image: a histogram of every
+        # distance, and the middle of the view for the marker. The bands
+        # come from the calibration the cloud was made with, not from the
+        # POP 4 preset the gauge still shows before the first cloud lands.
+        gauge = self.viewport.gauge
+        bands = preview.get("gauge_bands")
+        if bands is not None:
+            gauge.set_bands(bands[0], bands[1])
+            gauge.setToolTip(bands[2])
+        gauge.set_distances(preview.get("gauge_distances"),
+                            preview.get("gauge_centre_mm"))
         status = (f"{len(points):,} points from {self._live_observations} periods "
                   f"in {seconds:.2f}s")
         # A thin cloud is not the same as a complete one. When most traced
@@ -2331,6 +2363,7 @@ class MainWindow(QMainWindow):
         self.viewport.show_warning("")
         self.camera_panel.clear_feeds()
         self.viewport.gauge.set_depths(None)
+        self.viewport.gauge.set_distances(None)
         self._fps.setText("FPS: —")
 
     # Models and REA: fitting primitives to the selected model and exporting them.

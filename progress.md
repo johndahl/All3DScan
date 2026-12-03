@@ -4085,3 +4085,80 @@ with tests at the command boundary (`04e376d`, `c8f3e8a`). The rule in
 CLAUDE.md about testing at the layer the user operates caught this
 third time in a row: a tool with 416 passing tests had never been
 *invoked* as the bench invokes it.
+
+## 2026-12-04 - fan-phase selection in the summarize phase; the Pika distance gauge gets fed
+
+Two things landed together because the second depends on the first:
+the summarize phase now knows the projector alternates fans, and the
+live distance gauge now has something to read over a Pika.
+
+**Fan-phase selection.** `pika_scene.py` gained `fan_fit` (best
+evenly-spaced grid through one observation's centers, consecutive-steps
+rule so a pitch-6 grid cannot thread seven split lines - measured on
+cell A) and `classify_phases` (global pitch = median of the per-
+observation fits; every line has a phase mod that pitch; phase clusters
+name the fans; each line votes for its *nearest* phase, an observation
+follows the majority of its votes). `summarize_patterns`/`analyze` keep
+only the dominant fan's observations, filter each kept observation's
+lines through its own grid (`on_fan` - how the cell-B ghost stays out),
+and - the part the BENCH-03 post-mortem demanded - trace the mean of
+the dominant fan only, never the mean across phases, which is a
+twelve-line pattern no frame ever showed. The summary reports
+`fan_phases`, `fan_dominant`, `fan_unclassified`.
+
+Measured on the BENCH-03 cells: A splits 16/16 at pitch 87.54 with the
+phases 4.2 and 79.9 - the two grids, exactly; C splits 15/17; E stays
+one fan of 32 (its halves alternate on one grid, and the phase
+histogram sees that without being told). Cell F is the known limit:
+its two grids share a phase and differ ~1.7% in pitch (88.0 vs 86.5 -
+a different wall distance), and single-pitch phase folding merges them
+back into one group. That is no worse than summarising across phases
+blindly, and it is stated rather than papered over; separating
+same-phase grids is a model-selection problem (fit one grid, fit two,
+compare) that nothing is asking for yet.
+
+**The Rust side.** Rust is the implementation of record, so the whole
+selector is ported into `pika_summary.rs` (`fan_fit`, circular phase
+clustering, `classify_phases`, dominant-fan keep, per-observation
+`on_fan` filter, the fan keys in `SceneSummary` and the Python
+binding), and `summarize()` traces the dominant fan's mean exactly as
+the prototype does. Three Rust unit tests mirror the Python ones; the
+summarize/reconstruct parity gates on the real m4 capture now compare
+the fan keys too, and the m4 scene agrees on both sides (one fan, no
+unclassified).
+
+**A parity finding worth keeping.** Three curve-tracer parity tests
+were failing with ~1e-5 px errors and were *not* caused by this
+change - stashing the working tree reproduces them at `593bec0`. They
+broke when the f32 tracer hot path landed (`525f104`, ridge 41 to 24
+ms): the summarize gate pinned every float at 1e-9 and the
+reconstruct gate at 1e-6 mm, which are internals tolerances, not
+consumer units, and f32 cannot honour them against an f64 prototype.
+The comparators now pin what the tracer produces in the units the
+tracer port was gated in - positions (along/mid/mid_along/drift/row/
+column) within 0.5 px, slope and residual within 1e-6, triangulated
+mm (across/x/y/z/depth/distance_error) within 1e-4 mm - and keep
+1e-9/1e-6 everywhere the tracer does not reach. This is a tolerance
+loosening and should be read as one; the loosened keys are still four
+to five orders under bench resolution and a fan mis-selection would
+move them by whole pixels and millimetres.
+
+**Distance gauge over a Pika.** The gauge has always been fed a POP 4
+depth image; a line scan has none. `DistanceGauge.set_distances` now
+takes the flat list of reconstructed point distances plus the centre,
+and `pika_preview` computes both off the engine's own cloud: histogram
+from every point, marker from the median depth of the points whose
+pixels fall in the middle fifth of the frame - the same two statistics
+`center_distance_mm` takes off an image. The bands come from the
+calibration itself (`gauge_bands`): Excellent over `fitted_range_mm`
+(where the m4 placements actually stood, 200-300 mm), good out to
+`supported_range_mm` (180-320), too-far past it - and the gauge's
+tooltip says the whole caveat: these are the calibration's ranges, the
+shape's one band below Excellent makes the supported-but-unfitted
+180-200 stretch read as too-near, and the scanner's own usable range
+is unmeasured until BENCH-02. Until a Pika cloud lands the gauge still
+wears the POP 4 preset bands, and the tooltip says that too rather
+than letting it read as a fact about this scanner.
+
+Test baselines move: Python 431 (was 418), Rust 183 (was 180), GUI 236
+(test_app + test_pika_preview), ctest 2/2. All four green.
