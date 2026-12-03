@@ -27,12 +27,36 @@ built yet.
 
 ## Key finding (settled, keep for context)
 
-The Pika is **structured light**, not passive stereo: one active IR camera
-plus a projector, with a projector-to-camera baseline of 67.9 mm (property
-4026). The param store's "IR_R" is the projector model. The three work modes
-are Laser Lines Scan, Speckle Scan, Factory Calibration; there is no stereo
-mode and the dual-camera properties are refused on the live unit. Evidence in
-`progress.md` and `docs/protocol/RE_NOTES.md`.
+The Pika is **structured light** - a projector plus **two IR cameras**
+(operator's physical observation, 2026-12-04, and our own older record, not
+this paragraph's previous wording).
+
+- **Two IR imagers are established by a real test**: the November
+  lens-occlusion run (`progress.md`, "two physical IR sensors... the
+  decisive test was a lens-occlusion run") darkened metadata slot 3340
+  while slot 3084 stayed lit. The De stream interleaves the two sensors
+  frame by frame. The param store carries Brown models for IR_L, IR_R
+  and COLOR plus an IR_L->IR_R extrinsic, t = (-67.78, 0.23, 4.92) mm.
+- **Raw frames agree** (measured 2026-12-04): in `cellA-lit`, even
+  frames show line peaks at [605,695,783,869,954,1040,1126] and odd
+  frames at [182,270,357,442,528,615,705] - the same seven lines with a
+  constant 421-427 px offset, stereo-consistent across all seven. The
+  "two projector fans with a half-pitch phase offset" reported by
+  BENCH-03's analysis was this: 425 mod 87.5 = 76, which is the exact
+  phase offset the fan classifier found. It is parallax, not two fans.
+- What survives of the old claim: depth in laser mode is **active**
+  (fan-plane triangulation, property 4026's `baseline_mm -67.9075`,
+  `disp_offset 250`), the modes are Laser Lines Scan / Speckle Scan /
+  Factory Calibration, and the DUAL_CAMERA_PARAMS properties (4045-4047)
+  are refused on the live unit. "IR_R is the projector model" is
+  withdrawn: IR_R is the right imager; the projector's fan model is
+  what our line calibration fits.
+- **Open, and it needs a bench**: the even/odd feature offset is not a
+  constant baseline in existing captures - cell A shows ~425 px, the
+  ball scene's wall pair shows ~79 px, which a fixed 67.8 mm baseline
+  and one wall depth cannot both produce. Sensor and projector-pattern
+  multiplexing are likely superposed in the stream. BENCH-08 (cover one
+  camera, tag frames) settles which frames are which imager.
 
 ## Superseded: the speckle self-calibration approach
 

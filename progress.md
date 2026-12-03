@@ -4307,3 +4307,37 @@ precedent), per-track identity at each track's own depth, then the
 step 5 re-run - is planned as steps 8-11 of `plan.md`, with the fixture
 gates fixed before any readings: >= 4 ridge chains in the ball region,
 m4 wall unchanged, BENCH-03 cells unchanged.
+
+## 2026-12-04 (later): two IR cameras - operator is right, raw frames agree
+
+Operator stated the Pika has two IR cameras and a central projector. Our
+own November record already proves it (lens-occlusion run: covering the
+left IR camera darkened metadata slot 3340 while slot 3084 stayed lit;
+the De stream interleaves the imagers frame by frame), and the param
+store carries IR_L/IR_R Brown models + t = (-67.78, 0.23, 4.92) mm. The
+"IR_R is the projector model / one IR camera" wording in `plan.md` was
+wrong and is corrected there.
+
+New measurements from existing raw frames (no new capture):
+- `cellA-lit`: even frames peak at [605,695,783,869,954,1040,1126],
+  odd at [182,270,357,442,528,615,705] - the SAME seven lines, offsets
+  [423,425,426,427,426,425,421]: stereo-consistent (constant disparity
+  across all seven at one wall depth). BENCH-03's "two fans with a
+  ~76 px half-pitch phase offset" is this pair: 425 mod 87.54 = 75.9,
+  matching the fan classifier's 75.7. "12 lines" = 7 left-view + 5
+  right-view (2 off frame). The fan-phase filter has been selecting a
+  camera, not a fan.
+- `ball-lit`: ball arcs sit at columns 208,286,373,472 (strengths
+  36-61) in even frames and nowhere in odd frames. A 67.8 mm baseline
+  puts the right-view of a 175-215 mm ball ~470-580 px away: at the
+  frame's left edge the right camera's view of the ball is off-frame.
+  The ball was monoclear in that capture.
+- **Unresolved**: wall-feature even/odd offsets differ by scene -
+  cell A ~425 px, ball scene ~79 px (peaks [338..875] vs [415..950]).
+  A fixed 67.8 mm baseline cannot give both at one depth, so sensor
+  multiplexing and projector-pattern multiplexing (the November notes'
+  seq13=X/seq14=Y pattern boundary) are superposed and the stream
+  structure is NOT decoded. BENCH-08 is the settling bench: cover one
+  camera, capture, tag which frames go dark; second capture at a
+  known tape distance to pin disparity = B*f/z. Until then the fan
+  calibration (which camera? which slot?) and stereo cannot be fused.
