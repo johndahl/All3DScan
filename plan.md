@@ -134,10 +134,22 @@ is the first work item of the step.
    parity stays in consumer units, and its performance is no longer held to
    numpy's loop order.* Widening the fit's distance coverage
    needs bench captures and is gated with step 5.*
-7. **Tracer switch decision** — `trace_curves` passed the flat gate with 2×
-   the points and comparable error, and it is the only tracer that sees bent
-   lines at all. Make it the production default *after* step 5 shows it
-   triangulates a known *shape*, with A/B comparison kept in production output.
+7. **Tracer switch decision — a phase switch, not a stage swap** —
+   `trace_curves` passed the flat gate with 2× the points and comparable
+   error, and it is the only tracer that sees bent lines at all. Make it
+   the production default *after* step 5 shows it triangulates a known
+   *shape*, with A/B comparison kept in production output. But "make it
+   the default" must not mean swapping `pika_trace_curves`/
+   `pika_measure_pattern` into the Python `summarize_patterns` chain
+   stage by stage — that puts Python and Rust in alternation inside one
+   process (copy at every crossing, behaviour split across two files).
+   The switch is the reconstruction phase moving to the engine whole:
+   one entry point taking raw periods plus the calibration JSON and
+   returning the cloud — difference, summarize, identity decode,
+   triangulation, all in Rust — with the Python chain retiring as the
+   prototype in the same step. Fitting the calibration (`--fit`,
+   cross-validation) stays Python: it is bench harness, and its JSON is
+   a pipeline *input*, not a pipeline stage.
 
 Only after milestone 5 is qualified: milestone 6 (native sensor backend) and
 onward. With increment G (step 4) closed, the gate on advertising scanning is
@@ -255,6 +267,13 @@ documented so a CUDA or POP 4 backend can join without redesign.
 
 ## Standing rules for this work
 
+- **The pipeline is straight.** No Python↔Rust alternation inside one
+  process: each phase (frames→points, points→model) runs end to end in
+  one language; handoffs only at phase boundaries where state lives.
+  Promoting a Rust stage into the running Python chain one stage at a
+  time is forbidden; the chain switches whole, as one engine entry
+  point, when it passes its gates whole. Measurement tools are exempt.
+  (`CLAUDE.md`, 2026-12-03; the boundary map is in `progress.md`.)
 - **Rust is the implementation of record.** All performance-critical code
   lives in `engine_rust` (with the C++ `fusion_cpp`/`src` engines) and is
   evaluated there — stage timings, GPU workloads, tuning. Python (`tools/`,

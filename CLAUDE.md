@@ -74,6 +74,27 @@ speed. (Rule set 2026-12-03, after the numpy-bit-parity contract was found
 to be the reason the Rust tracer's convolutions were scalar and slower
 than numpy.)
 
+**The pipeline is straight: Python and Rust must not alternate inside one
+process.** A processing phase — frames to points, points to model — runs
+end to end in one language, in one place. Cross-language handoffs happen
+only at phase boundaries where the state lives (a capture hands its
+frames over; a finished cloud is handed to the fusion), never per stage.
+Consequences:
+
+- Promoting a Rust stage (e.g. `pika_lines`) into a running Python chain
+  one stage at a time is **forbidden**: it turns one process into
+  Rust→Python→Rust→Python→Rust, pays an array copy at every crossing,
+  and leaves no single place where the pipeline's behaviour lives.
+- When a phase moves to Rust, the whole chain between its inputs and
+  outputs moves together, as one entry point (`pika_summarize`,
+  `pika_reconstruct`), switched over in a single step after it passes
+  its gates as a whole. Until then the Python chain runs whole as the
+  prototype, and Rust stages sit in the engine tested but unwired.
+- Bench tools that *measure* may cross the boundary as often as they
+  like (`pika_gpu_profile.py`, parity tests): they are measurement,
+  not the process. That exemption covers only code whose output is a
+  number about the code.
+
 ## Hardware rules
 
 - **Leave the scanner in infrared mode and streaming.** Check with

@@ -3545,3 +3545,47 @@ Tests: Rust 170 passed + 2 ignored; Python 416 green (skipped=2); ctest
 step-7 tracer-switch decision still waits on the bench, and this port
 changes no production default - it makes the Rust band tracer ready to
 be that default when the decision is made.
+
+## 2026-12-03 — Pipeline straightness: the boundary map and the rule
+
+Rule (owner directive, in `CLAUDE.md`): Python and Rust must not
+alternate inside one process. A phase - frames to points, points to
+model - runs end to end in one language; handoffs happen only at phase
+boundaries where the state lives. Promoting a Rust stage into the
+running Python chain one stage at a time is the forbidden shape.
+
+The map this was checked against, per process as it runs today:
+
+| Process | Chain | Language path |
+| --- | --- | --- |
+| Bench capture (`pika_session.py`, `pika_capture.py`) | pyusb through `probe_pika_protocol`, writes `frames.raw` | all Python, straight |
+| GUI sensor feed (`app.py` ScanWorker) | `engine.PikaSensor` / `Pop4Sensor` periods | all Rust, straight |
+| Preview reconstruction (`pika_preview.preview_for_periods`, called at `app.py:604`) | `pattern_difference` → `summarize_patterns` → `pika_depth.reconstruct` → cloud | all Python, straight |
+| Model (`FusionWorker`, `app.py:623`) | `engine.Fusion.add` / `.cloud` / `.surface` | all Rust, straight |
+| Offline analysis (`pika_replay`, `pika_scene`, `pika_depth`, `pika_collect_distance`) | replay → summarize → fit → sweep | all Python, straight |
+| GPU profiler (`pika_gpu_profile.py`) | crosses the boundary every stage, by design | exempt: it measures, it is not the process |
+
+So no *stage* alternates today. What is true at session level is the
+GUI scan: Rust (sensor) → Python (reconstruct) → Rust (fusion) - each
+phase internally straight, the phase in the middle in the wrong
+language per the implementation-of-record rule. That is the phase to
+move, and the rule pins how: not by swapping `pika_measure_pattern` /
+`pika_trace_curves` into `summarize_patterns` stage by stage (the
+obvious next edit after the band-tracer port, and exactly the
+forbidden shape - a copy at every crossing and the pipeline's
+behaviour split across two languages), but by the whole reconstruct
+phase landing in the engine as single-call entries - `pika_summarize`
+(periods in, summary out) and `pika_reconstruct` (summary plus
+calibration JSON in, points out) - tested against the prototype and
+switched over in one step. Until that exists, the Python chain runs
+whole as the prototype and the Rust stages sit in the engine tested
+but unwired - which is where `pika_measure_pattern`, `pika_trace_lines`
+and `pika_trace_curves` are.
+
+Calibration *fitting* (`--fit`, cross-validation, holdout) stays Python:
+it is bench harness, run once by a person, and its JSON is a pipeline
+input, not a pipeline stage.
+
+No code changed in this entry; plan.md step 7 was reworded to say
+"phase switch, not stage swap" before anyone made the obvious wrong
+edit.
