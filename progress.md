@@ -4468,3 +4468,56 @@ separable); its representative frame per slot is now the brightest,
 not the first; its "implied baseline" output is relabeled - what it
 measures is pattern-phase separation until a real camera baseline is
 established.
+
+## 2026-12-04 (night): window probe - left/right/centre are all light paths; no second viewpoint found
+
+Two more captures plus the operator's eyes, closing what part 1 opened.
+`captures/bench08/finger-front-left`, `finger-front-middle`; the
+half-middle test was run by the operator in our app's two preview panes
+and observed on the wall directly.
+
+Observed:
+- Finger 1-2 cm in front of the LEFT window: frames of the B phase
+  drop to the two rightmost B lines [834,924]; set A untouched in both
+  slot streams. A shadow on a B emitter's path, seen by both streams -
+  not a camera event.
+- Finger 1-2 cm over the CENTRE window: **every** line of **both**
+  sets gone from **all 32 frames**; frames pixel-identical to the dark
+  scene. Note the guard: an unlit wall IS the dark scene (mean 16.0,
+  max 18), so this capture alone cannot separate "blinded camera" from
+  "blocked projector". It did not, and saying it proved a camera there
+  was wrong.
+- Operator, eyes on the wall + our app's two panes: the centre window
+  projects the blue lines - half-covering it removes half the lines
+  from the wall, and **both streams lose the same lines at the same
+  positions**.
+
+Derived (from all bench08 captures together):
+- Light paths: left window carries set B's light, right window set
+  A's, and the centre aperture carries both beams (half-cover cuts the
+  same columns of both sets, from both streams).
+- Viewpoint: no measurement shows the two slot streams differing
+  spatially - line columns agree to <1 px at 150-400 mm scenes, and
+  the half-centre occlusion clips the same columns in both. The two
+  streams are two pattern phases (with an exposure pair folded in) of
+  one shared viewpoint, to within what these scenes can resolve.
+- The camera is NOT identified with a window. Nothing seen requires a
+  window other than as a light path; a camera behind the centre glass
+  (sharing the projector aperture) and a camera elsewhere are both
+  open. The param store's IR_L/IR_R + 67.78 mm remains unexplained by
+  measurement.
+
+What would settle the camera's place (designed, not yet run): an
+ACTIVE near-IR source that needs no projector - e.g. a TV remote's
+LED aimed at the front, button pressed during a capture. The blob
+appears in every frame regardless of pattern phase; whichever window's
+cover hides or clips that blob carries the camera. Sub-millimetre
+baselines between two imagers, if any, need a close-object two-shot
+with sub-pixel cross-correlation, which nothing has measured yet.
+
+Operator testimony recorded where it is the only source: the app shows
+two previews (dark/bright panes = consecutive buffers, `panels.py
+show_pika_feeds`), and an earlier reading of "the finger shows in one
+camera only" now has a projector-shadow explanation (covering a
+projector window dims exactly one phase's pane). No capture to date
+shows two viewpoints.
