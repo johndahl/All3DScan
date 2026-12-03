@@ -23,7 +23,7 @@ built yet.
 | 8 App workflow | not started (the window previews one recorded capture; that is all) |
 | 9 Fusion, meshing, saving, export | not started |
 | 10 Qualification, then `2bc5:0c0b` into `DRIVABLE` | not started |
-| 11 GPU compute for the Pika pipeline (Vulkan-first) | not started — the dev laptop is the target: Adreno X1-85, Vulkan 1.4 via Turnip; framework seam left open for POP 4/CUDA later |
+| 11 GPU compute for the Pika pipeline (Vulkan-first) | 11a and 11b done (profile in `progress.md`; compute seam exact on Turnip and llvmpipe) — 11c (Fusion TSDF) next |
 
 ## Key finding (settled, keep for context)
 
@@ -178,13 +178,16 @@ Subtasks, in order — each one lands green on its own:
   confirmed not worth porting; and the summarize stage's 37.7 ms/frame is
   46 % `centroid_rows` — per-row numpy overhead, a CPU vectorization win,
   not a GPU candidate.*
-- **11b Generic Vulkan compute layer in the engine.** Loader bootstrap
-  (compute queue; prefer the Adreno, allow llvmpipe explicitly for CI),
-  persistent device buffers, host staging, and the build seam: GLSL→SPIR-V
-  at build time when `glslangValidator`/`shaderc` is found, otherwise
-  committed `.spv` blobs with a `cargo:warning` and a no-Vulkan stub —
-  the same optional-toolchain shape as the existing nvcc/libturbojpeg
-  gates. No workload yet; this is the seam everything else plugs into.
+- **11b Generic Vulkan compute layer in the engine.** *Done
+  (2026-12-03): `engine_rust/src/compute.rs`. One planned detail
+  changed on purpose: instead of glslang/shaderc-as-optional-tool plus
+  committed `.spv` blobs, shaders are WGSL compiled at build time by
+  naga (lockfile build-dependency) — no external toolchain, nothing
+  to drift; the loader alone stays optional, at run time. Smoke
+  kernel (`seam_smoke.wgsl`, exact i32 add) bit-exact under Turnip on
+  the Adreno X1-85 and under llvmpipe; `ALL3DSCAN_VULKAN=0` and
+  `ALL3DSCAN_VULKAN_DEVICE=gpu|cpu|any` implemented and pinned by
+  tests.*
 - **11c First workload: Fusion TSDF integration** — 11a says it is the
   live hot path by an order of magnitude, so it takes 11c's slot. Same
   seam, parity against the OpenMP path on saved sweeps (the fusion
