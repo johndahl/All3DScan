@@ -10,6 +10,7 @@ pub mod pika_calibration;
 pub mod pika_metadata;
 pub mod pika_replay;
 pub mod pika_tracer;
+pub mod compute;
 
 pub mod processing;
 
@@ -32,7 +33,7 @@ mod all3dscan_engine {
     use pyo3::types::{PyDict, PyList};
 
     use crate::processing::ProcessingError;
-    use crate::{fitting, fusion, hw, interchange, mesh, pika_tracer, processing};
+    use crate::{compute, fitting, fusion, hw, interchange, mesh, pika_tracer, processing};
 
     type Projected<'py> = (Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<bool>>);
 
@@ -1717,6 +1718,18 @@ mod all3dscan_engine {
             .into_iter()
             .map(|r| T::from([r[0], r[1], r[2]]))
             .collect())
+    }
+
+    /// Report on the Vulkan compute layer: whether a loader and a
+    /// matching device exist here, what device was chosen, and whether
+    /// the seam's smoke kernel ran bit-exact on it. `ALL3DSCAN_VULKAN=0`
+    /// disables the layer; `ALL3DSCAN_VULKAN_DEVICE=gpu|cpu|any` picks
+    /// the device class (default `gpu`, so a headless box reports
+    /// `available: false` rather than quietly running llvmpipe and
+    /// calling the numbers GPU numbers).
+    #[pyfunction]
+    fn vulkan_status(py: Python<'_>) -> PyResult<Py<PyDict>> {
+        compute::vulkan_status(py)
     }
 
     #[pymodule_init]

@@ -8719,5 +8719,53 @@ class PikaCablePullTests(unittest.TestCase):
         self.assertIsNone(node)
 
 
+class VulkanComputeSeamTests(unittest.TestCase):
+    """Milestone 11b: the Vulkan compute seam reports itself honestly.
+
+    The contract is about the report, not about this machine having a
+    GPU: `vulkan_status()` always answers, `available: false` comes
+    with a reason, and an available device has run the seam's smoke
+    kernel bit-exact - the same kernel the Rust tests drive under
+    Turnip and llvmpipe.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import all3dscan_engine
+        except ImportError:
+            raise unittest.SkipTest("all3dscan_engine not installed")
+        cls.engine = all3dscan_engine
+
+    def test_status_reports_available_or_a_reason(self):
+        status = self.engine.vulkan_status()
+        self.assertIsInstance(status, dict)
+        self.assertIn("available", status)
+        if not status["available"]:
+            self.assertIn("reason", status)
+            self.assertIsInstance(status["reason"], str)
+            self.assertTrue(status["reason"])
+        else:
+            self.assertIn(status["device_type"],
+                          {"discrete_gpu", "integrated_gpu", "cpu", "other",
+                           "unknown"})
+            self.assertTrue(status.get("smoke_exact"),
+                            "available device failed the smoke kernel: %r"
+                            % status)
+
+    def test_the_escape_hatch_refuses_the_layer(self):
+        previous = os.environ.get("ALL3DSCAN_VULKAN")
+        os.environ["ALL3DSCAN_VULKAN"] = "0"
+        try:
+            status = self.engine.vulkan_status()
+        finally:
+            if previous is None:
+                del os.environ["ALL3DSCAN_VULKAN"]
+            else:
+                os.environ["ALL3DSCAN_VULKAN"] = previous
+        self.assertFalse(status["available"])
+        self.assertIn("ALL3DSCAN_VULKAN", status["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

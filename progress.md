@@ -3360,3 +3360,52 @@ Live budget context: 30 fps = 33 ms/frame total. Nothing in the
 summarize stage (37.7 ms) or tracing or fusion fits; the difference
 stage (0.7 ms) and reconstruction (2.9 ms) are irrelevant to GPU
 questions.
+
+## 2026-12-03 — Milestone 11b: the Vulkan compute seam, running on both devices
+
+`engine_rust/src/compute.rs` is the layer every GPU workload plugs
+into: loader discovery, device choice, host-visible persistently
+mapped buffers, SPIR-V shader modules, one compute dispatch, one fence.
+Deliberately boring — no suballocator, no async, one command buffer per
+dispatch — because 11a says the work dominates, and if submission ever
+shows up in a measurement the fix lands here behind that number.
+
+**Deviation from the plan's build seam, on purpose.** The plan said
+"GLSL→SPIR-V at build time when `glslangValidator`/`shaderc` is found,
+otherwise committed `.spv` blobs". Neither tool exists on this machine,
+and both routes (external tool, or blobs that can silently drift from
+their sources) are worse than the one that was available: shaders are
+authored in WGSL and compiled at build time by **naga** (30.0.2), a
+ordinary build dependency in the lockfile. Nothing is optional about
+the shader build, and nothing can drift. What stays optional is what
+should be: the Vulkan loader at *run time* — ash dlopens
+`libvulkan.so.1`, and a machine without one just gets
+`vulkan_status() -> {"available": false, "reason": ...}`. No system
+package changes were made.
+
+Reported by the engine on this machine, measured not assumed:
+
+```
+{'available': True, 'device': 'Adreno X1-85', 'device_type': 'integrated_gpu',
+ 'selection': 'gpu', 'smoke_exact': True}
+```
+
+The seam's proof is `shaders/seam_smoke.wgsl`: exact i32 addition over
+4096 words. Exactness is the point — the expected output is exact by
+definition (WGSL i32 add wraps like Rust's `wrapping_add`), so a
+mismatch can only be machinery, never shader arithmetic. It runs bit-
+exact under **Turnip on the Adreno** and under **llvmpipe** (selection
+`cpu`), asserted in three Rust tests. Device selection: default is
+GPU-only so headless CI says "unavailable" rather than quietly
+measuring llvmpipe; `ALL3DSCAN_VULKAN_DEVICE=gpu|cpu|any` overrides;
+`ALL3DSCAN_VULKAN=0` refuses the whole layer, pinned by a Rust test and
+two Python ones.
+
+Known limits recorded with the code, not discovered later: buffers are
+host-visible coherent and mapped for life (right for this iGPU and for
+llvmpipe, wants a staging dance on a real discrete card — 11e
+measures); one descriptor set allocation per dispatch; the seam has no
+opinion yet about which workloads exist.
+
+Tests now: Python 413 (skipped=2, +2 seam), Rust 164+4+2 (+3 seam),
+ctest 2/2, GUI 293 (0 failed, 15 skipped).

@@ -20,6 +20,16 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 fn main() {
+    // Milestone 11b: the compute seam's shaders. WGSL is authored under
+    // shaders/ and compiled to SPIR-V here by naga, a build dependency -
+    // deliberately not glslang/shaderc as a system toolchain gate: naga
+    // is vendored through the lockfile, so the shader build is not
+    // optional and there are no committed precompiled blobs to drift.
+    // What IS optional is the Vulkan loader at *run time*: with no
+    // libvulkan.so.1 the compute layer reports itself unavailable and
+    // every other line of code behaves exactly as before.
+    compile_shaders(&PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")));
+
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let hw_cpp = root.join("hw_cpp");
     let legacy = root.join("src");
@@ -235,5 +245,38 @@ fn rerun_if_changed(paths: &[&Path]) {
     println!("cargo:rerun-if-changed=src/mesh.rs");
     for path in paths {
         println!("cargo:rerun-if-changed={}", path.display());
+    }
+}
+
+fn compile_shaders(out_dir: &Path) {
+    let shaders = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shaders");
+    println!("cargo:rerun-if-changed={}", shaders.display());
+    let entries = match std::fs::read_dir(&shaders) {
+        Ok(entries) => entries,
+        Err(_) => return, // no shaders directory: nothing to compile
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("wgsl") {
+            continue;
+        }
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{}: unreadable: {e}", path.display()));
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        let info = validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{}: invalid: {e}", path.display()));
+        let options = naga::back::spv::Options::default();
+        let words = naga::back::spv::write_vec(&module, &info, &options, None)
+            .unwrap_or_else(|e| panic!("{}: SPIR-V write failed: {e}", path.display()));
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(out_dir.join(format!("{stem}.spv")), bytes)
+            .unwrap_or_else(|e| panic!("writing {stem}.spv: {e}"));
     }
 }
