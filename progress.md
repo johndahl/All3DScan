@@ -3310,3 +3310,53 @@ runs like the rest of step 5's shape work.
 Suites: venv `test_python_tools` 411 (parity +3), system python3 406
 (4 skipped without the module), `cargo test --release` 161 (+4), `ctest`
 2/2, GUI 293 run 0 failed.
+
+## 2026-12-03 — Milestone 11a: Pika pipeline cost profile (no GPU)
+
+`tools/pika_gpu_profile.py` drives the production call paths on saved
+bench captures and writes `artifacts/pika_gpu_profile.json`. Run on this
+laptop (Snapdragon X Elite, 12 Oryon cores) against
+`captures/m4/flat-250mm` + its control, the decoded calibration, repeat
+5, min/median close enough to be stable (numbers below are medians).
+
+| Stage | Cost | Per frame |
+| --- | --- | --- |
+| `load_recording` | 5.7 ms once | — |
+| `observations` (frame grouping) | 4.3 ms | — |
+| `pattern_difference` ×16 obs | 11.6 ms | 0.7 ms |
+| `summarize_patterns` trace=False | 604 ms | 37.7 ms |
+| band tracing (derived: lines−no-trace) | 59 ms | 3.7 ms |
+| curve tracing in Python (derived: curves−no-trace) | 1.40 s | 87 ms |
+| curve tracing in Rust (`pika_trace_curves`) | — | 122 ms |
+| `pika_depth.reconstruct` | 2.9 ms | — |
+| `Fusion.add` (640×480 mock proxy) | 0.32 s per add | — |
+
+Hotspots inside the no-trace summarize (cProfile, ~15 % profiler
+overhead, share only): `centroid_rows` 46 % — 553k Python-level
+`argmax` calls, overhead-bound, not compute-bound; `signal_level`
+percentiles 20 %; `pattern_shape`/`_components` union-find 8 %.
+
+**What this says about the GPU port order (revises 11c/11d):**
+
+1. **Fusion TSDF is the live hot path** — 320 ms per add against a
+   33 ms/frame budget at 30 fps, 3× worse than anything else. Port
+   first among GPU candidates. (Proxy caveat: mock cloud, not a saved
+   Pika cloud; still the only stage whose cost is an order of
+   magnitude off, so the ordering is safe.)
+2. **Curve tracing is next** — 87–122 ms/frame, 3–4× over budget. The
+   ridge-detection stage (separable convolutions + per-pixel eigen)
+   is the GPU-fit part; `follow_curves` is sequential search and
+   stays on CPU.
+3. **Triangulation is NOT worth porting** — 2.9 ms whole, as
+   suspected.
+4. **Two CPU fixes come before any GPU work for the summarize
+   stage**: `centroid_rows` is numpy-call-per-row overhead — vectorize
+   it (argmax over an axis, or Rust) and expect ~10×; and the Rust
+   curve-tracer mirror is currently *slower* per frame than numpy
+   (122 ms vs 87 ms — naive convolutions), which its first optimization
+   pass should fix regardless of GPU plans.
+
+Live budget context: 30 fps = 33 ms/frame total. Nothing in the
+summarize stage (37.7 ms) or tracing or fusion fits; the difference
+stage (0.7 ms) and reconstruction (2.9 ms) are irrelevant to GPU
+questions.
