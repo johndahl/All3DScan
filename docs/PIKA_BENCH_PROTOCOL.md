@@ -774,6 +774,81 @@ unqualified for this case. Record the attempt either way.
 
 ---
 
+## BENCH-07 - a shaped target in the live view (the step 5 capture)
+
+BENCH-04 and BENCH-05 wait on fabricated targets. A 40 mm ping-pong ball
+is a shaped target that exists today: a sphere whose diameter is known
+independently, placeable at a taped distance. It is the cheapest way to
+make the step 5 capture the tracer decision is gated on - a flat wall
+cannot make that decision because both tracers agree there.
+
+Driver: `tools/pika_shape_test.py` (capture and analyze modes).
+
+Procedure:
+
+1. Place the sphere so its nearest point is at a measured distance from
+   the scanner housing. Record the distance, the instrument, and how the
+   reference plane of the reading was chosen (housing face, lens rim).
+2. Audit the unit: `tools/pika_state.py` - dark, all gates 0, exposure
+   at the default or a chosen value, work mode `Laser Lines Scan`.
+   Record the exposure actually used.
+3. `tools/pika_shape_test.py --capture DIR --exposure N
+   --calibration CAL.json` - writes `DIR/ball-control` (dark) and
+   `DIR/ball-lit` (line-mode-0), then analyzes both tracers and
+   reconstructs both.
+4. If reconstruction refuses on a settings mismatch (calibration taken
+   at a different exposure), that refusal is correct behaviour and gets
+   recorded. Score the capture with a working model built at the
+   matching exposure (`pika_depth.py --calibrate` over the matching
+   sweep, written to scratch, not promoted into `captures/`).
+5. Score, per tracer:
+   - a sphere-sized cluster must exist in the cloud (else the failure
+     is detector/tracer, not depth);
+   - fitted radius vs half the known diameter (scale check - immune to
+     the reference-plane offset);
+   - fitted front pole vs the tape (absolute check - carries the
+     standing offset caveat).
+6. Leave the unit dark, gates 0, exposure at device default.
+
+### Run log, 2026-12-04 - first ball, verdict: finding, not a pass
+
+Distance 175 mm to the nearest point (operator's tape, instrument not
+recorded). Unit clean, exposure 300 (chosen to match the m5 sweep, so
+the working model and the capture share readback). Captures:
+`captures/step5-ball/`.
+
+| Stage | Result |
+| --- | --- |
+| Calibration guard | m4 model (exposure 1000) **refused** the exposure-300 capture. Correct refusal, recorded. |
+| Detector | 11 lines per observation in every observation: 7 wall segments + 4 ball arcs. **The ball is lit and seen.** |
+| Fan gate | one grid (pitch 89.32) fits the 7 wall lines; the 4 arcs sit off it and are filtered. 11 -> 7 before tracing. |
+| Tracers | both band and curves trace the 7 survivors and stop at the ball silhouette (track bottoms rows 508-515 where the ball begins). Neither follows an arc. |
+| Reconstruction | both clouds carry only the wall: z 328-330 mm, 73 points (band) / 206 (curves). No sphere-sized cluster exists. |
+
+What this establishes, at the layer the user operates:
+
+- **Observed**: on this scene the pipeline never reconstructs the ball.
+  The failure is upstream of depth - the fan-phase filter (added for
+  BENCH-03's alternating fans) is a planarity gate: it keeps lines on
+  the flat-wall grid and drops line segments that a curved surface has
+  moved off it. On flat targets that filter is a fix; on curved ones it
+  removes exactly what the curve tracer would need.
+- **Observed**: the occlusion break at the silhouette is large. Wall
+  segments end where the ball begins; the arcs restart tens of pixels
+  off the wall grid. Even without the fan gate, the tracer would have
+  to bridge an occlusion discontinuity, which it does not try.
+- **Therefore**: the tracer decision (curves vs band as production
+  default) cannot be made on this capture as analyzed - both tracers
+  are starved of ball data before either gets to show its difference.
+  Band did trace 16-22 rows per wall track where curves kept 252-339,
+  which is direction-of-travel evidence, not a shape verdict.
+
+The consequence - the fan gate must not starve non-planar segments -
+is a software decision, not a bench measurement: see `progress.md`
+2026-12-04.
+
+---
+
 ## Order to run these in
 
 | Order | Experiment | Why it is where it is |
@@ -782,6 +857,7 @@ unqualified for this case. Record the attempt either way.
 | 2 | BENCH-03 | the dropout is the known defect in the sweep the next step re-takes |
 | 3 | BENCH-02 | the sweep taken by the tool, with 150 mm traceable |
 | 4 | BENCH-04, BENCH-05 | need targets that have to be made and measured first |
+| 4a | BENCH-07 | a shaped target that exists today (a ball); the first run's finding is a fan-gate design problem, not a bench gap |
 | 5 | BENCH-06 | needs two people and a decision about cable reach; independent of 1-4, and it closes milestone 2's last case |
 
 BENCH-01 and BENCH-02 are independent of each other, but BENCH-01 first means

@@ -181,6 +181,16 @@ is the first work item of the step.
    (2026-12-03, `progress.md`). What still waits on step 5 is the
    **tracer decision** — making curves the default, live or otherwise.
    One flag (`tracer="curves"`) is wired but not flipped.
+   *Step 5, first attempt (2026-12-04):* the first shaped-target capture
+   (BENCH-07 - a 40 mm sphere, nearest point taped at 175 mm) could not
+   make the decision. The ball is lit and detected (4 arcs in every
+   observation), but the fan-phase filter drops the arcs as off-grid,
+   both tracers stop at the silhouette, and the reconstruction returns
+   only the wall. Before the tracer decision can be made on shaped
+   captures: the fan gate must stop starving non-planar segments, and
+   tracing must handle (or legitimately refuse) the silhouette
+   occlusion break. Driver and full run log:
+   `tools/pika_shape_test.py`, BENCH-07 in `docs/PIKA_BENCH_PROTOCOL.md`.
    Fitting the calibration (`--fit`,
    cross-validation) stays Python: it is bench harness, and its JSON is
    a pipeline *input*, not a pipeline stage.

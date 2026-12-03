@@ -4205,3 +4205,70 @@ m4 spanned 200-300, so a future sweep with genuinely read distances
 extends the fitted range downward for free - that is the standing
 invitation, and re-reading the tape at the existing placements is the
 cheapest way to cash it.
+
+## 2026-12-04 — Step 5 on a curved surface: the ball is lit, seen, and never reconstructed
+
+The operator put a 40 mm ping-pong ball in front of the unit, nearest
+point taped at 175 mm, room wall behind at ~330 mm. Unit audited clean
+first; exposure 300 chosen to match the m5 sweep. Captured via
+`pika_session.py` into `captures/step5-ball/` (`ball-control`,
+`ball-lit`, 32 frames each).
+
+**What the guard did right.** `pika_depth.py` refused to reconstruct
+with the m4 calibration: that artifact was fitted at exposure 1000 and
+the capture is exposure 300. The refusal is the designed behaviour and
+it fired on a curved-surface capture on the first try. Scoring used a
+scratch working model rebuilt from the ten `m5-sweep` recordings (same
+readback as the capture; sha256 `09d4f877...` in /tmp, regenerable via
+`pika_depth.py --calibrate` over the sweep). It is deliberately **not**
+promoted into `captures/` - the sweep's distances are keyed, not read.
+
+**Where the ball dies, stage by stage (observed, raw frames):**
+
+1. *Detector*: 11 line candidates in every one of 15 observations -
+   7 wall segments + 4 ball arcs. Raw difference peaks on the arcs
+   reach 91; the ball silhouette is ~330 px wide, consistent with
+   40 mm at 175 mm (40 x 1497/175 = 342). The ball is lit and seen.
+2. *Fan gate*: one grid (pitch 89.32) fits all 15 observations; the
+   arcs sit tens of pixels off it and are filtered out. 11 lines in,
+   7 reach the tracer.
+3. *Tracers (A/B, same frames)*: both trace only the 7 survivors.
+   Tracks over the ball end at rows 508-515 - the silhouette. Tracks
+   that miss the ball run to 684. Curves keeps 252-339 rows per
+   track, band 16-22: direction of travel, but no ball data either way.
+4. *Reconstruction*: both clouds are the wall and nothing else -
+   z 327.8-330.0 mm, 73 points (band) / 206 (curves). A sphere fit
+   finds no sphere-sized cluster (R=38.7/41.2 mm on 10/7 inliers -
+   noise). The ball contributes zero points.
+
+**The finding.** The fan-phase filter added for BENCH-03 is a
+planarity gate: it keeps lines on the flat-target grid and drops line
+segments a curved surface has moved off that grid. On flat targets it
+repairs a real defect; on curved targets it discards exactly what the
+curve tracer exists to follow. Separately, the occlusion break at the
+silhouette is large (arcs restart tens of px off the wall grid), and
+no tracer attempts to bridge or reason about such a break.
+
+**Consequences.** The tracer decision stays gated: this capture cannot
+decide it because both tracers are starved before they differ on shape.
+Two software items precede any re-run of step 5: the fan gate must not
+starve non-planar segments (it should classify *seeds/identity*, not
+gate every measured segment), and the silhouette break needs a stated
+policy - bridge by identity, or refuse with a visible reason; silently
+truncating at row 510 is neither. The distance-gauge bands are
+unaffected.
+
+Artifacts: `tools/pika_shape_test.py` (BENCH-07 driver: capture + A/B +
+reconstruct + sphere score), BENCH-07 section and run log in
+`docs/PIKA_BENCH_PROTOCOL.md`, catalogue entry in `captures/README.md`,
+plan step 7 annotated.
+
+**Questions this raised, and their state:**
+- Does the fan gate starve *moderately* curved surfaces too, or only
+  silhouettes? unresolved - needs a gentle-curve target (cylinder).
+- Would curves have followed the arcs without the gate? unresolved -
+  the arcs were dropped before tracing, so the follow step never saw
+  them.
+- Do the wall points themselves differ band vs curves? partial - the
+  row-retention gap is large, but shape-accuracy on the wall was
+  already covered by m4 parity.
