@@ -147,11 +147,17 @@ is the first work item of the step.
    one entry point taking raw periods plus the calibration JSON and
    returning the cloud — difference, summarize, identity decode,
    triangulation, all in Rust — with the Python chain retiring as the
-   prototype in the same step. Half of that entry point exists:
+   prototype in the same step. Half of that entry point
+   was missing until the same day it was half-built: both halves now
+   exist,
    `pika_summarize` (difference→scene summary, whole-summary parity
-   gated 2026-12-03). What is missing is `pika_reconstruct` — identity
-   decode and triangulation from summary plus calibration JSON to
-   points, both still Python — and the switch itself waits on step 5.
+   gated 2026-12-03) and `pika_reconstruct` (the phase whole: the same
+   periods plus a calibration in, points or a reasoned refusal out —
+   identity decode and triangulation included — whole-reconstruction
+   parity gated on the m4 capture for band and curves, with and
+   without a tape distance, refusal texts compared character for
+   character, 2026-12-03). What is left is the switch itself, and it
+   waits on step 5.
    Fitting the calibration (`--fit`,
    cross-validation) stays Python: it is bench harness, and its JSON is
    a pipeline *input*, not a pipeline stage.
@@ -252,7 +258,14 @@ Subtasks, in order — each one lands green on its own:
   point (`pika_summarize`) taking lit/ambient frames and returning the
   scene summary, whole-summary parity on m4 to 1e-9 for band, curves
   and control subtraction, 520→305 ms and 1907→349 ms
-  (`progress.md`, 2026-12-03). The numpy chain stays as the prototype
+  (`progress.md`, 2026-12-03). The decode and triangulation half moved
+  with it the same day: `pika_reconstruct` takes the same periods plus
+  a calibration and returns the cloud — points in millimetres,
+  rejection counts, refusal problems verbatim — parity-gated whole on
+  the real capture (1578 points identical between prototype and
+  engine across all four tracer/distance combinations, the
+  axis-mismatch and not-fitted refusal texts character-identical).
+  The numpy chain stays as the prototype
   and harness view until step 7 switches it off in one step.
 
 **Harmonization, deferred but not forgotten:** POP 4's SGM matcher is the

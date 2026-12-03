@@ -9,6 +9,7 @@ pub mod pika;
 pub mod pika_calibration;
 pub mod pika_lines;
 pub mod pika_metadata;
+pub mod pika_reconstruct;
 pub mod pika_replay;
 pub mod pika_summary;
 pub mod pika_tracer;
@@ -1355,39 +1356,22 @@ mod all3dscan_engine {
         Ok((out, axis))
     }
 
-    /// The summarize phase, whole, in one call: lit/ambient periods in,
-    /// the scene summary out. This is the single crossing the straight
-    /// pipeline makes (CLAUDE.md, 2026-12-03): the difference, the
-    /// scene's own threshold, the axis, the per-line measurement,
-    /// their merging across observations, the tracing and the repeat
-    /// all happen inside the engine, in Rust, with no Python stage in
-    /// between. `tools/pika_scene.py`'s `summarize_patterns` is the
-    /// prototype this is pinned against; it stays the harness view.
-    ///
-    /// `lit_frames` and `ambient_frames` are parallel lists of whole
-    /// GREY frames, one pair per observation. Returns the summary dict
-    /// with the prototype's keys (min_signal, signal_level, line_axis,
-    /// shape, threshold_sweep, lines_per_observation, lines, tracks
-    /// with `repeat`, control, pattern_mean, pattern_max, clipped
-    /// pixels, profile numbers); the recording-derived `meta` fields
-    /// stay with the harness that knows them.
-    #[pyfunction]
-    #[pyo3(signature = (lit_frames, ambient_frames, *, min_signal = None,
-                        saturated_at = 250.0, min_prominence = 8.0,
-                        min_separation = 4, trace = true, tracer = "lines",
-                        control_mean = None))]
-    fn pika_summarize<'py>(
-        py: Python<'py>,
-        lit_frames: Vec<PyArrayLike2<'py, u8, AllowTypeChange>>,
-        ambient_frames: Vec<PyArrayLike2<'py, u8, AllowTypeChange>>,
+    /// Turns parallel lit/ambient frame lists into the pattern and lit
+    /// frames the summarize phase wants, checking that they are one
+    /// movie rather than a pile of frames. Shared by `pika_summarize`
+    /// and `pika_reconstruct`, which is the same phase plus the fit.
+    /// Returns the summary and the frame's (width, height).
+    fn summarize_from_frames<'py>(
+        lit_frames: &[PyArrayLike2<'py, u8, AllowTypeChange>],
+        ambient_frames: &[PyArrayLike2<'py, u8, AllowTypeChange>],
+        control_mean: Option<&PyArrayLike2<'py, f64, AllowTypeChange>>,
         min_signal: Option<f64>,
         saturated_at: f64,
         min_prominence: f64,
         min_separation: usize,
         trace: bool,
         tracer: &str,
-        control_mean: Option<PyArrayLike2<'py, f64, AllowTypeChange>>,
-    ) -> PyResult<Bound<'py, PyDict>> {
+    ) -> PyResult<(crate::pika_summary::SceneSummary, usize, usize)> {
         if lit_frames.len() != ambient_frames.len() {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "{} lit frames and {} ambient frames: an observation needs \
@@ -1440,7 +1424,6 @@ mod all3dscan_engine {
             ));
         }
         let (height, width) = shape.unwrap_or((0, 0));
-        let control_given = control_mean.is_some();
         let control = control_mean.map(|control| {
             let array = control.as_array();
             pika_tracer::Gray::new(array.nrows(), array.ncols(), array.iter().copied().collect())
@@ -1458,6 +1441,54 @@ mod all3dscan_engine {
             tracer,
             control.as_ref(),
         );
+        Ok((summary, width, height))
+    }
+
+    /// The summarize phase, whole, in one call: lit/ambient periods in,
+    /// the scene summary out. This is the single crossing the straight
+    /// pipeline makes (CLAUDE.md, 2026-12-03): the difference, the
+    /// scene's own threshold, the axis, the per-line measurement,
+    /// their merging across observations, the tracing and the repeat
+    /// all happen inside the engine, in Rust, with no Python stage in
+    /// between. `tools/pika_scene.py`'s `summarize_patterns` is the
+    /// prototype this is pinned against; it stays the harness view.
+    ///
+    /// `lit_frames` and `ambient_frames` are parallel lists of whole
+    /// GREY frames, one pair per observation. Returns the summary dict
+    /// with the prototype's keys (min_signal, signal_level, line_axis,
+    /// shape, threshold_sweep, lines_per_observation, lines, tracks
+    /// with `repeat`, control, pattern_mean, pattern_max, clipped
+    /// pixels, profile numbers); the recording-derived `meta` fields
+    /// stay with the harness that knows them.
+    #[pyfunction]
+    #[pyo3(signature = (lit_frames, ambient_frames, *, min_signal = None,
+                        saturated_at = 250.0, min_prominence = 8.0,
+                        min_separation = 4, trace = true, tracer = "lines",
+                        control_mean = None))]
+    fn pika_summarize<'py>(
+        py: Python<'py>,
+        lit_frames: Vec<PyArrayLike2<'py, u8, AllowTypeChange>>,
+        ambient_frames: Vec<PyArrayLike2<'py, u8, AllowTypeChange>>,
+        min_signal: Option<f64>,
+        saturated_at: f64,
+        min_prominence: f64,
+        min_separation: usize,
+        trace: bool,
+        tracer: &str,
+        control_mean: Option<PyArrayLike2<'py, f64, AllowTypeChange>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (summary, _width, _height) = summarize_from_frames(
+            &lit_frames,
+            &ambient_frames,
+            control_mean.as_ref(),
+            min_signal,
+            saturated_at,
+            min_prominence,
+            min_separation,
+            trace,
+            tracer,
+        )?;
+        let control_given = control_mean.is_some();
         let dict = PyDict::new(py);
         dict.set_item("min_signal", summary.min_signal)?;
         dict.set_item("min_signal_given", summary.min_signal_given)?;
@@ -1614,6 +1645,137 @@ mod all3dscan_engine {
             tracks.append(entry)?;
         }
         dict.set_item("tracks", tracks)?;
+        Ok(dict)
+    }
+
+    /// The reconstruct phase, whole, in one call: lit/ambient periods
+    /// and a calibration in, 3-D points or a reasoned refusal out. The
+    /// summarize phase runs first, inside the same call, then the
+    /// identity decoding and the triangulation, with no Python stage
+    /// in between (CLAUDE.md, 2026-12-03: a phase runs end-to-end in
+    /// one language). `tools/pika_depth.py`'s `reconstruct` is the
+    /// prototype this is pinned against.
+    ///
+    /// `calibration` is a path to the calibration JSON, or the parsed
+    /// dict. `distance_mm` is the scene's tape reading, when there is
+    /// one: it measures the per-point error and anchors the position
+    /// assignment, and reconstructs nothing itself. `source` names the
+    /// scene for the points' provenance. `settings_signature` is the
+    /// scene's device-settings signature - preset and read-back as
+    /// sorted JSON, what `_settings_signature` builds in the
+    /// prototype; None when the scene carries none, which then only
+    /// matches a calibration carrying none.
+    #[pyfunction]
+    #[pyo3(signature = (lit_frames, ambient_frames, calibration, *,
+                        min_signal = None, saturated_at = 250.0,
+                        min_prominence = 8.0, min_separation = 4,
+                        trace = true, tracer = "lines", control_mean = None,
+                        distance_mm = None, source = None,
+                        settings_signature = None))]
+    fn pika_reconstruct<'py>(
+        py: Python<'py>,
+        lit_frames: Vec<PyArrayLike2<'py, u8, AllowTypeChange>>,
+        ambient_frames: Vec<PyArrayLike2<'py, u8, AllowTypeChange>>,
+        calibration: Bound<'py, PyAny>,
+        min_signal: Option<f64>,
+        saturated_at: f64,
+        min_prominence: f64,
+        min_separation: usize,
+        trace: bool,
+        tracer: &str,
+        control_mean: Option<PyArrayLike2<'py, f64, AllowTypeChange>>,
+        distance_mm: Option<f64>,
+        source: Option<&str>,
+        settings_signature: Option<&str>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (summary, width, height) = summarize_from_frames(
+            &lit_frames,
+            &ambient_frames,
+            control_mean.as_ref(),
+            min_signal,
+            saturated_at,
+            min_prominence,
+            min_separation,
+            trace,
+            tracer,
+        )?;
+        let text = if calibration.is_instance_of::<pyo3::types::PyString>() {
+            let path = calibration.extract::<String>()?;
+            std::fs::read_to_string(&path).map_err(|error| {
+                PyOSError::new_err(format!("cannot read the calibration {path}: {error}"))
+            })?
+        } else {
+            // A dict goes through Python's json so the calibration
+            // arrives as text either way; the engine then owns one
+            // parser for it.
+            py.import("json")?
+                .call_method1("dumps", (&calibration,))?
+                .extract::<String>()?
+        };
+        let calibration = crate::pika_reconstruct::Calibration::from_json(&text)
+            .map_err(PyValueError::new_err)?;
+        let reconstruction = crate::pika_reconstruct::reconstruct(
+            &summary,
+            &calibration,
+            distance_mm,
+            Some((width, height)),
+            source.unwrap_or("?"),
+            settings_signature,
+        );
+        let dict = PyDict::new(py);
+        dict.set_item("status", &reconstruction.status)?;
+        let points = PyList::empty(py);
+        for point in &reconstruction.points {
+            let entry = PyDict::new(py);
+            entry.set_item("identity", &point.identity)?;
+            entry.set_item("along", point.along)?;
+            entry.set_item("across", point.across)?;
+            entry.set_item("row", point.row)?;
+            entry.set_item("column", point.column)?;
+            entry.set_item("depth_mm", point.depth_mm)?;
+            entry.set_item("within_row_support", point.within_row_support)?;
+            entry.set_item("source", &point.source)?;
+            if let Some((x, y, z)) = point.xyz {
+                entry.set_item("x_mm", x)?;
+                entry.set_item("y_mm", y)?;
+                entry.set_item("z_mm", z)?;
+            }
+            if let Some(error) = point.distance_error_mm {
+                entry.set_item("distance_error_mm", error)?;
+            }
+            points.append(entry)?;
+        }
+        dict.set_item("points", points)?;
+        let rejected = PyList::empty(py);
+        for rejection in &reconstruction.rejected {
+            let entry = PyDict::new(py);
+            entry.set_item(
+                "identity",
+                match rejection.identity.as_deref() {
+                    Some(identity) => identity.into_pyobject(py)?.into_any(),
+                    None => py.None().into_bound(py),
+                },
+            )?;
+            entry.set_item("along", rejection.along)?;
+            entry.set_item("across", rejection.across)?;
+            entry.set_item("reason", &rejection.reason)?;
+            rejected.append(entry)?;
+        }
+        dict.set_item("rejected", rejected)?;
+        let counts = PyDict::new(py);
+        for (reason, n) in &reconstruction.counts {
+            counts.set_item(reason, *n)?;
+        }
+        dict.set_item("counts", counts)?;
+        dict.set_item("problems", &reconstruction.problems)?;
+        if let Some(matching) = reconstruction.matching.as_ref() {
+            let matching_dict = PyDict::new(py);
+            matching_dict.set_item("traced", matching.traced)?;
+            matching_dict.set_item("fitted", matching.fitted)?;
+            matching_dict.set_item("matched", matching.matched)?;
+            matching_dict.set_item("by_position", matching.by_position)?;
+            dict.set_item("matching", matching_dict)?;
+        }
         Ok(dict)
     }
     /// "speckle-lit" is the combination measured on the bench to produce the

@@ -9011,3 +9011,185 @@ class SummarizeRustParityTests(unittest.TestCase):
         # And the correlation is not the trivial one: subtracting
         # without correlating first is the bug this half pins.
         self.assertGreater(expected["control"]["correlation"], 0.99)
+
+
+class ReconstructRustParityTests(unittest.TestCase):
+    """The whole reconstruct phase - summarize plus decode plus
+    triangulation - once through the Python prototype and once through
+    the engine's single ``pika_reconstruct`` call, on a real recording.
+
+    The contract is what a depth consumer reads, in its units: the
+    status, every refusal problem string verbatim (an operator reads
+    those), the match counts, each point's identity and row/column
+    integers exactly, and its millimetres within a tolerance far below
+    anything the bench could resolve.  Decision counts - traced,
+    fitted, matched, rejected per reason - are compared exactly,
+    because a refusal that moved is a different scene, not a slightly
+    different number.
+    """
+
+    CAPTURE = ROOT / "captures" / "m4" / "flat-250mm"
+    CALIBRATION = ROOT / "captures" / "m4" / "depth_calibration.json"
+
+    #: Millimetres. The summarize gate already pins line positions to
+    # 1e-9 px; a depth of ~250 mm amplifies a pixel's worth of that by
+    # d/(across-shape) ~ 20, so millimetre comparisons need to breathe
+    # a little. 1e-6 mm is still nine orders under the bench.
+    ABS = 1e-6
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scene = load_module("pika_scene_for_reconstruct_parity",
+                                ROOT / "tools" / "pika_scene.py")
+        cls.depth = load_module("pika_depth_for_reconstruct_parity",
+                                ROOT / "tools" / "pika_depth.py")
+        try:
+            import all3dscan_engine
+        except ImportError:
+            raise unittest.SkipTest("all3dscan_engine not installed")
+        cls.engine = all3dscan_engine
+        if not cls.CAPTURE.is_dir() or not cls.CALIBRATION.is_file():
+            raise unittest.SkipTest("no bench capture or calibration on disk")
+        recording = cls.scene.load_recording(str(cls.CAPTURE))
+        width = cls.width = recording["negotiated"]["width"]
+        height = cls.height = recording["negotiated"]["height"]
+        replay, _rejects, _summary = cls.scene.observations(recording, None, True)
+        lit, ambient = [], []
+        for observation in replay:
+            if observation.get("lit") is None or observation.get("ambient") is None:
+                continue
+            lit.append(np.frombuffer(
+                cls.scene.buffer_of(recording, observation["lit"]),
+                dtype=np.uint8).reshape(height, width))
+            ambient.append(np.frombuffer(
+                cls.scene.buffer_of(recording, observation["ambient"]),
+                dtype=np.uint8).reshape(height, width))
+        if len(lit) < 3:
+            raise unittest.SkipTest("capture has too few lit/ambient pairs")
+        cls.lit, cls.ambient = lit, ambient
+        cls.calibration = cls.depth.load_calibration(str(cls.CALIBRATION))
+        # The scene's recorded device settings: what `_settings_signature`
+        # builds, and what the calibration's own signature has to agree
+        # with.  flat-250mm was captured under the same illumination the
+        # calibration was fitted at, which is why the settings gate lets
+        # it through at all.
+        meta_path = cls.CAPTURE / "scene.json"
+        with open(meta_path) as handle:
+            cls.illumination = json.load(handle).get("illumination")
+
+    def compare(self, expected, got, path="reconstruction"):
+        """Walk both structures: ints and strings exact, floats within
+        ABS, None matched against None, dicts key for key - including
+        that neither side invents or drops a key."""
+        if isinstance(expected, dict):
+            self.assertEqual(set(expected), set(got), f"{path}: keys differ")
+            for key in expected:
+                self.compare(expected[key], got[key], f"{path}[{key!r}]")
+            return
+        if isinstance(expected, (list, tuple)):
+            self.assertEqual(len(expected), len(got), f"{path}: length")
+            for index, (a, b) in enumerate(zip(expected, got)):
+                self.compare(a, b, f"{path}[{index}]")
+            return
+        if expected is None or got is None:
+            self.assertIs(expected, got, f"{path}: {expected!r} vs {got!r}")
+            return
+        if isinstance(expected, bool) or isinstance(got, bool):
+            self.assertEqual(bool(expected), bool(got), f"{path}")
+            return
+        if isinstance(expected, int) and isinstance(got, int):
+            self.assertEqual(expected, got, f"{path}")
+            return
+        if isinstance(expected, str) or isinstance(got, str):
+            self.assertEqual(expected, got, f"{path}")
+            return
+        self.assertAlmostEqual(float(expected), float(got), delta=self.ABS,
+                               msg=f"{path}: {expected!r} vs {got!r}")
+
+    def python_summary(self, tracer):
+        patterns = [l.astype(np.int32) - a.astype(np.int32)
+                    for l, a in zip(self.lit, self.ambient)]
+        summary = self.scene.summarize_patterns(
+            patterns, list(self.lit), self.width, self.height,
+            meta={}, tracer=tracer)
+        summary.update({
+            "width": self.width,
+            "height": self.height,
+            "recording": str(self.CAPTURE),
+            "illumination": self.illumination,
+        })
+        return summary
+
+    def both_ways(self, tracer, distance_mm):
+        """Run both implementations over the same periods and compare
+        the reconstructions whole."""
+        summary = self.python_summary(tracer)
+        expected = self.depth.reconstruct(summary, self.calibration,
+                                          distance_mm=distance_mm)
+        # A sane scene on a sane calibration reconstructs; asserting
+        # that first stops the parity from passing on two refusals.
+        self.assertEqual(expected["status"], "reconstructed",
+                         str(expected["problems"]))
+        self.assertEqual(expected["matching"]["matched"],
+                         expected["matching"]["fitted"])
+        got = self.engine.pika_reconstruct(
+            list(self.lit), list(self.ambient), str(self.CALIBRATION),
+            tracer=tracer,
+            distance_mm=distance_mm,
+            source=str(self.CAPTURE),
+            settings_signature=self.scene._settings_signature(summary))
+        self.compare(expected, got)
+        return expected
+
+    def test_band_points_survive_the_port(self):
+        expected = self.both_ways("lines", 250.0)
+        # Bench ground truth, from the m4 sweep: seven lines matched
+        # by position, 1578 points and one refusal (a row past the
+        # fitted support). The parity could pass on two
+        # implementations that both lost points; these numbers say it
+        # kept what the bench measured.
+        self.assertEqual(len(expected["points"]), 1578)
+        self.assertEqual(len(expected["rejected"]), 1)
+
+    def test_the_anchor_walk_survives_the_port_without_a_tape(self):
+        """No distance: the assignment runs the order-and-offset walk
+        instead of the dynamic program, and the same points come out."""
+        expected = self.both_ways("lines", None)
+        self.assertEqual(len(expected["points"]), 1578)
+
+    def test_curve_tracks_survive_the_port(self):
+        self.both_ways("curves", 250.0)
+
+    def test_curve_tracks_survive_the_walk_without_a_tape(self):
+        self.both_ways("curves", None)
+
+    def test_an_axis_mismatch_refuses_with_the_same_words(self):
+        """The whole-scene refusals are the part an operator reads;
+        the strings have to come out of the engine character for
+        character, or the live view has to maintain two dictionaries
+        of what a refusal means."""
+        calibration = dict(self.calibration)
+        calibration["axis"] = "horizontal"
+        summary = self.python_summary("lines")
+        expected = self.depth.reconstruct(summary, calibration,
+                                          distance_mm=250.0)
+        self.assertEqual(expected["status"], "refused")
+        got = self.engine.pika_reconstruct(
+            list(self.lit), list(self.ambient), calibration,
+            tracer="lines", distance_mm=250.0, source=str(self.CAPTURE),
+            settings_signature=self.scene._settings_signature(summary))
+        self.compare(expected, got)
+        self.assertIn("along and across are each other", got["problems"][0])
+
+    def test_a_calibration_with_no_lines_says_it_is_not_fitted(self):
+        calibration = dict(self.calibration)
+        calibration["lines"] = []
+        summary = self.python_summary("lines")
+        expected = self.depth.reconstruct(summary, calibration,
+                                          distance_mm=250.0)
+        self.assertEqual(expected["status"], "not-fitted")
+        got = self.engine.pika_reconstruct(
+            list(self.lit), list(self.ambient), calibration,
+            tracer="lines", distance_mm=250.0, source=str(self.CAPTURE),
+            settings_signature=self.scene._settings_signature(summary))
+        self.compare(expected, got)

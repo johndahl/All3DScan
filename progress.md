@@ -3668,3 +3668,89 @@ plus calibration JSON to points, with the decode currently living in
 Python — has to be ported before there is a whole to switch. Nothing
 in `pika_depth.py` or the GUI changed; the Python chain is still what
 runs, and now provably agrees with an engine path that doesn't.
+
+## 2026-12-03 — Reconstruct phase whole: `pika_reconstruct` (the phase entry point is complete)
+
+The second half of the reconstruct phase moved the same day as the
+first, completing what step 7 will switch in one step: the engine now
+has one call that takes raw periods and a calibration and returns the
+cloud, with no Python stage in between (CLAUDE.md, 2026-12-03).
+
+**What landed.** `engine_rust/src/pika_reconstruct.rs`: calibration
+parsing (the JSON `load_calibration` reads, with its no-`lines`
+refusal), the polynomial shape/predict/`depth_at` with its four
+rejection reasons, `supported_range` widened by `RANGE_SLACK`, the
+settings gate that compares only what both sides report, the
+order-preserving dynamic program when a tape distance is given, the
+order-and-offset anchor walk when it is not, the rank fallback that
+fires only when the scene's rank set is exactly the calibration's,
+`to_xyz` with the axis handled, and every whole-scene refusal text
+portated verbatim — an operator reads those. The pyo3 binding
+`pika_reconstruct(lit, ambient, calibration, ...)` runs `pika_summary`
+internally first, so the phase is one crossing; `calibration` is a
+path or the parsed dict, and the parse lives in the engine either way.
+
+**Fidelity details the prototype only reveals when ported:**
+
+- The anchor walk returns its pairs in **sorted-by-across order**, not
+  track order, and the point loop iterates those pairs. A port that
+  zipped assignment with tracks pairs the Nth traced line with the
+  Nth fit — for a shifted scene that is a wall of wrong points, the
+  exact failure the decode exists to prevent. Caught while writing;
+  the Rust pairs carry track indices.
+- A DP failure is **not** retried with the anchor walk, and a partial
+  anchor assignment is discarded, not kept — the whole-scene refuse is
+  decided before any point exists.
+- `matching['by_position']` reports what the **matcher** achieved,
+  before the rank fallback replaced a partial answer.
+- The anchor walk's median implied distance must sit inside the
+  supported range, or that whole anchor is rejected: this is what
+  turns a uniform one-rank shift from plausible into refused.
+
+**Known divergences, both unreachable on real files, recorded:** a
+calibration with no `sources` makes the prototype raise unpacking
+`None`; the engine refuses through the matching path instead. Two
+representatives with equal across and along make the prototype compare
+dicts and TypeError; Rust keeps insertion order. No calibration or
+scene on disk has either shape.
+
+**The gate.** `ReconstructRustParityTests` (6) on the real
+`captures/m4/flat-250mm` and `depth_calibration.json`: band and curves,
+with and without the 250 mm tape — both whole outputs compared key for
+key, integers and strings exact, millimetres within 1e-6 (nine orders
+under the bench; the summarize gate already pins px to 1e-9, and depth
+amplifies px by ~20). **1578 points, 1 refusal (`row-untraced`), 7/7
+lines matched by position, identical between prototype and engine in
+all four combinations** — including `x_mm/y_mm/z_mm`,
+`within_row_support` and `distance_error_mm`. Two refusal tests compare
+the problems lists character for character: an axis-mismatched
+calibration and a calibration with no lines. The 1578/1 is today's
+fresh summarize; the older 1568/2 in the notes came from a stored
+`scene.json` written by an earlier summarize, and the fresh numbers
+are what both implementations reproduce now.
+
+**Rust unit tests** (5): each `depth_at` refusal names its kind; the
+DP puts a two-line scene onto `line-1`/`line-2` despite ranks 0/1; the
+anchor walk refuses the one-rank shift whose implied distance is out
+of range; settings agree only on the shared read-back subset; and at
+reconstruct level, a shifted rank is overruled by position where the
+fit supports it, and unreadable settings refuse the whole scene with
+the same first words.
+
+**Measured** (m4, 16 observations, best of 3): the Python decode and
+triangulation alone cost **2.9 ms** — triangulation stays where it is,
+and 11a's "probably not worth a GPU dispatch" is now confirmed rather
+than guessed. Whole phase through the engine: **306 ms** band
+(vs Python summarize+decode 523 ms), **349 ms** curves (vs 1910 ms).
+
+**Tests.** Rust `cargo test --release`: 180 passed, 2 ignored (+5).
+Python `tests/test_python_tools.py`: 425 OK (skipped=2, +6 parity).
+ctest 2/2. GUI 293, 0 failed, 15 skipped.
+
+**What this does and does not do for step 7.** The engine side of the
+switch is now complete: both halves exist behind two entry points and
+each is parity-gated whole. The switch itself is still one step, still
+gated on step 5's known-shape captures, still not taken. `pika_depth.py`
+and the GUI are unchanged — the Python chain still runs in production,
+and now provably agrees with an engine path that could replace all of
+it.

@@ -1,0 +1,1165 @@
+//! The reconstruction phase, whole: a scene summary plus a calibration,
+//! and the 3-D points that fall out - or a refusal that says why there
+//! are none.
+//!
+//! This is the second half of the phase `pika_summarize` opens (plan
+//! step 7): periods in, summary out, points out, all inside the engine.
+//! `tools/pika_depth.py`'s `reconstruct` is the prototype that settled
+//! what each refusal means on the bench, and this module reproduces it
+//! including the refusal texts, because those strings are what an
+//! operator reads and what the tests compare.
+//!
+//! The decisions, as the bench taught them:
+//!
+//! - A whole scene is refused rather than a point at a time. A
+//!   different line axis means `along` and `across` are each other;
+//!   different device settings mean the two runs are not one
+//!   experiment.
+//! - A traced identity is the line's rank across the frame, which
+//!   names one physical line only while the same set of lines is
+//!   visible. A curved or partly-occluded target drops lines and
+//!   shifts every later rank, and a shifted rank inverted through the
+//!   wrong fit is a wall of wrong points, not a missing one. So the
+//!   assignment is by position: with a tape distance, an
+//!   order-preserving dynamic program over each line's predicted
+//!   position; without one, the lines still keep their order and share
+//!   one parallax offset (B/d), and a shifted assignment that implies
+//!   a distance outside the supported range is not accepted.
+//! - The tracer's own ranks are used only when the scene's set of
+//!   ranks is exactly the calibration's - the one case where a rank
+//!   names a physical line without decoding - and never as a blanket
+//!   fallback.
+use crate::pika_summary::SceneSummary;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// How far a traced line may sit from the calibration line it is
+/// matched to before it is more likely that line's neighbour. Half the
+/// narrowest gap: past the midpoint between two lines, the neighbour
+/// explains the position better.
+pub const MATCH_TOLERANCE_FRACTION: f64 = 0.5;
+
+/// The fitted distances, widened. Widening rather than using the exact
+/// endpoints is because the endpoints are where the samples are, not
+/// where the fit stops being the same curve.
+pub const RANGE_SLACK: f64 = 1.2;
+
+/// One fitted line, as the calibration JSON carries it.
+#[derive(Clone, Debug)]
+pub struct LineFit {
+    pub identity: String,
+    /// The number in `line-N`, for ordering; `None` if it is not one.
+    pub identity_index: Option<i64>,
+    /// [asymptote, parallax, shape terms...]: across = c1/d + shape(t).
+    pub coefficients: Vec<f64>,
+    pub along_centre: f64,
+    pub along_scale: f64,
+    pub along_min: f64,
+    pub along_max: f64,
+    /// The rows the shape term was measured over, when the calibration
+    /// says. A summary built by an older tool may not carry it.
+    pub along_support: Option<(f64, f64)>,
+}
+
+/// Where one line sits at `along` for a target at infinite distance.
+pub fn shape_at(fit: &LineFit, along: f64) -> f64 {
+    let t = (along - fit.along_centre) / fit.along_scale;
+    let mut total = *fit.coefficients.first().unwrap_or(&0.0);
+    for (power, coefficient) in fit.coefficients.iter().skip(2).enumerate() {
+        total += coefficient * t.powi((power + 1) as i32);
+    }
+    total
+}
+
+/// Where the line is expected at `distance`, at `along`.
+pub fn predict_across(fit: &LineFit, distance: f64, along: f64) -> f64 {
+    fit.coefficients.get(1).copied().unwrap_or(0.0) / distance + shape_at(fit, along)
+}
+
+/// The distance one traced position inverts to, or the reason it does
+/// not. The reasons are the gaps in the output, and each is a statement
+/// about the data: `row-untraced` is the shape term asked outside the
+/// rows it was measured over, `at-asymptote` and `behind-asymptote` are
+/// a position no laser plane could produce, and `out-of-range` is a
+/// depth the calibration was never fitted near.
+pub fn depth_at(
+    fit: &LineFit,
+    along: f64,
+    across: f64,
+    range_mm: Option<(f64, f64)>,
+) -> Result<f64, String> {
+    if along < fit.along_min || along > fit.along_max {
+        return Err("row-untraced".to_string());
+    }
+    let denominator = across - shape_at(fit, along);
+    if denominator.abs() < 1e-9 {
+        return Err("at-asymptote".to_string());
+    }
+    let depth = fit.coefficients.get(1).copied().unwrap_or(0.0) / denominator;
+    if !depth.is_finite() || depth <= 0.0 {
+        return Err("behind-asymptote".to_string());
+    }
+    if let Some((low, high)) = range_mm {
+        if depth < low || depth > high {
+            return Err("out-of-range".to_string());
+        }
+    }
+    Ok(depth)
+}
+
+/// The pinhole parameters the XYZ is computed through, as the
+/// calibration carries them.
+#[derive(Clone, Debug)]
+pub struct Intrinsics {
+    pub fx: f64,
+    pub fy: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// A calibration as the JSON file carries it. `load` refuses the same
+/// thing `load_calibration` refuses: a file with no `lines` is the
+/// record of a run that refused, not a calibration.
+#[derive(Clone, Debug)]
+pub struct Calibration {
+    pub axis: Option<String>,
+    pub settings_signature: Option<String>,
+    pub lines: Vec<LineFit>,
+    pub intrinsics: Option<Intrinsics>,
+    /// The distances the fit was sampled at, deduplicated and sorted.
+    pub distances: Vec<f64>,
+}
+
+fn json_string(value: Option<&Value>) -> Option<String> {
+    value.and_then(|v| v.as_str()).map(|s| s.to_string())
+}
+
+fn json_finite_array(value: &Value, key: &str) -> Option<Vec<f64>> {
+    value
+        .get(key)?
+        .as_array()
+        .map(|items| items.iter().filter_map(|i| i.as_f64()).collect())
+}
+
+impl Calibration {
+    pub fn from_json(text: &str) -> Result<Calibration, String> {
+        let document: Value = serde_json::from_str(text)
+            .map_err(|error| format!("the calibration is not valid JSON: {error}"))?;
+        Self::from_value(&document)
+    }
+
+    pub fn from_value(document: &Value) -> Result<Calibration, String> {
+        let lines_value = match document.get("lines") {
+            None => {
+                return Err("not a depth calibration written by pika_depth.py \
+                           (no \"lines\" in it)"
+                    .to_string())
+            }
+            Some(lines) => lines,
+        };
+        let mut lines = Vec::new();
+        for line in lines_value.as_array().unwrap_or(&Vec::new()) {
+            let identity = json_string(line.get("identity")).unwrap_or_default();
+            let coefficients = json_finite_array(line, "coefficients").unwrap_or_default();
+            let support = line
+                .get("along_support")
+                .and_then(Value::as_array)
+                .and_then(|pair| {
+                    if pair.len() == 2 {
+                        Some((pair[0].as_f64()?, pair[1].as_f64()?))
+                    } else {
+                        None
+                    }
+                });
+            lines.push(LineFit {
+                identity_index: identity_index(&identity),
+                identity,
+                coefficients,
+                along_centre: line.get("along_centre").and_then(Value::as_f64).unwrap_or(0.0),
+                along_scale: line.get("along_scale").and_then(Value::as_f64).unwrap_or(1.0),
+                along_min: line.get("along_min").and_then(Value::as_f64).unwrap_or(f64::NEG_INFINITY),
+                along_max: line.get("along_max").and_then(Value::as_f64).unwrap_or(f64::INFINITY),
+                along_support: support,
+            });
+        }
+        let intrinsics = document.get("intrinsics").and_then(|i| {
+            Some(Intrinsics {
+                fx: i.get("fx")?.as_f64()?,
+                fy: i.get("fy")?.as_f64()?,
+                cx: i.get("cx")?.as_f64()?,
+                cy: i.get("cy")?.as_f64()?,
+                width: i.get("width")?.as_f64()?,
+                height: i.get("height")?.as_f64()?,
+            })
+        });
+        let mut distances: Vec<f64> = document
+            .get("sources")
+            .and_then(Value::as_array)
+            .map(|sources| {
+                sources
+                    .iter()
+                    .filter_map(|source| source.get("distance_mm").and_then(Value::as_f64))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Python's `sorted({set})`: deduplicated by value, sorted.
+        distances.sort_by(|a, b| a.total_cmp(b));
+        distances.dedup_by(|a, b| a.to_bits() == b.to_bits());
+        Ok(Calibration {
+            axis: json_string(document.get("axis")),
+            settings_signature: json_string(document.get("settings_signature")),
+            lines,
+            intrinsics,
+            distances,
+        })
+    }
+
+    /// The distances this calibration will answer for, in millimetres.
+    pub fn supported_range(&self) -> Option<(f64, f64)> {
+        if self.distances.is_empty() {
+            return None;
+        }
+        let low = self.distances[0];
+        let high = *self.distances.last().unwrap();
+        if high <= low {
+            return None;
+        }
+        let pad = (high - low) * (RANGE_SLACK - 1.0);
+        Some((1.0f64.max(low - pad), high + pad))
+    }
+}
+
+/// The number in a `line-N` identity, or None if it is not one.
+pub fn identity_index(identity: &str) -> Option<i64> {
+    identity.rsplit('-').next()?.parse().ok()
+}
+
+/// Python's `_usable_distance`: the distance a tape measure could
+/// have said. Zero divides the fit by nothing, and a negative or a
+/// nan turns the slope's sign over; distances are typed by hand, so
+/// all three are reachable from a command line.
+pub fn usable_distance(distance: f64) -> Option<f64> {
+    if distance.is_finite() && distance > 0.0 {
+        Some(distance)
+    } else {
+        None
+    }
+}
+
+/// Do a scene's settings agree with a calibration's, on what both
+/// report? A live read-back carries only the properties this session
+/// probed, a strict subset of a recorded dump, so the two agree when
+/// the preset is the same and every property both report carries the
+/// same value. A property only one side reports is not a settings
+/// change, it is a property the other never looked at. But one side
+/// reporting properties and the other none at all leaves nothing in
+/// common to confirm the same experiment - that is not a match.
+pub fn settings_match(scene: Option<&str>, calibration: Option<&str>) -> bool {
+    let (scene, calibration) = match (scene, calibration) {
+        (None, None) => return true,
+        (None, _) | (_, None) => return false,
+        (Some(a), Some(b)) => (a, b),
+    };
+    let (Ok(scene), Ok(calibration)) = (
+        serde_json::from_str::<Value>(scene),
+        serde_json::from_str::<Value>(calibration),
+    ) else {
+        // Python's fallback for anything that is not JSON: compare raw.
+        return scene == calibration;
+    };
+    if scene.get("preset") != calibration.get("preset") {
+        return false;
+    }
+    let empty = serde_json::Map::new();
+    let scene_read = scene.get("as_read_back").and_then(Value::as_object).unwrap_or(&empty);
+    let calibration_read = calibration
+        .get("as_read_back")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let shared: Vec<&str> = scene_read
+        .keys()
+        .map(String::as_str)
+        .filter(|key| calibration_read.contains_key(*key))
+        .collect();
+    if shared.is_empty() {
+        return scene_read.is_empty() && calibration_read.is_empty();
+    }
+    shared
+        .iter()
+        .all(|key| scene_read.get(*key) == calibration_read.get(*key))
+}
+
+/// A traced line as the reconstruction sees it: its rank, its refined
+/// positions, and the middle the tracer carries for matching.
+#[derive(Clone, Debug)]
+pub struct TrackedLine {
+    pub id: usize,
+    /// The refined per-row positions, (along, across) - the prototype's
+    /// `rows`, which for the curve tracer are its points.
+    pub rows: Vec<(f64, f64)>,
+    pub mid: f64,
+    pub mid_along: f64,
+}
+
+fn tracked_lines(summary: &SceneSummary) -> Vec<TrackedLine> {
+    use crate::pika_summary::SummaryTrack;
+    summary
+        .tracks
+        .iter()
+        .map(|(track, _repeat)| match track {
+            SummaryTrack::Band(band) => TrackedLine {
+                id: band.id,
+                rows: band.rows.clone(),
+                mid: band.mid,
+                mid_along: band.mid_along,
+            },
+            SummaryTrack::Curve(curve) => TrackedLine {
+                id: curve.id,
+                rows: curve.points.clone(),
+                mid: curve.mid,
+                mid_along: curve.mid_along,
+            },
+        })
+        .collect()
+}
+
+/// One (along, across) point standing for a traced line in matching.
+/// The tracer carries a `mid` and a `mid_along` for exactly this; a
+/// track without usable ones is read from the middle of its rows.
+fn track_representative(track: &TrackedLine) -> Option<(f64, f64)> {
+    if track.mid_along.is_finite() && track.mid.is_finite() {
+        return Some((track.mid_along, track.mid));
+    }
+    if let Some(&(along, across)) = track.rows.get(track.rows.len() / 2) {
+        if along.is_finite() && across.is_finite() {
+            return Some((along, across));
+        }
+    }
+    None
+}
+
+/// The narrowest gap between neighbouring lines' asymptotes, over the
+/// rows every line was fitted across. Half of it is how far a traced
+/// line may sit from the calibration line it is matched to before it
+/// is more likely that line's neighbour: the lines are evenly spaced,
+/// so a match further than half the gap has crossed the midpoint
+/// between two lines.
+pub fn min_line_spacing(lines: &[LineFit]) -> Option<f64> {
+    if lines.len() < 2 {
+        return None;
+    }
+    let supports: Vec<(f64, f64)> = lines
+        .iter()
+        .filter_map(|line| line.along_support)
+        .collect();
+    if supports.is_empty() {
+        return None;
+    }
+    let low = supports.iter().map(|s| s.0).fold(f64::NEG_INFINITY, f64::max);
+    let high = supports.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+    if !(high > low) {
+        return None;
+    }
+    let mut narrowest: Option<f64> = None;
+    let steps = 40;
+    for step in 0..=steps {
+        let along = low + (high - low) * step as f64 / steps as f64;
+        let mut positions: Vec<f64> = lines.iter().map(|line| shape_at(line, along)).collect();
+        positions.sort_by(|a, b| a.total_cmp(b));
+        for pair in positions.windows(2) {
+            let gap = pair[1] - pair[0];
+            if narrowest.map_or(true, |n| gap < n) {
+                narrowest = Some(gap);
+            }
+        }
+    }
+    narrowest
+}
+
+/// The calibration lines in the order both the DP and the anchor walk
+/// want: by numeric identity, ties by string.
+fn ordered_lines(lines: &[LineFit]) -> Vec<&LineFit> {
+    let mut ordered: Vec<&LineFit> = lines.iter().collect();
+    ordered.sort_by(|a, b| {
+        (a.identity_index.unwrap_or(0), &a.identity)
+            .cmp(&(b.identity_index.unwrap_or(0), &b.identity))
+    });
+    ordered
+}
+
+/// Assign each traced line to a calibration line when the distance is
+/// known: a small dynamic program, not a search over anchors. Every
+/// calibration line has a predicted position at the taped distance,
+/// and the traced lines keep their left-to-right order; the DP walks
+/// them in that order and either skips a calibration line (it was not
+/// visible) or matches the next traced line to it, paying the column
+/// residual. A match outside the tolerance is not allowed at all, so
+/// a line that moved up a rank cannot be quietly matched to the wrong
+/// physical line.
+///
+/// Returns the assignment when every traced line can be placed, or
+/// None when one cannot. None is not a reason to trust the rank; it
+/// means the geometry does not support a position assignment.
+fn assign_tracks_to_lines(
+    tracks: &[TrackedLine],
+    ordered: &[&LineFit],
+    distance: f64,
+    tolerance: f64,
+) -> Option<Vec<(usize, Option<String>)>> {
+    struct Representative {
+        across: f64,
+        along: f64,
+        index: usize,
+    }
+    let mut representatives = Vec::new();
+    for (index, track) in tracks.iter().enumerate() {
+        if track.rows.is_empty() {
+            continue;
+        }
+        if let Some((along, across)) = track_representative(track) {
+            representatives.push(Representative { across, along, index });
+        }
+    }
+    if representatives.is_empty() || representatives.len() > ordered.len() {
+        return None;
+    }
+    representatives.sort_by(|a, b| a.across.total_cmp(&b.across));
+    let count = representatives.len();
+    let slots = ordered.len();
+    let inf = f64::INFINITY;
+    let mut cost = vec![vec![inf; slots + 1]; count + 1];
+    // parent[row][slot] = (previous row, previous slot, matched line
+    // index or None). The slot-0 row is unreachable by construction;
+    // Python leaves those parents None, and a backtrack that reaches
+    // one fails the same way.
+    let mut parent: Vec<Vec<Option<(usize, usize, Option<usize>)>>> =
+        vec![vec![None; slots + 1]; count + 1];
+    for slot in 0..=slots {
+        cost[0][slot] = 0.0;
+        if slot > 0 {
+            parent[0][slot] = Some((0, slot - 1, None));
+        }
+    }
+    for row in 1..=count {
+        let representative = &representatives[row - 1];
+        for slot in 1..=slots {
+            let mut best = cost[row][slot - 1];
+            let mut choice = Some((row, slot - 1, None));
+            let predicted = predict_across(ordered[slot - 1], distance, representative.along);
+            let residual = (representative.across - predicted).abs();
+            if residual <= tolerance && cost[row - 1][slot - 1] + residual < best {
+                best = cost[row - 1][slot - 1] + residual;
+                choice = Some((row - 1, slot - 1, Some(slot - 1)));
+            }
+            cost[row][slot] = best;
+            parent[row][slot] = choice;
+        }
+    }
+    if !cost[count][slots].is_finite() {
+        return None;
+    }
+    let mut matched: BTreeMap<usize, String> = BTreeMap::new();
+    let mut row = count;
+    let mut slot = slots;
+    while row > 0 {
+        let Some((previous_row, previous_slot, line_index)) = parent[row][slot] else {
+            return None;
+        };
+        if let Some(line_index) = line_index {
+            matched.insert(representatives[row - 1].index, ordered[line_index].identity.clone());
+        }
+        row = previous_row;
+        slot = previous_slot;
+    }
+    if matched.len() != tracks.len() {
+        return None;
+    }
+    // Python returns the pairs in the caller's track order here.
+    Some(
+        (0..tracks.len())
+            .map(|index| (index, matched.get(&index).cloned()))
+            .collect(),
+    )
+}
+
+/// Assign each traced line to a calibration line by position, not by
+/// rank. When no distance is known the lines still keep their order
+/// and share one parallax offset (B/d), so an order-preserving walk
+/// with one global offset recovers the assignment; the offset is what
+/// disambiguates a uniform one-line shift, because a shifted
+/// assignment implies a depth outside the supported range.
+///
+/// Returns the assignment (some identities may be None) when a
+/// position assignment exists at all, or None when none does.
+pub fn match_tracks_to_lines(
+    tracks: &[TrackedLine],
+    lines: &[LineFit],
+    range_mm: (f64, f64),
+    distance_mm: Option<f64>,
+) -> Option<Vec<(usize, Option<String>)>> {
+    let ordered = ordered_lines(lines);
+    let mut representatives = Vec::new();
+    for (index, track) in tracks.iter().enumerate() {
+        if track.rows.is_empty() {
+            continue;
+        }
+        if let Some((along, across)) = track_representative(track) {
+            representatives.push((across, along, index));
+        }
+    }
+    if ordered.len() < 2 || representatives.is_empty() {
+        return None;
+    }
+    let narrowest = min_line_spacing(lines)?;
+    if narrowest == 0.0 {
+        return None;
+    }
+    let tolerance = narrowest * MATCH_TOLERANCE_FRACTION;
+    if let Some(distance) = distance_mm.and_then(|d| usable_distance(d)) {
+        // Python returns the DP's answer whether or not it succeeded:
+        // a known distance is a stronger claim than the anchor walk,
+        // and a DP failure is not retried with a weaker method.
+        return assign_tracks_to_lines(tracks, &ordered, distance, tolerance);
+    }
+    representatives.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut best: Option<(usize, f64, Vec<(usize, Option<String>)>)> = None;
+    for anchor in 0..ordered.len() {
+        let (first_across, first_along, _index) = representatives[0];
+        let offset = first_across - shape_at(ordered[anchor], first_along);
+        if !offset.is_finite() || offset == 0.0 {
+            continue;
+        }
+        // Python's pairs list keeps the sorted-by-across order here,
+        // not the caller's track order, and the point loop below
+        // iterates pairs, not tracks. A caller that zipped pairs with
+        // tracks would pair the wrong line with the wrong fit.
+        let mut index = anchor;
+        let mut assignment: Vec<(usize, Option<String>)> = Vec::new();
+        let mut residual = 0.0;
+        let mut implied: Vec<f64> = Vec::new();
+        for &(across, along, track_index) in &representatives {
+            while index < ordered.len()
+                && shape_at(ordered[index], along) + offset < across - tolerance
+            {
+                index += 1;
+            }
+            if index < ordered.len()
+                && (shape_at(ordered[index], along) + offset - across).abs() <= tolerance
+            {
+                residual += (shape_at(ordered[index], along) + offset - across).abs();
+                implied.push(
+                    ordered[index].coefficients.get(1).copied().unwrap_or(0.0) / offset,
+                );
+                assignment.push((track_index, Some(ordered[index].identity.clone())));
+                index += 1;
+            } else {
+                assignment.push((track_index, None));
+            }
+        }
+        if implied.is_empty() {
+            continue;
+        }
+        implied.sort_by(|a, b| a.total_cmp(b));
+        let median = implied[implied.len() / 2];
+        if !(range_mm.0 <= median && median <= range_mm.1) {
+            continue;
+        }
+        let matched = assignment.iter().filter(|(_i, id)| id.is_some()).count();
+        let candidate = (matched, -residual, assignment);
+        let take = match &best {
+            None => true,
+            Some(previous) => (candidate.0, candidate.1) > (previous.0, previous.1),
+        };
+        if take {
+            best = Some((candidate.0, candidate.1, candidate.2));
+        }
+    }
+    let (_matched, _residual, assignment) = best?;
+    Some(assignment)
+}
+
+/// One reconstructed position, in the form the depth fit and the
+/// tools read.
+#[derive(Clone, Debug)]
+pub struct ReconPoint {
+    pub identity: String,
+    pub along: f64,
+    pub across: f64,
+    pub row: f64,
+    pub column: f64,
+    pub depth_mm: f64,
+    pub within_row_support: bool,
+    pub source: String,
+    pub xyz: Option<(f64, f64, f64)>,
+    pub distance_error_mm: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Rejection {
+    pub identity: Option<String>,
+    pub along: f64,
+    pub across: f64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Matching {
+    pub traced: usize,
+    pub fitted: usize,
+    pub matched: usize,
+    pub by_position: bool,
+}
+
+/// The reconstruction of one scene. `status` is `not-fitted`,
+/// `refused`, `no-points` or `reconstructed`; `matching` is present
+/// except on the two refusal paths, as in the prototype.
+#[derive(Clone, Debug)]
+pub struct Reconstruction {
+    pub status: String,
+    pub points: Vec<ReconPoint>,
+    pub rejected: Vec<Rejection>,
+    pub counts: BTreeMap<String, usize>,
+    pub problems: Vec<String>,
+    pub matching: Option<Matching>,
+    /// Whether the tape distance was given at all - the difference
+    /// between `distance_error_mm` meaning "not measured" and meaning
+    /// "measured and exact".
+    pub distance_given: bool,
+}
+
+/// A reconstructed position, in millimetres in the depth camera's
+/// frame. The axis matters and is not cosmetic: `along` is a row for
+/// lines running top to bottom and a column for lines running left to
+/// right, and swapping fx/fy and cx/cy against it puts a horizontal
+/// scale on the vertical axis.
+pub fn to_xyz(intrinsics: &Intrinsics, axis: &str, along: f64, across: f64, depth: f64) -> (f64, f64, f64) {
+    let (row, column) = if axis == "vertical" { (along, across) } else { (across, along) };
+    (
+        (column - intrinsics.cx) * depth / intrinsics.fx,
+        (row - intrinsics.cy) * depth / intrinsics.fy,
+        depth,
+    )
+}
+
+/// Python's `{:.6g}`: six significant digits, switching to exponent
+/// notation outside the range where the decimal point stays near the
+/// number. The only place this reaches a user is a calibration whose
+/// focal length is not a number, but that message gets compared in
+/// tests, so it is worth getting right.
+fn format_g(value: f64) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let exponent = value.abs().log10().floor();
+    if exponent >= -4.0 && exponent < 6.0 {
+        let decimals = (5 - exponent as i64).max(0) as usize;
+        let mut text = format!("{value:.*}", decimals);
+        if text.contains('.') {
+            while text.ends_with('0') {
+                text.pop();
+            }
+            if text.ends_with('.') {
+                text.pop();
+            }
+        }
+        text
+    } else {
+        let expanded = format!("{value:e}");
+        let (mantissa, exponent_text) = expanded.split_once('e').unwrap();
+        let mut mantissa = mantissa.to_string();
+        if mantissa.contains('.') {
+            while mantissa.ends_with('0') {
+                mantissa.pop();
+            }
+            if mantissa.ends_with('.') {
+                mantissa.pop();
+            }
+        }
+        let exponent: i64 = exponent_text.parse().unwrap_or(0);
+        format!(
+            "{mantissa}e{}{:02}",
+            if exponent < 0 { '-' } else { '+' },
+            exponent.abs()
+        )
+    }
+}
+
+/// Why these intrinsics do not describe this frame, as a list of
+/// strings. Intrinsics for a different frame size are not the same
+/// camera: cx and cy are measured from a corner.
+pub fn check_intrinsics(intrinsics: &Intrinsics, width: usize, height: usize) -> Vec<String> {
+    let mut problems = Vec::new();
+    if (intrinsics.width as i64, intrinsics.height as i64) != (width as i64, height as i64) {
+        problems.push(format!(
+            "the intrinsics were read at {}x{} and this recording is {}x{}",
+            intrinsics.width as i64,
+            intrinsics.height as i64,
+            width,
+            height
+        ));
+    }
+    for (key, value) in [("fx", intrinsics.fx), ("fy", intrinsics.fy)] {
+        if value <= 0.0 {
+            problems.push(format!(
+                "{key} is {}, which is not a focal length",
+                format_g(value)
+            ));
+        }
+    }
+    problems
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+/// Reconstruct one summarized scene through one calibration.
+///
+/// `distance_mm` is the tape reading for this scene, when there is
+/// one. It is not used to reconstruct anything; it is what the
+/// per-point error is measured against, and it is what lets the
+/// position assignment run the dynamic program rather than the
+/// anchor walk. A scene with no tape reading still reconstructs.
+pub fn reconstruct(
+    summary: &SceneSummary,
+    calibration: &Calibration,
+    distance_mm: Option<f64>,
+    frame: Option<(usize, usize)>,
+    source: &str,
+    settings_signature: Option<&str>,
+) -> Reconstruction {
+    let refuse = |problems: Vec<String>| Reconstruction {
+        status: "refused".to_string(),
+        points: Vec::new(),
+        rejected: Vec::new(),
+        counts: BTreeMap::new(),
+        problems,
+        matching: None,
+        distance_given: distance_mm.is_some(),
+    };
+    if calibration.lines.is_empty() {
+        return Reconstruction {
+            status: "not-fitted".to_string(),
+            points: Vec::new(),
+            rejected: Vec::new(),
+            counts: BTreeMap::new(),
+            problems: vec![
+                "the calibration has no fitted line to put a position through".to_string(),
+            ],
+            matching: None,
+            distance_given: distance_mm.is_some(),
+        };
+    }
+    let axis = if summary.line_axis.is_empty() {
+        "horizontal".to_string()
+    } else {
+        summary.line_axis.clone()
+    };
+    let mut problems = Vec::new();
+    if Some(axis.as_str()) != calibration.axis.as_deref() {
+        problems.push(format!(
+            "this scene traces its lines along {axis} and the calibration was \
+             fitted on {}, so along and across are each other",
+            calibration.axis.as_deref().unwrap_or("None")
+        ));
+    }
+    if !settings_match(settings_signature, calibration.settings_signature.as_deref()) {
+        problems.push(format!(
+            "this scene was taken at different device settings than the \
+             calibration ({} against {})",
+            settings_signature.unwrap_or("unreadable"),
+            calibration.settings_signature.as_deref().unwrap_or("unreadable")
+        ));
+    }
+    let tracks = tracked_lines(summary);
+    let limits = calibration.supported_range();
+    // A calibration with no fitted distances cannot place anything; the
+    // prototype would raise trying to unpack the range. Refusing via
+    // the matching path reaches the same "no line can be trusted"
+    // problem instead of crashing, which is the better failure for a
+    // file the tools did not write.
+    let matcher = limits.and_then(|limits| {
+        match_tracks_to_lines(&tracks, &calibration.lines, limits, distance_mm)
+    });
+    // `by_position` reports what the matcher achieved, before any rank
+    // fallback replaced a partial answer; the prototype discards a
+    // partial assignment rather than keeping its successful half.
+    let matched_by_position = matcher
+        .as_ref()
+        .is_some_and(|pairs| pairs.iter().all(|(_index, identity)| identity.is_some()));
+    let mut traced_ranks: Vec<String> = tracks
+        .iter()
+        .map(|track| format!("line-{}", track.id))
+        .collect();
+    traced_ranks.sort();
+    traced_ranks.dedup();
+    let mut fitted_names: Vec<String> = calibration.lines.iter().map(|l| l.identity.clone()).collect();
+    fitted_names.sort();
+    let mut rank_used = false;
+    let pairs = if matched_by_position {
+        matcher.clone().unwrap_or_default()
+    } else if traced_ranks == fitted_names {
+        // The ranks name the fitted lines after all: replace the whole
+        // matching, in track order, exactly as the prototype does.
+        rank_used = true;
+        tracks
+            .iter()
+            .enumerate()
+            .map(|(index, track)| (index, Some(format!("line-{}", track.id))))
+            .collect()
+    } else {
+        (0..tracks.len()).map(|index| (index, None)).collect()
+    };
+    let unfitted: Vec<String> = traced_ranks
+        .iter()
+        .filter(|rank| !fitted_names.contains(rank))
+        .cloned()
+        .collect();
+    if !unfitted.is_empty() && !matched_by_position {
+        problems.push(format!(
+            "this scene traced {}, which the calibration has no fit for \
+             (it was fitted on {})",
+            unfitted.join(", "),
+            fitted_names.join(", ")
+        ));
+    } else if !tracks.is_empty() && !matched_by_position && !rank_used {
+        problems.push(format!(
+            "this scene traced {} laser line{}, but position matching could \
+             not place every one of them on the calibration ({} fitted), and \
+             its ranks ({}) are not the calibration{}, so no line can be \
+             trusted",
+            tracks.len(),
+            plural(tracks.len()),
+            calibration.lines.len(),
+            traced_ranks.join(", "),
+            if calibration.lines.len() == 1 { "" } else { "'s" }
+        ));
+    }
+    if let (Some(intrinsics), Some((width, height))) = (&calibration.intrinsics, frame) {
+        problems.extend(check_intrinsics(intrinsics, width, height));
+    }
+    if !problems.is_empty() {
+        return refuse(problems);
+    }
+    let mut points = Vec::new();
+    let mut rejected = Vec::new();
+    for (track_index, identity) in pairs.iter() {
+        let track = &tracks[*track_index];
+        let fit = calibration
+            .lines
+            .iter()
+            .find(|line| Some(&line.identity) == identity.as_ref());
+        for &(along, across) in &track.rows {
+            if !along.is_finite() || !across.is_finite() {
+                continue;
+            }
+            let Some(fit) = fit else {
+                rejected.push(Rejection {
+                    identity: identity.clone(),
+                    along,
+                    across,
+                    reason: "unknown-line".to_string(),
+                });
+                continue;
+            };
+            let depth = match depth_at(fit, along, across, limits) {
+                Ok(depth) => depth,
+                Err(reason) => {
+                    rejected.push(Rejection {
+                        identity: identity.clone(),
+                        along,
+                        across,
+                        reason,
+                    });
+                    continue;
+                }
+            };
+            let within_row_support = match fit.along_support {
+                None => true,
+                Some((low, high)) => low <= along && along <= high,
+            };
+            let point_axis = axis == "vertical";
+            let mut point = ReconPoint {
+                identity: fit.identity.clone(),
+                along,
+                across,
+                row: if point_axis { along } else { across },
+                column: if point_axis { across } else { along },
+                depth_mm: depth,
+                within_row_support,
+                source: source.to_string(),
+                xyz: None,
+                distance_error_mm: distance_mm.map(|d| depth - d),
+            };
+            if let Some(intrinsics) = &calibration.intrinsics {
+                point.xyz = Some(to_xyz(intrinsics, &axis, along, across, depth));
+            }
+            points.push(point);
+        }
+    }
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for rejection in &rejected {
+        *counts.entry(rejection.reason.clone()).or_default() += 1;
+    }
+    let matched = pairs.iter().filter(|(_index, id)| id.is_some()).count();
+    let matching = Matching {
+        traced: tracks.len(),
+        fitted: calibration.lines.len(),
+        matched,
+        by_position: matched_by_position,
+    };
+    if points.is_empty() && !rejected.is_empty() {
+        let reasons = counts
+            .iter()
+            .map(|(reason, n)| format!("{n} {reason}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let detail = if matched_by_position {
+            let (low, high) = limits.unwrap_or((0.0, 0.0));
+            format!(
+                "the traced lines were matched to the calibration by position \
+                 ({matched} of {}) matched, so this is not a rank that moved: \
+                 every position inverted outside the supported range, and the \
+                 target is outside the {}-{} mm the calibration was fitted for",
+                tracks.len(),
+                low as i64,
+                high as i64
+            )
+        } else if rank_used {
+            let (low, high) = limits.unwrap_or((0.0, 0.0));
+            format!(
+                "this scene traced the same ranks as the calibration ({} \
+                 lines), so the ranks name the fitted lines; every position \
+                 inverted outside the supported range, and the target is \
+                 outside the {}-{} mm the calibration was fitted for",
+                tracks.len(),
+                low as i64,
+                high as i64
+            )
+        } else {
+            format!(
+                "this scene traced {} laser line{} and the calibration was \
+                 fitted on {}; a line may have dropped out and shifted the \
+                 ranks, or the target is outside the range the calibration \
+                 was fitted for",
+                tracks.len(),
+                plural(tracks.len()),
+                calibration.lines.len()
+            )
+        };
+        problems.push(format!(
+            "no traced position came back inside the calibration's supported \
+             range ({reasons}); {detail}"
+        ));
+    } else if points.is_empty() {
+        problems.push(
+            "no laser line was traced in this scene, so there was nothing to \
+             put through the calibration \u{2014} is the projector on, aimed at \
+             the target, and bright enough at this exposure?"
+                .to_string(),
+        );
+    }
+    Reconstruction {
+        status: if points.is_empty() { "no-points" } else { "reconstructed" }.to_string(),
+        points,
+        rejected,
+        counts,
+        problems,
+        matching: Some(matching),
+        distance_given: distance_mm.is_some(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(identity: &str, asymptote: f64, parallax: f64, support: (f64, f64)) -> LineFit {
+        LineFit {
+            identity: identity.to_string(),
+            identity_index: identity_index(identity),
+            coefficients: vec![asymptote, parallax, 0.0],
+            along_centre: 500.0,
+            along_scale: 400.0,
+            along_min: 0.0,
+            along_max: 999.0,
+            along_support: Some(support),
+        }
+    }
+
+    fn track(id: usize, mid_along: f64, mid: f64) -> TrackedLine {
+        TrackedLine {
+            id,
+            rows: vec![(mid_along, mid), (mid_along + 10.0, mid)],
+            mid,
+            mid_along,
+        }
+    }
+
+    #[test]
+    fn depth_refusals_say_which_kind_they_are() {
+        let fit = line("line-0", 100.0, 5000.0, (50.0, 900.0));
+        assert_eq!(depth_at(&fit, 1040.0, 120.0, Some((100.0, 400.0))), Err("row-untraced".into()));
+        assert_eq!(depth_at(&fit, 400.0, 100.0, Some((100.0, 400.0))), Err("at-asymptote".into()));
+        assert_eq!(depth_at(&fit, 400.0, 90.0, Some((100.0, 400.0))), Err("behind-asymptote".into()));
+        assert_eq!(depth_at(&fit, 400.0, 110.0, Some((100.0, 400.0))), Err("out-of-range".into()));
+        assert_eq!(depth_at(&fit, 400.0, 110.0, Some((20.0, 600.0))), Ok(500.0));
+    }
+
+    #[test]
+    fn the_position_assignment_survives_a_dropped_line() {
+        // Three calibration lines at 100, 200 and 300 with the same
+        // parallax. A scene that traced only the middle and last one
+        // gets ranks 0 and 1 from the tracer - rank 0 must still join
+        // calibration line-1, not line-0.
+        let lines = vec![
+            line("line-0", 100.0, 5000.0, (0.0, 999.0)),
+            line("line-1", 200.0, 5000.0, (0.0, 999.0)),
+            line("line-2", 300.0, 5000.0, (0.0, 999.0)),
+        ];
+        let distance = 250.0;
+        let tracks = vec![
+            track(0, 500.0, 200.0 + 5000.0 / distance),
+            track(1, 500.0, 300.0 + 5000.0 / distance),
+        ];
+        let assignment =
+            match_tracks_to_lines(&tracks, &lines, (100.0, 400.0), Some(distance)).expect("dp");
+        assert_eq!(
+            assignment,
+            vec![
+                (0, Some("line-1".to_string())),
+                (1, Some("line-2".to_string()))
+            ]
+        );
+    }
+
+    #[test]
+    fn the_anchor_walk_refuses_a_shift_that_implies_an_out_of_range_depth() {
+        // No distance given: the anchor walk tries each anchor. The
+        // true assignment sits inside the supported range; matching
+        // every traced line one rank over would imply a depth well
+        // outside it and must not be taken.
+        let lines = vec![
+            line("line-0", 100.0, 5000.0, (0.0, 999.0)),
+            line("line-1", 200.0, 5000.0, (0.0, 999.0)),
+            line("line-2", 300.0, 5000.0, (0.0, 999.0)),
+        ];
+        let tracks = vec![
+            track(0, 500.0, 200.0 + 5000.0 / 250.0),
+            track(1, 500.0, 300.0 + 5000.0 / 250.0),
+        ];
+        let assignment = match_tracks_to_lines(&tracks, &lines, (200.0, 300.0), None).expect("anchors");
+        assert_eq!(
+            assignment,
+            vec![
+                (0, Some("line-1".to_string())),
+                (1, Some("line-2".to_string()))
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_agree_on_what_both_report_and_only_on_that() {
+        let full = r#"{"preset":"line-mode-0","as_read_back":{"3":1,"192":0,"2026":1000}}"#;
+        let subset = r#"{"preset":"line-mode-0","as_read_back":{"3":1}}"#;
+        let other = r#"{"preset":"speckle","as_read_back":{"3":1}}"#;
+        let silent = r#"{"preset":"line-mode-0","as_read_back":{}}"#;
+        assert!(settings_match(Some(full), Some(full)));
+        assert!(settings_match(Some(subset), Some(full)), "a live subset refused");
+        assert!(!settings_match(Some(other), Some(full)), "a different preset matched");
+        assert!(
+            !settings_match(Some(silent), Some(full)),
+            "one side reporting nothing confirms nothing"
+        );
+        assert!(!settings_match(None, Some(full)));
+        assert!(settings_match(None, None));
+    }
+
+    #[test]
+    fn a_shifted_rank_is_decoded_not_trusted_and_a_wrong_set_is_refused() {
+        // The reconstruct-level contract: position matching recovers a
+        // shifted rank; when neither position matching nor the rank
+        // set can place the lines, the whole scene is refused with a
+        // reason that says which happened.
+        let mut calibration = Calibration {
+            axis: Some("horizontal".to_string()),
+            settings_signature: None,
+            lines: vec![
+                line("line-0", 100.0, 5000.0, (0.0, 999.0)),
+                line("line-1", 200.0, 5000.0, (0.0, 999.0)),
+                line("line-2", 300.0, 5000.0, (0.0, 999.0)),
+            ],
+            intrinsics: None,
+            distances: vec![150.0, 250.0, 350.0],
+        };
+        let summary = SceneSummary {
+            min_signal: 1.0,
+            min_signal_given: false,
+            saturated_at: 250.0,
+            min_prominence: 8.0,
+            min_separation: 4,
+            pattern_mean: 0.0,
+            signal_level: None,
+            pattern_max: 0,
+            clipped_pixels: 0,
+            lit_clipped_pixels: 0,
+            shape: crate::pika_summary::Shape { blobs: 0, fields: None, note: None },
+            line_axis: "horizontal".to_string(),
+            line_axis_note: String::new(),
+            rows_with_signal: 0,
+            profile_median: 0.0,
+            profile_widest: 0.0,
+            threshold_sweep: Vec::new(),
+            lines_per_observation: Vec::new(),
+            control: crate::pika_summary::ControlNote::default(),
+            lines: Vec::new(),
+            tracks: vec![
+                (
+                    crate::pika_summary::SummaryTrack::Curve(Box::new(
+                        crate::pika_tracer::CurveTrack {
+                            points: vec![(500.0, 200.0 + 20.0), (510.0, 200.0 + 20.0)],
+                            row_step: 4,
+                            span: 0.5,
+                            width: 3.0,
+                            mid: 200.0 + 20.0,
+                            mid_along: 500.0,
+                            drift: 0.0,
+                            slope: 0.0,
+                            residual: 0.0,
+                            peak: 60.0,
+                            arc: 10.0,
+                            id: 0,
+                        },
+                    )),
+                    crate::pika_summary::Repeat { observations: 3, spread: 0.0, std: 0.0 },
+                ),
+            ],
+        };
+        // The traced line sits 20 columns off line-1's asymptote, which
+        // at 250 mm is inside tolerance; the rank (line-0) is wrong,
+        // and position matching must overrule it.
+        let got = reconstruct(&summary, &calibration, Some(250.0), Some((1280, 960)), "test", None);
+        assert_eq!(got.status, "reconstructed");
+        assert_eq!(got.points.len(), 2);
+        assert_eq!(got.points[0].identity, "line-1");
+        assert!(got.matching.as_ref().unwrap().by_position);
+
+        // Now make the scene's settings unreadable against a
+        // calibration that reports its own: the whole scene is
+        // refused, not silently reconstructed.
+        calibration.settings_signature =
+            Some(r#"{"preset":"line-mode-0","as_read_back":{"3":1}}"#.to_string());
+        let refused = reconstruct(&summary, &calibration, Some(250.0), Some((1280, 960)), "test", None);
+        assert_eq!(refused.status, "refused");
+        assert!(refused.problems[0].starts_with("this scene was taken at different"));
+    }
+}
