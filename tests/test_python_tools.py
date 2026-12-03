@@ -8104,6 +8104,38 @@ class PikaBenchLineAxisTests(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(session,
                                                     self.bench.SHEET_NAME)))
 
+    def test_unit_audit_passes_a_clean_unit(self):
+        """A clean unit has to pass the audit, not merely look like one.
+
+        `audit_unit` handed the state tool's captured stdout to
+        `read_json`, which opens files - so the parse returned None,
+        every audit read NOT CLEAN, and no bench subcommand had ever
+        passed its own audit with a live unit. Found when the first real
+        `bench03` run refused to start over a unit that `pika_state.py`,
+        run by hand a minute later, called clean - the same wrong-layer
+        failure the protocol section warns about, caught at the tool
+        boundary rather than at the device.
+        """
+        session = os.path.join(self.tmp.name, "audit")
+        os.makedirs(session)
+        args = self.bench.parse_args(["bench03", "--session", session])
+        report = {"clean": True, "lit": [], "unknown": [],
+                  "exposure": {"value": 1000},
+                  "mode": {"name": "Laser Lines Scan"}}
+        clean = self.bench.Bench(
+            args, log=lambda *utterance: None, ask=lambda prompt: "",
+            run_fn=lambda cmd, log, timeout: (0, json.dumps(report)))
+        clean.record = {"commands": [], "checks": [], "warnings": [],
+                        "notes": [], "artifacts": []}
+        self.assertTrue(self.bench.audit_unit(clean))
+        self.assertEqual(clean.record["unit_audit"]["exposure"], 1000)
+        dirty = self.bench.Bench(
+            args, log=lambda *utterance: None, ask=lambda prompt: "",
+            run_fn=lambda cmd, log, timeout:
+            (0, json.dumps(dict(report, clean=False, lit=[3]))))
+        dirty.record = dict(clean.record, commands=[])
+        self.assertFalse(self.bench.audit_unit(dirty))
+
 
 class TestPikaStereo(unittest.TestCase):
     """Tests for tools/pika_stereo.py: rectification, disparity, triangulation."""

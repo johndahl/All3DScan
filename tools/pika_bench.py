@@ -612,7 +612,13 @@ def audit_unit(bench, closing=False):
         argv += ['--expect-mode', bench.args.expect_mode]
     code, out = bench.command(argv, 'unit audit (closing)' if closing
                                else 'unit audit')
-    report = read_json(out) if out.strip().startswith('{') else None
+    # The audit report is the captured stdout of the state tool, not a file:
+    # read_json() opens paths, so handing it this text always returned None
+    # and a clean unit was reported NOT CLEAN. Parse what was captured.
+    try:
+        report = json.loads(out) if out.strip().startswith('{') else None
+    except ValueError:
+        report = None
     if report is None:
         report = {'raw': out, 'clean': False}
     summary = {
