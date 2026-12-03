@@ -277,3 +277,15 @@ failed - white tape, white card and the sensor's IR view are all grey 16;
 the gauge needs something that **absorbs** IR (black marker ink), not
 something bright. `flat-lit` + `flat-control` remain valid raw material for
 a re-score without re-capturing the span itself.
+
+## `bench03-dropout/` - the BENCH-03 line-presence matrix at 150 mm (2026-12-03)
+
+Six cells, each a lit capture plus its closed-gate control, driven by
+`tools/pika_bench.py bench03`; the session directory holds `bench.json`
+(the record: audits, answers, per-cell line counts) and
+`bench_results.md` (the rendered sheet), and `cellX-traced.png/` holds
+the traced overlay for each cell. Verdict and mechanism notes live in
+the protocol's BENCH-03 run log; the headline for anyone re-reading
+raw frames: **7/7 lines in every cell**, and a faint companion line
+30-50 px right of every bright one (visible at exposure 1000, tracked
+at exposure 2000 in `cellB-lit`).
