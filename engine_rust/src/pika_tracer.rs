@@ -905,4 +905,101 @@ mod tests {
         assert_eq!(tracks[1].id, 1);
         assert!(tracks[0].mid < tracks[1].mid);
     }
+
+    /// Milestone 11e's CPU-side measurement, kept runnable on purpose:
+    /// where the Rust tracer spends a frame's time on real bench data.
+    /// Run with
+    /// `cargo test --release --lib pika_tracer -- --ignored --nocapture`.
+    /// It skips (not fails) when the captures are not on disk - they
+    /// are bench data, not in git.
+    #[test]
+    #[ignore = "needs saved bench captures; prints stage timings"]
+    fn stage_timings_on_a_saved_m4_frame() {
+        use std::time::Instant;
+        let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../captures/m4/flat-250mm");
+        let recording = match crate::pika_replay::load_recording(&directory) {
+            Ok(recording) => recording,
+            Err(reason) => {
+                eprintln!("skipped: {reason}");
+                return;
+            }
+        };
+        let width = recording.negotiated["width"].as_u64().unwrap() as usize;
+        let height = recording.negotiated["height"].as_u64().unwrap() as usize;
+        let replayed =
+            crate::pika_replay::observations(&recording, None, true).expect("grouping");
+        let observation = replayed
+            .observations
+            .iter()
+            .find(|o| o.lit.is_some() && o.ambient.is_some())
+            .expect("no lit/ambient pair in the capture");
+        let frame = |index: usize| -> Vec<f64> {
+            let entry = &recording.entries[index];
+            let bytes = crate::pika_replay::buffer_of(&recording, entry);
+            bytes.iter().map(|value| *value as f64).collect()
+        };
+        let lit = frame(observation.lit.unwrap());
+        let ambient = frame(observation.ambient.unwrap());
+        let pattern: Vec<f64> = lit
+            .iter()
+            .zip(ambient.iter())
+            .map(|(l, a)| if l >= a { l - a } else { 0.0 })
+            .collect();
+        let image = Gray::new(height, width, pattern);
+
+        let repeat = 3;
+        for _ in 0..repeat {
+            let started = Instant::now();
+            let axis = line_axis(&image, 1.0, 1.5);
+            let axis_time = started.elapsed().as_secs_f64();
+            let work = if axis == "vertical" {
+                image.clone()
+            } else {
+                image.transposed()
+            };
+            let (g, g1, g2) = gaussian_derivatives(RIDGE_SIGMA);
+            let started = Instant::now();
+            let lxx = smooth_deriv(&work.values, work.rows, work.cols, &g, &g2);
+            let lyy = smooth_deriv(&work.values, work.rows, work.cols, &g2, &g);
+            let lxy = smooth_deriv(&work.values, work.rows, work.cols, &g1, &g1);
+            let lx = smooth_deriv(&work.values, work.rows, work.cols, &g, &g1);
+            let ly = smooth_deriv(&work.values, work.rows, work.cols, &g1, &g);
+            let convolve_time = started.elapsed().as_secs_f64();
+            let _ = (&lxx, &lyy, &lxy, &lx, &ly);
+            let floor = RIDGE_MIN_STRENGTH.max(1.0);
+            let started = Instant::now();
+            let points =
+                ridge_points(&work, floor, RIDGE_SIGMA, RIDGE_MAX_OFFSET, RIDGE_SUPPRESS_RADIUS);
+            let ridge_time = started.elapsed().as_secs_f64();
+            let ridge_count = points.len();
+            let started = Instant::now();
+            let curves = follow_curves(
+                &work,
+                1.0,
+                RIDGE_SIGMA,
+                Some(points),
+                FOLLOW_STEP,
+                FOLLOW_SEARCH,
+                FOLLOW_MAX_GAP,
+                FOLLOW_SEED_STRENGTH,
+            );
+            let follow_time = started.elapsed().as_secs_f64();
+            let started = Instant::now();
+            let (tracks, _axis) = trace_curves(&image, 1.0, None, None);
+            let total_time = started.elapsed().as_secs_f64();
+            eprintln!(
+                "axis={} ridge_pts={} curves={} tracks={} | axis {:.1} ms, conv x5 {:.1} ms, ridge {:.1} ms, follow {:.1} ms, total {:.1} ms",
+                axis,
+                ridge_count,
+                curves.len(),
+                tracks.len(),
+                axis_time * 1e3,
+                convolve_time * 1e3,
+                ridge_time * 1e3,
+                follow_time * 1e3,
+                total_time * 1e3,
+            );
+        }
+    }
 }
