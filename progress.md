@@ -3933,3 +3933,46 @@ by 5%; no measurement here can tell. Every XYZ output keeps the
 span offset, ~7 mm distance offset) are the closest this project came to an
 answer and stay open. The bench operator chose to stop rather than keep
 building gauges; that is recorded as a decision, not a deferral.
+
+## 2026-12-04 — 11c measured on real Pika data: the Fusion stage is not hot, and there is nothing to port
+
+The 11c plan (Vulkan downsample vs CPU incremental, A/B) was built on
+11a's `Fusion.add` number — 320 ms per add. That number was measured on
+the **640×480 mock** (`pika_gpu_profile.py` says so in its own note:
+"proxy: no saved Pika cloud at this size yet"): ~300k points per frame.
+A line-laser Pika frame does not produce 300k points. It produces
+~1,500 — the m4 reconstructions are 1,461–1,583 points. The mock was
+~150× the real workload, and the priority it set was an artifact.
+
+Measured instead, in Rust, on the actual captures:
+`cargo test --release --lib fusion -- --ignored --nocapture`
+(`fusion::bench::add_timings_on_saved_m4_frames` — loads each m4 scene,
+runs Rust summarize → Rust reconstruct → `Fusion::add` on the real
+clouds, six frames added three times over):
+
+- `Fusion::add`, all-in (C++ ICP, C++ model, Rust model, Rust
+  `voxel_downsample_cloud`): **1.2–3.1 ms per add**, no growth curve
+  across 18 adds (model settles at 1,267 voxels);
+- `voxel_downsample_cloud` isolated at the size the model actually
+  reached (2,534 input points): **0.13 ms median**;
+- behaviour sanity held in passing: the two 250 mm frames merge at
+  0.999–1.000 overlap / 0.61–0.65 mm rmse; 200 mm and 300 mm frames
+  refuse to merge into a 250 mm model (overlap 0), which is the gate
+  doing its job.
+
+Consequence, stated as a decision not a deferral: **11c closes as a
+measured null.** An incremental CPU downsample would optimize a 0.13 ms
+stage; a Vulkan port of it is absurd on these sizes. `Fusion::add` also
+runs once per observation period (about a second), not per 33 ms frame.
+The O(model)-per-add term is real but its constant is tiny at Pika
+point counts; it would only matter for models of order 10⁵ voxels,
+which a line-laser scan does not build.
+
+What this does *not* retire: the tracer (~50 ms/frame) and the ridge
+convolutions (~32 ms/frame) are per-frame and were measured on real
+frames. They are the GPU track's remaining candidates (11d), and the
+f32 + scratch-arena CPU work still applies first.
+
+The mock proxy stays in `pika_gpu_profile.py` — it is still the only
+way to watch the O(model) term grow — but it now points at this bench
+so nobody sets a priority from it again.

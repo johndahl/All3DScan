@@ -523,3 +523,181 @@ mod tests {
         }
     }
 }
+
+// Extended tests live in the module above; this bench rides along because
+// only it knows the m4 layout.
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use nalgebra::Vector3;
+
+    /// The scene's device-settings signature, built the way the tools
+    /// build it: preset and read-back as key-sorted JSON. The settings
+    /// guard refuses a scene whose signature does not match the
+    /// calibration's, and a bench that passes None gets refused.
+    fn scene_signature(directory: &std::path::Path) -> Option<String> {
+        let text = std::fs::read_to_string(directory.join("scene.json")).ok()?;
+        let scene: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let illumination = scene.get("illumination")?;
+        let canonical = serde_json::json!({
+            "as_read_back": illumination.get("as_read_back")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+            "preset": illumination.get("preset").cloned().unwrap_or(serde_json::Value::Null),
+        });
+        serde_json::to_string(&canonical).ok()
+    }
+
+    /// Milestone 11c's ground truth: what one `Fusion::add` costs on the
+    /// clouds the Pika actually produces, as the model grows. Everything the
+    /// mock proxy guessed came from a 640x480 synthetic frame (~300k points)
+    /// while a reconstructed Pika frame is ~1.5k; this measures the real
+    /// sizes end to end: capture -> Rust summarize -> Rust reconstruct ->
+    /// Fusion::add, per frame, with the m4 frames added three times over to
+    /// watch the growth curve. Run with
+    /// `cargo test --release --lib fusion::bench -- --ignored --nocapture`.
+    /// Skips, not fails, when the bench captures are not on disk.
+    #[test]
+    #[ignore = "needs saved bench captures; prints Fusion::add timings"]
+    fn add_timings_on_saved_m4_frames() {
+        use std::time::Instant;
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../captures/m4");
+        let text = match std::fs::read_to_string(base.join("depth_calibration.json")) {
+            Ok(text) => text,
+            Err(reason) => {
+                eprintln!("skipped: no m4 calibration: {reason}");
+                return;
+            }
+        };
+        let calibration =
+            crate::pika_reconstruct::Calibration::from_json(&text).expect("calibration json");
+        let mut frames: Vec<(&str, Cloud)> = Vec::new();
+        for name in [
+            "flat-200mm",
+            "flat-200mm-r2",
+            "flat-250mm",
+            "flat-250mm-r2",
+            "flat-300mm",
+            "flat-300mm-r2",
+        ] {
+            let directory = base.join(name);
+            let recording = match crate::pika_replay::load_recording(&directory) {
+                Ok(recording) => recording,
+                Err(reason) => {
+                    eprintln!("skipped {name}: {reason}");
+                    return;
+                }
+            };
+            let width = recording.negotiated["width"].as_u64().unwrap() as usize;
+            let height = recording.negotiated["height"].as_u64().unwrap() as usize;
+            let replayed =
+                crate::pika_replay::observations(&recording, None, true).expect("grouping");
+            let observation = replayed
+                .observations
+                .iter()
+                .find(|o| o.lit.is_some() && o.ambient.is_some())
+                .expect("no lit/ambient pair");
+            let bytes = |index: usize| -> Vec<f64> {
+                crate::pika_replay::buffer_of(&recording, &recording.entries[index])
+                    .iter()
+                    .map(|value| *value as f64)
+                    .collect()
+            };
+            let lit_values = bytes(observation.lit.unwrap());
+            let ambient_values = bytes(observation.ambient.unwrap());
+            let pattern = crate::pika_tracer::Gray::new(
+                height,
+                width,
+                lit_values
+                    .iter()
+                    .zip(ambient_values.iter())
+                    .map(|(l, a)| *l - *a)
+                    .collect(),
+            );
+            let lit = crate::pika_tracer::Gray::new(height, width, lit_values);
+            let summary = crate::pika_summary::summarize(
+                std::slice::from_ref(&pattern),
+                std::slice::from_ref(&lit),
+                width,
+                height,
+                None,
+                250.0,
+                8.0,
+                4,
+                true,
+                "lines",
+                None,
+            );
+            let reconstruction = crate::pika_reconstruct::reconstruct(
+                &summary,
+                &calibration,
+                None,
+                Some((width, height)),
+                name,
+                scene_signature(&directory).as_deref(),
+            );
+            let mut cloud = Cloud::default();
+            for (index, point) in reconstruction.points.iter().enumerate() {
+                if let Some((x, y, z)) = point.xyz {
+                    cloud.points.push(nalgebra::Point3::new(x as f32, y as f32, z as f32));
+                    let shade = (index % 251) as u8;
+                    cloud.colors.push([shade, 255 - shade, 127]);
+                    cloud.normals.push(Vector3::new(0.0, 0.0, -1.0));
+                }
+            }
+            eprintln!("{name}: {} reconstructed points", cloud.points.len());
+            frames.push((name, cloud));
+        }
+        if frames.is_empty() {
+            eprintln!("skipped: no m4 frames");
+            return;
+        }
+        let mut fusion = Fusion::new(1.0).expect("fusion");
+        println!("round add frame           in_ms   merged   model   overlap  rmse_mm");
+        for round in 0..3 {
+            for (name, frame) in &frames {
+                let started = Instant::now();
+                let fit = fusion.add(frame).expect("add");
+                let took = started.elapsed().as_secs_f64();
+                println!(
+                    "{:5} {:3} {:12} {:8.2} {:8} {:8} {:8.3} {:7.2}",
+                    round,
+                    frames.iter().position(|(n, _)| n == name).unwrap(),
+                    name,
+                    took * 1e3,
+                    fit.merged,
+                    fit.model_points,
+                    fit.overlap,
+                    fit.rmse_mm,
+                );
+            }
+        }
+        // Isolate the Rust model downsample at the size the model actually
+        // reached: that is the stage 11c proposed to port or make
+        // incremental, measured on the real point count, not the mock's.
+        let grown = fusion.model.points.clone();
+        eprintln!("model at end: {} points", grown.len());
+        let mut probe = Cloud {
+            points: grown.clone(),
+            colors: fusion.model.colors.clone(),
+            normals: fusion.model.normals.clone(),
+        };
+        probe.points.extend(grown.iter().take(1600).copied());
+        probe.colors.extend(fusion.model.colors.iter().take(1600).copied());
+        probe.normals.extend(fusion.model.normals.iter().take(1600).copied());
+        let mut timings = Vec::new();
+        for _ in 0..5 {
+            let started = Instant::now();
+            let thinned =
+                processing::voxel_downsample_cloud(&probe, 1.0).expect("downsample");
+            timings.push(started.elapsed().as_secs_f64());
+            std::hint::black_box(thinned.points.len());
+        }
+        timings.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "voxel_downsample_cloud alone on {} points: {:.2} ms median",
+            probe.points.len(),
+            timings[2] * 1e3,
+        );
+    }
+}

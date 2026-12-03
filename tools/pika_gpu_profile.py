@@ -212,6 +212,15 @@ def main(argv=None):
                  out["stages"]["rust_trace_curves_per_frame"]["seconds_per_frame_median"]))
 
         def fusion_run():
+            # MOCK ONLY. A 640x480 mock frame carries ~300k points; a
+            # reconstructed Pika line-scan frame carries ~1,500. The
+            # per-add number below belongs to a workload the Pika
+            # never produces and must not set priorities. Real-cloud
+            # numbers: engine_rust `fusion::bench::
+            # add_timings_on_saved_m4_frames` (cargo test --release
+            # --lib fusion -- --ignored): 1.2-3.1 ms per add, 0.13 ms
+            # for the downsample stage. This mock stays only to watch
+            # the O(model) term grow with an artificially dense model.
             sensor = engine.MockDepthSensor(640, 480, seed=1)
             fusion = engine.Fusion()
             added = 0
@@ -229,6 +238,7 @@ def main(argv=None):
         out["stages"]["fusion_add"] = {
             **record,
             "seconds_per_add_median": record["seconds_median"] / 8,
+            "mock_only": True,
         }
         print("%-38s %10.4f s / add"
               % ("  fusion per add", out["stages"]["fusion_add"]["seconds_per_add_median"]))

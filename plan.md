@@ -23,7 +23,7 @@ built yet.
 | 8 App workflow | not started (the window previews one recorded capture; that is all) |
 | 9 Fusion, meshing, saving, export | not started |
 | 10 Qualification, then `2bc5:0c0b` into `DRIVABLE` | not started |
-| 11 GPU compute for the Pika pipeline (Vulkan-first) | 11a and 11b done (profile in `progress.md`; compute seam exact on Turnip and llvmpipe) — 11c (Fusion TSDF) next |
+| 11 GPU compute for the Pika pipeline (Vulkan-first) | 11a, 11b done; 11c closed as a measured null (real Pika `Fusion::add` is 1.2–3.1 ms, downsample 0.13 ms — the 320 ms figure was a mock artifact, see `progress.md` 2026-12-04); next is 11d, the ridge detector, and the tracer f32 CPU work |
 
 ## Key finding (settled, keep for context)
 
@@ -205,20 +205,23 @@ assumed — 11a):
 - **triangulation** (`pika_depth`/`pika_calibration::reconstruct`) — a few
   thousand independent samples; probably *not* worth the dispatch overhead,
   measure before porting;
-- **fusion** (`FrameFusion::add`, `fusion_cpp`/`fusion.rs`) — the live-scan
-  hot path once milestone 7 runs; OpenMP today. *The 11c reality check
-  found it is ICP point-to-plane registration plus a voxel-grid
-  downsample, not TSDF, and the O(model) whole-model re-downsample
-  every add is the cost — an algorithmic problem before it is a GPU
-  one.*
+- **fusion** (`FrameFusion::add`, `fusion_cpp`/`fusion.rs`) — *measured
+  on real m4 clouds (2026-12-04, `fusion::bench::add_timings_on_saved_m4_frames`):
+  1.2–3.1 ms all-in per add, the downsample stage 0.13 ms; the 320 ms
+  that set the priority was the 640×480 mock (~150× the real point
+  count). Not a GPU candidate at Pika sizes; the O(model)-per-add term
+  stays a known constant, not a task.*
 
 Subtasks, in order — each one lands green on its own:
 
 - **11a Cost profile first.** *Done (2026-12-03): `tools/pika_gpu_profile.py`
-  on the saved m4 sweep, numbers in `progress.md`. The live hot path is
-  `Fusion.add` (320 ms per 640×480 add against a 33 ms/frame budget);
-  curve tracing is next (87–122 ms/frame — Python numpy vs the Rust
-  mirror, which is currently the slower one); triangulation (2.9 ms) is
+  on the saved m4 sweep, numbers in `progress.md`. The live hot path was
+  read as `Fusion.add` (320 ms per 640×480 mock add) — *that reading was
+  wrong: the mock carries ~150× the points a Pika frame produces, and
+  the real-cloud bench (2026-12-04) puts `Fusion::add` at 1.2–3.1 ms.*
+  Curve tracing (87–122 ms/frame — Python numpy vs the Rust
+  mirror, which is currently the slower one; 51 ms/frame after the
+  convolution fix) is the real per-frame cost; triangulation (2.9 ms) is
   confirmed not worth porting; and the summarize stage's 37.7 ms/frame is
   46 % `centroid_rows` — per-row numpy overhead, a CPU vectorization win,
   not a GPU candidate.*
@@ -232,18 +235,17 @@ Subtasks, in order — each one lands green on its own:
   the Adreno X1-85 and under llvmpipe; `ALL3DSCAN_VULKAN=0` and
   `ALL3DSCAN_VULKAN_DEVICE=gpu|cpu|any` implemented and pinned by
   tests.*
-- **11c First workload: the downsample stage of `Fusion.add`** — 11a
-  says Fusion is the live hot path by an order of magnitude, and the
-  11c reality check pins what that stage actually is: voxel-grid
-  dedup (`Registration.cpp:627`), not TSDF. Parity against
-  `FrameFusion`'s own `voxelDownsample` on saved/mock clouds, stated
-  as the code implies it: same voxel set, same winner per voxel
-  (first in input order), output order free — which is what
-  "sort (key, index), keep min index per key" gives exactly.
-  **A/B requirement from the same numbers:** a CPU incremental
-  downsample (only new points' voxels touched) may retire the
-  O(model)-per-frame term for less work than a port; it is the other
-  candidate and must be measured against the GPU one, not assumed.
+- **11c First workload: the downsample stage of `Fusion.add`** —
+  **closed as a measured null (2026-12-04), no code.** The premise was
+  11a's 320 ms, which came from the 640×480 mock; measured on the real
+  reconstructed m4 clouds (`fusion::bench::add_timings_on_saved_m4_frames`),
+  `Fusion::add` costs 1.2–3.1 ms all-in and `voxel_downsample_cloud`
+  0.13 ms at the size the model actually reaches. Neither the Vulkan
+  sort-first-wins port nor the CPU incremental downsample can win
+  anything worth winning at Pika point counts, and the stage runs once
+  per observation period, not per frame. The parity contract and the
+  incremental-downsample design from the 11c reality check are recorded
+  in `progress.md` unchanged in case a dense workload ever appears.
 - **11d Second workload: the ridge detector.** Port `pika_tracer.rs`'s
   `ridge_points` stage (convolutions + eigen + thinning — the
   GPU-fit part; `follow_curves` is sequential search and stays on CPU)
@@ -290,10 +292,12 @@ resumes, it plugs into the 11b seam and its differential test writes
 itself (bit-identical disparity vs the CPU matcher). Nothing in the
 Pika milestones waits on that.
 
-Definition of done: the Pika's hot stages (the Fusion downsample, and
-ridge detection) run on the Adreno with consumer-unit parity to the CPU
-path on saved captures, numbers on the ledger, and the backend seam
-documented so a CUDA or POP 4 backend can join without redesign.
+Definition of done: the Pika's hot stages (ridge detection, and any
+per-frame stage the bench proves hot) run on the Adreno with
+consumer-unit parity to the CPU path on saved captures, numbers on the
+ledger, and the backend seam documented so a CUDA or POP 4 backend can
+join without redesign. (The Fusion downsample has been measured out of
+that set: 0.13 ms at real point counts, see 11c.)
 
 ## Test baselines to beat
 
