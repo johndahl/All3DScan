@@ -1037,3 +1037,15 @@ window stays unassigned. Next designed test: an active NIR source
 the blob appears in all phases, and whichever cover clips it carries
 the camera. Sub-mm imager baselines, if any, need a close-object
 two-shot with sub-pixel cross-correlation - never yet measured.
+
+**Part 2 step 1 - line-mode ladder (assistant-run, same pose, 16
+buffers, exposure 1000, `captures/bench08/probe-*`):** line-mode-1 /
+-2 light a diffuse glow in the 3084 / 3340 phase ONLY; line-mode-4/-5
+light nothing; line-mode-6 whites out whole frames (255) in the 3084
+phase only; line-mode-3 failed to session; laser1/2/3 (gates 3/152/
+153) each light only the 3340 phase, diffusely. Every mode lights
+exactly one phase and leaves the other at sensor floor - one imaging
+path, exposure-multiplexed in sync with the projector. The two-
+imager reading of the slot streams is dead on measurement; phase
+assignment is mode-relative (read the tag per capture, never
+hardcode). See `progress.md` for the table.

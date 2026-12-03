@@ -330,15 +330,28 @@ is the first work item of the step.
     depth scale are still unmeasured; fan-fit remains the only working
     scale, provisional against the tape by ~7 mm. Next design, before
     any absolute-depth or two-channel claim:
-    (a) probe line-mode semantics - if `line-mode-1/2/3` lights one
-    set each, the emitter count and slot meaning follow;
+    (a) probe line-mode semantics - **run (2026-12-04, same evening):
+    no line-mode lights one 7-line set alone. line-mode-1/-2 light a
+    diffuse glow in one phase each (mode-relative), line-mode-4/-5
+    nothing, line-mode-6 a saturating whole-field flood; laser1/2/3
+    each light one phase diffusely. Every mode lights exactly one
+    phase and leaves the other at sensor floor - the slot streams are
+    exposure phases of ONE imaging path strobed with the projector,
+    and the two-imager reading of them is dead on measurement**;
     (b) a cover test scored by *what* disappears (a whole slot's scene
     -> imager window; one line-set from every frame -> projector
-    window) to map all three windows;
+    window) to map all three windows - **partly run: left=set B's
+    light, right=set A's, middle=both beams (operator half-cover: the
+    same lines die in both streams at the same positions). The
+    imager's aperture, if it has a distinct one, stays unassigned; the
+    designed test is an active NIR blob (TV-remote LED) localized by
+    cover**;
     (c) then a per-phase known-distance run for the reference plane.
-    The stereo fusion path (two-channel triangulation of arcs) is on
-    hold until a real camera baseline is established by measurement,
-    not by the store's unexamined 67.78 mm.
+    The stereo fusion path (two-channel triangulation of arcs) is
+    closed by measurement, not on hold: there is no second viewpoint
+    to fuse. The two fan phases of one view remain as a cross-check
+    channel (same surface, two pattern geometries), which is probably
+    how the vendor decodes identity.
 
 Only after milestone 5 is qualified: milestone 6 (native sensor backend) and
 onward. With increment G (step 4) closed, the gate on advertising scanning is
