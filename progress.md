@@ -3179,3 +3179,44 @@ Tests: `PikaDepthTests.test_a_sweep_whose_captures_lose_a_line_is_decoded_not_re
 (the ambiguous case still refused). Suites: **test_python_tools 397 green
 (skipped=2)**, `cargo test --release` all green (157+4+2), and the m4
 reproductions above run by hand, not inside a test.
+
+## 2026-12-03 — BENCH-06: the cable-pull case gets its procedure and driver
+
+Plan step 3's bench case ("pull the cable mid-stream", milestone 2's last open
+case) had no procedure and no script. Per the standing rule — no bench test
+runs without a written, script-driven procedure — this entry is the prep, and
+nothing in it is a bench result: the pull has still not happened.
+
+Written:
+
+- `docs/PIKA_BENCH_PROTOCOL.md` **BENCH-06** — purpose, equipment, six numbered
+  steps, and the criterion fixed before any pull: C1 the session log ends
+  `device-gone` with no `Traceback`; C2 the post-replug audit reads every gate
+  and every gate is 0 (unreadable is a failure, never an absence); C3 the
+  driver exits 0. A session that finishes `status: ok` means nobody pulled —
+  inconclusive, repeated, not a pass. The caveat is pre-declared: the audit
+  speaks to the unit only after re-enumeration, so the seconds between pull
+  and replug are outside what this can measure.
+- `tools/pika_cable_pull.py` — the operator harness. Pre-audit (GET-only,
+  reuses `pika_state.audit`), a lit laser session run as a `pika_session.py`
+  subprocess so its exit path and log are evidence rather than in-process
+  memory, a `>>> PULL THE CABLE NOW <<<` prompt keyed to the session's own
+  stream-open marker (so the pull lands mid-stream with gates lit), a
+  reconnect loop that waits for the node *and* the late udev ACL (the
+  measured re-enumeration behaviour from RE_NOTES), the post-replug audit, and
+  a verdict written to `pull_record.json` with timings. The driver itself never
+  writes to the unit.
+- The BENCH-06 sheet in `docs/PIKA_BENCH_RESULTS_TEMPLATE.md` — attempt log
+  (failed attempts included), timings, the nine gates, the C1-C3 check, and
+  the human-observations table.
+
+Tests: `PikaCablePullTests` (9) pin `decide` on every branch — dark replug
+qualifies, lit replug does not, an unreadable gate is never counted as off, a
+crash on the pull is *not qualified* (the milestone-2 defect class), a session
+that saw no pull is inconclusive — plus `classify_session_exit` reading the
+status/Traceback out of the log text, and the reconnect loop retrying ENODEV
+and EACCES the way the bench actually behaves. Suite: test_python_tools 406
+green (skipped=2).
+
+Next is the two-person run itself; until it prints QUALIFIED, milestone 2
+keeps its "except the unplug case" asterisk.

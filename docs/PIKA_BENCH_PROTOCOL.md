@@ -439,6 +439,82 @@ without those four written down produces a plausible surface and no evidence.
 
 ---
 
+## BENCH-06 - the cable pulled mid-stream
+
+**Status: ready to run. It needs two people: one to watch the script, one to
+hold the cable.**
+
+### Purpose
+
+Milestone 2 claims "no path leaves a stream or emitter running", and every
+case but this one has been run on the bench. Pulling the cable mid-stream with
+the emitters lit has never been done for real. Two things have to come out of
+it, and both are judged by the script, not by memory:
+
+1. the session tool takes the disconnect as a **result** (`device-gone`) and
+   not as a crash - milestone 2's bench run already found one case where a
+   stream died as a traceback;
+2. the unit **re-enumerates dark** - after the replug, every illumination gate
+   reads and reads zero.
+
+The one thing this experiment cannot see is stated up front, and the script
+prints it into the record as a caveat: the audit asks the unit only after it
+is back on the bus. What an emitter did in the seconds between the pull and
+the replug is not measured here, and no reading in this sheet can claim it.
+
+### Equipment
+
+- the Pika on a port the operator can reach (`2bc5:0c0b`, currently `2-1`)
+- a second pair of hands on the cable
+- the script: `tools/pika_cable_pull.py` - it does the audit, the lit laser
+  session, the pull window, the reconnection wait and the post-replug audit;
+  the human does only the pull
+
+### Procedure
+
+Everything the script prints is captured by the script itself into
+`pull_record.json` and `session_log.txt`; the sheet records the verdict and
+the timings, not a transcription.
+
+1. Confirm the unit is on the bus and dark: `python3 tools/pika_state.py`.
+   Record the gates and the mode. If it is not clean, stop and fix that first
+   - the pre-audit is the baseline this run compares against.
+2. Start the run in a **new** directory:
+   ```sh
+   python3 tools/pika_cable_pull.py --out captures/m2-unplug/$(date +%Y%m%d-%H%M%S)
+   ```
+   It prints the pre-audit, then runs a lit laser session (`mixed-blue`,
+   exposure 1000, 20 s of streaming by default).
+3. When the script prints `>>> PULL THE CABLE NOW <<<`, the operator pulls.
+   One pull, decisive, while frames are streaming. Record the wall time.
+4. Replug when the script says the session has ended. Leave everything else to
+   the script: it waits for the node **and** the udev ACL, then audits.
+5. Record: the verdict line (`QUALIFIED` / `NOT QUALIFIED` / inconclusive),
+   the session status word, the seconds to re-enumeration and to first
+   openable node, the post-replug gate values and work mode, and the exit
+   code (`echo $?`).
+6. If the unit came back in a mode other than the one the pre-audit found,
+   put it back (`python3 tools/pika_session.py --mode <pre-audit mode>`) and
+   note that you did - the run itself never writes.
+
+### Criterion (fixed here, before any pull)
+
+The case is **qualified** when all three hold:
+
+| # | Criterion | Where it is judged |
+| --- | --- | --- |
+| C1 | the session log ends with status `device-gone` and contains no `Traceback` | `classify_session_exit`, tested |
+| C2 | the post-replug audit reads every gate, and every gate is 0 (unreadable counts as a failure, never as off) | `pika_state`'s rule, reused |
+| C3 | the script exits 0 | `decide()`, tested |
+
+A session that finished normally (`status: ok`) means nobody pulled during the
+stream: the case did not happen, the script says `inconclusive`, and the run
+is repeated - it is not a pass. A unit that re-enumerates with a gate lit is
+a **finding about the device**, written up as one, and milestone 2 stays
+unqualified for this case. Record the attempt either way.
+
+---
+
 ## Order to run these in
 
 | Order | Experiment | Why it is where it is |
@@ -447,6 +523,7 @@ without those four written down produces a plausible surface and no evidence.
 | 2 | BENCH-03 | the dropout is the known defect in the sweep the next step re-takes |
 | 3 | BENCH-02 | the sweep taken by the tool, with 150 mm traceable |
 | 4 | BENCH-04, BENCH-05 | need targets that have to be made and measured first |
+| 5 | BENCH-06 | needs two people and a decision about cable reach; independent of 1-4, and it closes milestone 2's last case |
 
 BENCH-01 and BENCH-02 are independent of each other, but BENCH-01 first means
 the sweep's artifact can be scored for lateral scale in the same session.

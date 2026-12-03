@@ -8473,5 +8473,108 @@ class TestPikaStereo(unittest.TestCase):
         self.assertAlmostEqual(np.median(depth[valid]), 500.0, delta=10.0)
 
 
+class PikaCablePullTests(unittest.TestCase):
+    """The BENCH-06 verdict, tested as written.
+
+    The criteria are fixed before the pull (milestone 2: "no path leaves a
+    stream or emitter running"), so what can be tested offline is that the
+    tool applies exactly those criteria and no others - including the
+    pika_state rule that an unreadable gate is never counted as off.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pull = load_module(
+            "pika_cable_pull", ROOT / "tools" / "pika_cable_pull.py")
+
+    def test_a_dark_replug_after_device_gone_is_qualified(self):
+        verdict, _reason = self.pull.decide(
+            'device-gone', False, {'lit': [], 'unknown': []}, True)
+        self.assertEqual(verdict, 'qualified')
+
+    def test_a_unit_that_comes_back_lit_is_not_qualified(self):
+        verdict, reason = self.pull.decide(
+            'device-gone', False, {'lit': [3], 'unknown': []}, True)
+        self.assertEqual(verdict, 'not qualified')
+        self.assertIn('3', reason)
+
+    def test_a_gate_that_cannot_be_read_is_not_counted_as_off(self):
+        verdict, reason = self.pull.decide(
+            'device-gone', False, {'lit': [], 'unknown': [158]}, True)
+        self.assertEqual(verdict, 'not qualified')
+        self.assertIn('158', reason)
+
+    def test_a_crash_on_the_pull_is_not_qualified(self):
+        # The tool must take the disconnect as a result. device-gone with a
+        # Traceback in the log is the failure milestone 2 already found once
+        # (a stream that failed as a traceback instead of as a result).
+        verdict, reason = self.pull.decide(
+            'device-gone', True, {'lit': [], 'unknown': []}, True)
+        self.assertEqual(verdict, 'not qualified')
+        self.assertIn('Traceback', reason)
+
+    def test_a_session_that_never_saw_the_pull_is_inconclusive(self):
+        # status 'ok' means the stream ran to its end - nobody pulled, so
+        # the case did not happen and no verdict may be claimed.
+        verdict, reason = self.pull.decide(
+            'ok', False, {'lit': [], 'unknown': []}, True)
+        self.assertEqual(verdict, 'inconclusive')
+
+    def test_a_unit_that_stays_off_the_bus_cannot_be_judged(self):
+        verdict, _reason = self.pull.decide(
+            'device-gone', False, None, False)
+        self.assertEqual(verdict, 'inconclusive')
+
+    def test_the_status_line_and_the_traceback_are_read_from_the_log(self):
+        lines = ['status: ok', 'some noise',
+                 'Traceback (most recent call last)', 'status: device-gone']
+        status, traceback_seen = self.pull.classify_session_exit(lines, 1)
+        self.assertEqual(status, 'device-gone')
+        self.assertTrue(traceback_seen)
+        status, traceback_seen = self.pull.classify_session_exit([], -2)
+        self.assertIsNone(status)
+        self.assertFalse(traceback_seen)
+
+    def test_the_reconnect_loop_waits_for_the_node_and_the_acl(self):
+        # Measured bench behaviour: the node appears before the udev ACL
+        # lands, so one ENODEV and one EACCES are the normal path, not a
+        # failure. The loop must retry both and report the node.
+        attempts = {'node': 0, 'open': 0}
+
+        class FakeTransport:
+            def close(self):
+                pass
+
+        def open_node():
+            attempts['node'] += 1
+            if attempts['node'] < 2:
+                raise OSError(19, 'no node yet')
+            return '/dev/video9'
+
+        def open_transport(node):
+            attempts['open'] += 1
+            if attempts['open'] < 2:
+                raise PermissionError(13, 'acl not settled')
+            return FakeTransport()
+
+        node, _seconds = self.pull.wait_for_unit(
+            open_node=open_node, open_transport=open_transport, timeout=5.0,
+            log=lambda _message: None)
+        self.assertEqual(node, '/dev/video9')
+        # Each pass re-looks-up the node, so the node lookup runs at least as
+        # many times as the open; both must have been retried.
+        self.assertGreaterEqual(attempts['node'], 2)
+        self.assertEqual(attempts['open'], 2)
+
+    def test_the_reconnect_loop_gives_up_honestly_on_timeout(self):
+        def open_node():
+            raise OSError(19, 'unit never returned')
+
+        node, _seconds = self.pull.wait_for_unit(
+            open_node=open_node, timeout=0.0,
+            log=lambda _message: None)
+        self.assertIsNone(node)
+
+
 if __name__ == "__main__":
     unittest.main()

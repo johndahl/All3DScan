@@ -256,3 +256,63 @@ are written down. Until then, this is what has to be filled in first:
 | Rejection test fed in, and expected refusal | | - |
 | Directory kept separate from calibration inputs | | - |
 
+
+---
+
+## BENCH-06 - the cable pulled mid-stream
+
+The script records its own evidence; this sheet records the verdict, the
+timings and the things only the operator knows. Paste nothing from memory.
+
+### Attempt log (one row per attempt, including the ones thrown out)
+
+| # | Wall time | Pulled during stream? (y/n/late/never) | Session status | Traceback? | Verdict line | Exit code | Kept? |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | | | | | | | |
+
+### Timings (from `pull_record.json`)
+
+| Field | Value |
+| --- | --- |
+| Session length before it ended (s) | |
+| Seconds until the unit was back on the bus | |
+| Seconds until the node was openable (udev included) | |
+
+### Unit state after the replug (from the post-audit in the same file)
+
+| Gate | Value | Readable |
+| --- | --- | --- |
+| 3 | | |
+| 6 | | |
+| 152 | | |
+| 153 | | |
+| 156 | | |
+| 157 | | |
+| 158 | | |
+| 219 | | |
+| 221 | | |
+
+| Field | Value |
+| --- | --- |
+| Work mode after replug | |
+| Work mode before (pre-audit) | |
+| Mode put back by hand? (command, if so) | |
+
+### Criterion check (fixed in the protocol before the pull)
+
+| # | Criterion | Held? | Evidence |
+| --- | --- | --- | --- |
+| C1 | session ended `device-gone`, no Traceback | | `session_log.txt` line |
+| C2 | every gate read, every gate 0 | | post-audit table above |
+| C3 | script exited 0 | | attempt log |
+
+### What only the human can record
+
+| Observation | Note |
+| --- | --- |
+| Anything about the pull itself (port, cable, how it came out) | |
+| Any behaviour the script did not predict | |
+
+The caveat the script prints and this sheet repeats: the audit speaks to the
+unit only after it re-enumerated. Nothing here measured what the emitters did
+between the pull and the replug.

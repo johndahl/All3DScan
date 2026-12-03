@@ -94,14 +94,17 @@ is the first work item of the step.
    real bench; so far that code path has only ever run inside a test.
    `docs/PIKA_BENCH_PROTOCOL.md` says how, `docs/PIKA_BENCH_RESULTS_TEMPLATE.md`
    is the sheet that gets filled. Neither has been run.
-3. **Close milestone 2's last case** — operator-assisted cable pull mid-stream,
-   reconnect, verify session exit and gate restore. No BENCH section and no
-   driver script covers this yet: write the procedure in
-   `docs/PIKA_BENCH_PROTOCOL.md` and a script that watches the stream,
-   records the disconnect and audits the unit afterwards before the pull
-   happens. Also settle why an interior line drops out at 150 mm
-   (column ≈448) and why a different one drops between repeats — that one is
-   BENCH-03 and its commands are already written out.
+3. **Close milestone 2's last case** — *prep done 2026-12-03*: BENCH-06 is
+   written (criterion fixed before any pull: session ends `device-gone` with
+   no traceback; post-replug audit reads every gate and every gate is 0) and
+   the operator harness `tools/pika_cable_pull.py` drives it end to end —
+   pre-audit, lit laser session as a subprocess, the pull prompt keyed to the
+   session's own stream-open marker, the reconnect/udev-ACL wait, the
+   post-audit, a verdict in `pull_record.json`. **The pull itself has not
+   happened**: it needs two people and the unit. Milestone 2 keeps its
+   asterisk until the run prints QUALIFIED. Also open: why an interior line
+   drops out at 150 mm (column ≈448) and why a different one drops between
+   repeats — that one is BENCH-03 and its commands are already written out.
 4. **Increment G** — *done 2026-12-03, committed with this plan*: multi-hypothesis
    position decoding (`decode_line_identities`) replaced the trusted rank
    fallback; rank is now used only when the scene's identities are exactly the
