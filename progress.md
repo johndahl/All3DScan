@@ -3409,3 +3409,45 @@ opinion yet about which workloads exist.
 
 Tests now: Python 413 (skipped=2, +2 seam), Rust 164+4+2 (+3 seam),
 ctest 2/2, GUI 293 (0 failed, 15 skipped).
+
+## 2026-12-03 — 11c reality check before porting: Fusion.add has no TSDF
+
+The plan called the first GPU workload "Fusion TSDF integration". The
+code says otherwise, and the label was inherited from the POP 4-era
+plan without being re-checked against the Pika's actual class.
+
+`Fusion.add` (engine_rust/src/fusion.rs → C++ `FrameFusion::add`) is:
+
+1. `voxelDownsample` of the frame on first contact; afterwards
+   **`voxelDownsample` of the *entire accumulated model* on every
+   single add** (`FrameFusion.cpp`: `model = voxelDownsample(model,
+   ...)` — O(model size) per frame, by construction);
+2. two point-to-plane ICP passes (coarse 35 mm, fine 8 mm) against a
+   `PlaneIcpTarget` kd/hash structure, rebuilt every 4 merges;
+3. an overlap/RMSE gate, then append + transform.
+
+Measured on this laptop (640×480 mock, 301k points/frame, default
+voxel): add #0 127 ms → add #5 355 ms as the model grew 282k → 981k
+points; re-adding the same frame still costs 150–423 ms (full-model
+re-downsample + registration run regardless). The growth of the per
+-add cost with model size is the signature of (1), and it is an
+algorithmic problem before it is a GPU problem: a live 30 fps scan
+would pay it every frame and get worse every frame.
+
+What a port of the downsample stage must preserve (from reading
+`Registration.cpp:627`): key = floor(p/voxel) as int32 per axis;
+`emplace` means the **first** input point per voxel wins; output
+*order* comes from `unordered_map` iteration and is unspecified — the
+parity contract is "same voxel set, same winner per voxel (input
+order), output order free". Sort keys with indices, keep the minimum
+index per key, is exactly first-wins and is GPU-sortable.
+
+Decisions this forces on 11c, recorded before any code:
+- the GPU candidate is the **downsample + registration** stage, not
+  any TSDF; the plan's wording is corrected;
+- a CPU-side incremental downsample (touch only new points' voxels)
+  is licensed by these numbers and may retire the O(M)-per-frame
+  term outright — it is the cheaper fix and must be A/B'd against the
+  GPU port rather than assumed;
+- 11c's parity oracle is `FrameFusion`'s own `voxelDownsample` on
+  saved/mock clouds, in the "same set, same winner" terms above.
