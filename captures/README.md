@@ -354,6 +354,13 @@ the protocol). Four 32-frame recordings at exposure default:
   beating across slots (period 4); cross-slot neighbours at 0 px.
 - `stereo-400-covered-left/` - left window steady: 3084 black 16/16,
   3340 lit 16/16 with set A only.
+- `finger-front-left/` - finger 1-2 cm in front of the left window:
+  B-phase frames fall to lines [834,924], A untouched, both slot
+  streams - a shadow on B's emitter path, not a camera event.
+- `finger-front-middle/` - finger 1-2 cm over the middle window: all
+  lines of both sets gone from all 32 frames; frames identical to the
+  dark scene (which, note, an unlit wall also is - this capture does
+  not by itself locate a camera).
 
 The A/B separation (426 -> 287 -> 29 px at 150/200/400 mm) is
 projector pattern geometry, not camera disparity; analysis and
@@ -362,3 +369,9 @@ withdrawn claims in `progress.md` 2026-12-04 (evening) and
 and the ball scene's (+385 px arc pairing) measurements point at the
 same A/B structure: those older numbers are suspect, do not reuse them
 as stereo.
+
+Window map from the same session (see `progress.md` night entry): left
+window carries set B's light, right set A's, the middle aperture
+carries both beams (operator half-cover: same columns die in both
+streams, same positions). One shared viewpoint to <1 px; the camera's
+window is still unassigned.

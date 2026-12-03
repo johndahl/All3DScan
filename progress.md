@@ -4521,3 +4521,51 @@ show_pika_feeds`), and an earlier reading of "the finger shows in one
 camera only" now has a projector-shadow explanation (covering a
 projector window dims exactly one phase's pane). No capture to date
 shows two viewpoints.
+
+## 2026-12-04 (night): line-mode ladder - the two slot streams are one imaging path, multiplexed
+
+Unit-only probe at the 400 mm wall pose, exposure 1000, 16 buffers
+each, all under `captures/bench08/probe-*`. Observed (per-frame max,
+column peaks at floor 28):
+
+| preset | gates | what the frames show |
+|---|---|---|
+| line-mode-0 | 192:0, 3 | 7 lines per phase: set A / set B (as before) |
+| line-mode-1 | 192:1, 3 | diffuse glow, max ~63, ONLY in 3084-phase frames |
+| line-mode-2 | 192:2, 3 | diffuse glow, max ~60, ONLY in 3340-phase frames |
+| line-mode-3 | 192:3, 3 | session failed (exit 1), mode untested |
+| line-mode-4 | 192:4, 3 | nothing (max 18 both phases) |
+| line-mode-5 | 192:5, 3 | nothing (max 18 both phases) |
+| line-mode-6 | 192:6, 3 | whole-frame white-out 255 in 3084-phase only |
+| laser1 | 3 | diffuse glow ~60, ONLY 3340-phase |
+| laser2 | 152 | diffuse glow ~61, ONLY 3340-phase |
+| laser3 | 153 | diffuse glow ~58, ONLY 3340-phase |
+
+Every mode lights exactly ONE phase and leaves the other at the sensor
+floor (18). A second camera looking at the same diffusely lit wall
+cannot sit at floor while the first reads 60 - the two slot streams
+are **two exposure phases of one imaging path**, strobed in sync with
+the projector. This is the measurement that ends the two-imager model
+for the slot streams: the vendor app's two previews, and our own two
+panes, show the two phases, not two viewpoints. (Operator testimony
+about finger-visible-in-one-stream now has its projector-shadow
+explanation on the record above.)
+
+Derived, with care:
+- Which phase a given mode lights is MODE-RELATIVE (line-mode-1 lights
+  the 3084 phase; laser1 lights the 3340 phase). Never hardcode
+  slot->phase; read the tag per capture, as the tools already do.
+- The window map is an APERTURE map, not an emitter map: set B's light
+  goes out left, set A's right, both through the middle. Whether that
+  is two emitters or one engine sweeping two fans is unresolved and
+  the pipeline does not depend on it.
+- line-mode-6 is a whole-field IR flood (saturates at exposure 1000):
+  the bench's usable fill/presence light, one phase only.
+- Consequence for the pipeline: the fan-phase classifier is exactly
+  the right de-multiplexer - it separates interleaved exposures of
+  one sensor, and the A and B fan observations of the same surface
+  remain a cross-check channel for later reconstruction work.
+
+Still unassigned: which aperture (if any) the imager sits behind. The
+designed test stands: an active NIR blob (TV-remote LED) localizes it
+by cover.

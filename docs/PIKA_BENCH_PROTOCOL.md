@@ -1013,3 +1013,27 @@ Part 2 design (procedure to be written before next run):
 
 Unit left dark, gates 0, exposure default, `Laser Lines Scan` after
 every capture (restore verified in-capture, status ok).
+
+**Same evening, continuation of part 1 - window probe (captures
+`finger-front-left`, `finger-front-middle`, plus one operator-run
+half-cover in our app observed on the wall):**
+- Finger 1-2 cm in front of the left window: B-phase frames fall to
+  the two rightmost B lines [834,924]; set A untouched in both slot
+  streams. A shadow on B's emitter path.
+- Finger 1-2 cm over the middle window: all lines of both sets gone
+  from all 32 frames; frames pixel-identical to the dark scene.
+  Guard recorded: an unlit wall IS the dark scene (mean 16.0, max
+  18), so this capture cannot by itself separate blinded camera from
+  blocked projector.
+- Operator, eyes + app panes: the middle window projects the blue
+  lines (they visibly leave the wall); half-covering it removes the
+  same lines at the same positions from **both** streams.
+
+Derived window map: left carries set B's light, right set A's, middle
+carries both beams. One shared viewpoint (columns agree <1 px at
+150-400 mm; half-middle clips both streams identically). The camera's
+window stays unassigned. Next designed test: an active NIR source
+(TV-remote LED aimed at the front, button pressed during a capture);
+the blob appears in all phases, and whichever cover clips it carries
+the camera. Sub-mm imager baselines, if any, need a close-object
+two-shot with sub-pixel cross-correlation - never yet measured.
