@@ -3812,3 +3812,32 @@ on the bench the cause is one of the refusal paths (settings drift,
 no tape distance so the anchor walk, target outside the 200–300 mm
 support), and it needs the banner text from a real run to pin which.
 That stays open.
+
+## 2026-12-03 — Live view tracer set to curves, by the bench operator
+
+The step-5 gate on the **tracer decision** stays shut — no known-shape
+capture has been measured yet. What changed is who decides for the
+*live view*: the bench operator, on whose authority plan step 5's
+qualification explicitly rests, asked to test curves on real objects.
+`gui_python/app.py` now runs `LIVE_TRACER = "curves"`, with
+`--pika-tracer lines` restoring the band tracer for point-for-point
+A/B. The constant says in its own comment that this is an experiment
+under a named owner, not a qualified default.
+
+**Measured on the m4 flat capture** (16 periods, engine, best of 3):
+band 322 ms / 1578 points, curves 368 ms / 3129 points — the
+2×-points claim holds through the whole live path at ~14% cost. The
+flat-ground truth numbers (2.17 mm median depth error) were taken with
+band; the curve cloud's quality on flat ground is assumed from the
+tracer's own flat gate, not re-measured here.
+
+**What this experiment can settle, and what it cannot.** It can
+establish, on curved real objects, whether curves keep lines where
+band drops them — the failure the whole shape investigation started
+from — and whether anything new refuses. It cannot qualify lateral
+scale, and it does not close step 5: that needs the shaped target and
+steel-rule numbers. If the operator's sessions show curves holding
+bent lines with nothing newly refusing, that is strong evidence for
+step 5's decision, gathered the way the plan says it would be — at
+the bench — just out of the usual BENCH-script order, so say so
+plainly in whatever writes the decision down.

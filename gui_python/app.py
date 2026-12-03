@@ -585,6 +585,18 @@ class SimplifyWorker(QObject):
                           time.perf_counter() - start)
 
 
+#: The tracer the live view runs. "curves" since 2026-12-03, on the bench
+#: operator's explicit instruction: the band tracer was seen failing on
+#: curved surfaces and the curve tracer was seen better, and the operator
+#: wants to test it on real objects before the formal tracer decision
+#: (plan step 5: a known *shape*, measured) is closed. That decision is
+#: still open — this is a live-view experiment under a named owner, not a
+#: qualified default. `--pika-tracer lines` puts the view back on the old
+#: tracer to A/B point for point; the engine runs either at about the
+#: same cost.
+LIVE_TRACER = "curves"
+
+
 class LiveReconstructWorker(QObject):
     """Reconstructs a live stream of Pika periods on the thread it is moved to.
 
@@ -615,7 +627,7 @@ class LiveReconstructWorker(QObject):
 
             preview = pika_preview.preview_for_periods(
                 periods, calibration_path, illumination=illumination,
-                distance_mm=distance_mm, label="live")
+                distance_mm=distance_mm, label="live", tracer=LIVE_TRACER)
         except BaseException as exc:  # as in ScanWorker.capture()
             self.failed.emit(token, describe(exc))
             return
@@ -3404,6 +3416,7 @@ def run_smoke_test(app: QApplication, window: MainWindow, frames: int = 30) -> N
 
 
 def main(argv: list[str] | None = None) -> int:
+    global LIVE_TRACER
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--smoke-test", action="store_true",
                         help="scan 30 frames, complete the scan, fit a plane and a cylinder, "
@@ -3411,7 +3424,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mock", action="store_true",
                         help="also offer a stand-in depth camera, for working on the app "
                              "without a scanner. What it produces is not a scan of anything.")
+    parser.add_argument("--pika-tracer", choices=("lines", "curves"),
+                        default=LIVE_TRACER,
+                        help="which tracer the live Pika view runs: 'lines' is the "
+                             "band tracer, 'curves' follows the lines as they bend. "
+                             "The formal decision between them is open; the live "
+                             "default is stated at LIVE_TRACER.")
     args, qt_args = parser.parse_known_args(argv)
+    LIVE_TRACER = args.pika_tracer
 
     qt_argv = [sys.argv[0], *qt_args]
     # The window system and the samples per pixel have to be settled before
