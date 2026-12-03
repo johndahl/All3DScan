@@ -298,3 +298,27 @@ same byte-identical request. Faint optical ghosts sit between lines
 in `cellB-lit` as an eighth line). Both sessions' target was a wall
 filling the view, per the operator. See the protocol's BENCH-03 run
 log for what that does and does not establish.
+
+## `m5-sweep/` - the BENCH-02 distance sweep taken by the tool (2026-12-03)
+
+`tools/pika_collect_distance.py` walked 150/175/200/250/300 mm with one
+repeat each, 250 mm held out, 10 mm tolerance fixed before the run.
+Exposure **300**, not the written 1000: e1000 was refused at 150 mm with
+4.476% of the frame at the clip (m4's same placement had clipped ~0 -
+the BENCH-03 brightness change again). Every placement: 7 tracks, 15-16
+observations, control correlation <= 0.027, identical read-backs.
+**The tape readings were keyed as the requested placements, not read**
+(operator-confirmed), so absolute claims are off the requested numbers;
+the repeatability and residual claims are unaffected. Verdict
+`validated`: holdout worst **1.2 mm**, repeatability widest **0.2 mm**.
+Full record: BENCH-02 run log in `docs/PIKA_BENCH_PROTOCOL.md`.
+
+| Artifact | Bytes | sha256 |
+|---|---|---|
+| `m5-sweep/collect.json` | 9,790 | `fd16dd453ee44f35355032b6e76faf75c8bdac8fff0cc2391e8b9a1dda1edf82` |
+| `m5-sweep/fit_report.txt` | 11,760 | `cdc307ceca8e4ab40cc550eb9439713576561ec8bf0938e4240a7b0f3abfa775` |
+
+Ten lit recordings (`flat-<d>mm`, `-r2` repeats) and their ten closed-gate
+controls (`flat-<d>mm-control`), 32 frames each, plus a `scene.json` in
+each lit directory. No `depth_calibration` artifact was written from this
+sweep - its distances carry the keyed-tape caveat.

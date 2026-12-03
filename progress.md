@@ -4162,3 +4162,46 @@ than letting it read as a fact about this scanner.
 
 Test baselines move: Python 431 (was 418), Rust 183 (was 180), GUI 236
 (test_app + test_pika_preview), ctest 2/2. All four green.
+
+## 2026-12-03 - BENCH-02 walked by the tool: validated, worst holdout 1.2 mm, error bar 0.2 mm
+
+`captures/m5-sweep` is the distance sweep taken the way milestone 4
+always said it should be: `pika_collect_distance.py` walked 150, 175,
+200, 250, 300 mm with one repeat each, took every control, lit run and
+measurement through its own subprocesses, and recorded the read-backs -
+all ten identical. 250 mm held out, 10 mm tolerance fixed before the
+run. Verdict **validated**: 14 of 14 held-out points came back as
+distances, worst **1.2 mm** (m4's single draw was 4.52 mm), and this
+time the error has a bar under it - the widest repeat pair is **0.2 mm**
+(0.15 columns), so 1.2 mm is six times the bench's own spread rather
+than a number with nothing to compare to. Every placement traced 7/7;
+the inverse fits sit at 0.30-1.4 columns max residual against the
+direct fit's 14.7-15.4.
+
+Two deviations, both recorded in the protocol's run log, neither
+quiet:
+
+- **Exposure 300, not 1000.** e1000 was refused at 150 mm with 4.476%
+  of the frame at the clip - 55,005 px where m4's capture of the same
+  placement had 0. The BENCH-03 brightness change, now visible in a
+  completely different measurement. Probes put the clip fraction at
+  0.218% (e700) / 0.041% (e500) / 0.006% (e350); the operator chose
+  300 and it carried every placement clean.
+- **The tape readings were keyed, not read.** All ten came back exactly
+  at the requested placement; the operator confirmed keying them. So
+  every absolute claim from this sweep is "off the requested number",
+  and the ~7 mm reference-plane ambiguity BENCH-01 walked into still
+  rides inside the 1.2 mm unmeasured. The repeatability bars, residuals
+  and the validation itself are arithmetic between captures and stand
+  untouched. The 15 mm drift check exists exactly for this and never
+  got the chance to fire.
+
+The BENCH-03 defect did not reappear: 150 mm traced 7/7 in both
+captures of the sweep. One artifact was written by the run -
+`captures/m5-sweep/fit_report.txt` (exit 0) - and deliberately **no new
+depth_calibration**: an artifact whose distances were keyed would launder
+the caveat into the GUI's gauge bands. The sweep spans 150-300 mm where
+m4 spanned 200-300, so a future sweep with genuinely read distances
+extends the fitted range downward for free - that is the standing
+invitation, and re-reading the tape at the existing placements is the
+cheapest way to cash it.

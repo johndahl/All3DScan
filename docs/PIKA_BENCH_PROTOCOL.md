@@ -366,7 +366,9 @@ hold-then-clear helper rather than an in-session pause (see
 
 ## BENCH-02 - the distance sweep taken by the tool
 
-**Status: ready to run.**
+**Status: run 2026-12-03, verdict `validated` - with one recorded departure
+from the procedure that narrows what the absolute numbers mean (see run
+log).**
 
 ### Purpose
 
@@ -445,11 +447,75 @@ illumination read-back. The tool compares each run's read-back against the first
 placement's, and a sweep whose runs sit at different settings is a sweep the fit
 refuses.
 
+### Run log - 2026-12-03, validated (`captures/m5-sweep`)
+
+Operator: john. Driver: `tools/pika_collect_distance.py`, walked end to end by
+the tool - every control, every lit run, and every measurement came from its
+own subprocess calls, and all read-backs were identical (header and per-run
+read-back record exposure 2026 = 300, gate 3 = 1, everything else 0).
+
+**Exposure deviation, forced by the clip rule.** The first attempt at
+`flat-150mm` ran at the written exposure (1000) and the tool refused it:
+**4.476% of the frame at the clip** (55,005 of 1,228,800 px) against the 0.5%
+cap. This is the BENCH-03 brightness change showing up in a new place: m4's
+`flat-150mm` at exposure 1000 had **0** clipped pixels and its repeat 16, today
+the same placement had 55,005. Probes at 150 mm (8 frames, outside the session
+directory, deleted after): e700 -> 0.218%, e500 -> 0.041%, e350 -> 0.006%, all
+line-like with 7 tracks. The operator set **exposure 300 deliberately** for the
+whole sweep; it cleared the clip everywhere and carried every placement up to
+300 mm with 7 clean tracks.
+
+**Tape deviation, recorded against the procedure.** The procedure says to type
+the reading, not the requested number. The operator keyed the requested
+placement for all ten readings instead, so every `measured_mm` in `collect.json`
+transcribes the request and the 15 mm drift check never had anything to catch.
+What that does and does not touch:
+
+- **Untouched (arithmetic between captures):** the repeatability bars, the
+  per-line inverse-fit residuals, the correlation and clip checks, the shape of
+  each line's column-vs-distance curve, and the fact that the fit was validated
+  on points it had not seen.
+- **Narrowed (every absolute claim):** "worst 1.2 mm off the tape" means **off
+  the requested placement**. Any real offset between the rig's reference plane
+  and the card face - the ~7 mm ambiguity BENCH-01 walked into and never
+  resolved - rides inside that number unnoticed, and a target sitting at 148 mm
+  while keyed 150 would not have been caught.
+
+Per-placement record (all 10): **7 tracks traced, 15-16 paired observations,
+closed-gate correlation 0.013-0.027, no problems, deviations 0.00 by the
+keying above.** The 150 mm placement traced 7/7 in both captures: the BENCH-03
+defect did not reappear in this sweep at any placement.
+
+Fit, run through the tool and re-run afterwards onto disk
+(`captures/m5-sweep/fit_report.txt`, exit 0, sha256 `cdc307ce...`):
+
+- inverse fit per line `column = a + b/d`, per-line max residual **0.30-1.4
+  columns** (the direct linear fit is 14.7-15.4 - the hyperbola is the right
+  model, as ever);
+- held-out 250 mm recovered **249.4-249.6 mm** from the columns: 14 of 14
+  held-out points came back as distances, **worst 1.2 mm** - against m4's
+  single-draw 4.52 mm;
+- **repeatability: widest repeat pair 0.2 mm** (0.15 columns). m4 never had an
+  error bar, so this is the first time the holdout error can be compared to the
+  bench noise: 1.2 mm is six times the bench's own spread, which is what makes
+  "validated" more than a pass against a generous tolerance.
+
+Not done, and deliberately not smuggled in: no new `depth_calibration` artifact
+was written from this sweep. Its absolute distances carry the keyed-tape caveat
+above, and the GUI's calibration (`captures/m4/depth_calibration.json` and the
+geometry file's `fitted_range_mm`) is what the distance gauge bands are derived
+from; replacing it is a separate decision that should wait for a sweep whose
+distances were actually read. The sweep does span 150-300 mm (m4 sat at
+200-300), so a future honest-distance sweep extends the fitted range downward
+for free.
+
 ---
 
 ## BENCH-03 - why a line drops at 150 mm
 
-**Status: ready to run. Blocks the 150 mm placement of BENCH-02.**
+**Status: run 2026-12-03, verdict `finding` - the dropout did not reproduce;
+see the run log. BENCH-02 has since been walked with 150 mm included and
+traced 7/7 there too.**
 
 ### Purpose
 
