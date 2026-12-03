@@ -153,35 +153,78 @@ fn gaussian_derivatives(sigma: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
 }
 
 /// True-convolve `data` along `axis` with a 1-D kernel, edge-replicated,
-/// keeping the original shape - what `np.convolve(padded, kernel,
-/// 'valid')` over an edge-padded array computes, kernel flip included.
-/// Edge replication, not zero padding: a line that runs off the frame edge
-/// is still a line there.
+/// keeping the original shape - the same function `np.convolve(padded,
+/// kernel, 'valid')` over an edge-padded array computes, kernel flip
+/// included. Edge replication, not zero padding: a line that runs off the
+/// frame edge is still a line there.
+///
+/// The summation order per output element deliberately differs from
+/// numpy's: accumulate per tap over contiguous lanes instead of per
+/// element over taps. That is what lets LLVM vectorize (lanes are
+/// independent; no reassociation across an element's own sum), and it is
+/// licensed by the language-of-record rule (progress.md, 2026-12-03):
+/// parity with the Python tracer is stated in consumer units - px, not
+/// ulps - and reassociation noise (~1e-14 relative on f64) cannot move a
+/// reading expressed that way. The old bit-fidelity-to-numpy form cost
+/// 128 ms/frame in scalar loops; this form is the CPU-side answer
+/// before any GPU port.
 fn convolve_axis(data: &[f64], rows: usize, cols: usize, kernel: &[f64], axis: usize) -> Vec<f64> {
     let m = kernel.len();
     let radius = (m - 1) / 2;
     let mut out = vec![0.0; rows * cols];
+    // np.convolve: out[i] = sum_k kernel[k] * padded[i + m - 1 - k],
+    // with padded clamped to the edge. Restructured: for each tap k,
+    // add kernel[k] * (a whole contiguous source line) into the output
+    // line. Identical arithmetic per element up to f64 summation order.
     if axis == 0 {
-        for c in 0..cols {
-            for r in 0..rows {
+        for r in 0..rows {
+            let out_row = &mut out[r * cols..(r + 1) * cols];
+            for k in 0..m {
+                let source = (r as isize + (m - 1 - k) as isize - radius as isize)
+                    .clamp(0, rows as isize - 1) as usize;
+                let weight = kernel[k];
+                let src = &data[source * cols..source * cols + cols];
+                for (o, s) in out_row.iter_mut().zip(src) {
+                    *o += weight * *s;
+                }
+            }
+        }
+    } else if cols > 2 * radius {
+        for r in 0..rows {
+            let row = &data[r * cols..(r + 1) * cols];
+            let out_row = &mut out[r * cols..(r + 1) * cols];
+            // Interior columns read unclamped sources: one contiguous
+            // shifted window per tap.
+            for k in 0..m {
+                let weight = kernel[k];
+                let shift = (m - 1 - k) as isize - radius as isize;
+                for c in radius..cols - radius {
+                    let source = (c as isize + shift) as usize;
+                    out_row[c] += weight * row[source];
+                }
+            }
+            // The `radius` columns at each edge keep the clamped form.
+            for c in 0..cols {
+                if c >= radius && c < cols - radius {
+                    continue;
+                }
                 let mut sum = 0.0;
                 for k in 0..m {
-                    // np.convolve: out[i] = sum_k kernel[k] * padded[i + m - 1 - k],
-                    // with padded clamped to the edge.
-                    let source = r as isize + (m - 1 - k) as isize - radius as isize;
-                    let source = source.clamp(0, rows as isize - 1) as usize;
-                    sum += kernel[k] * data[source * cols + c];
+                    let source = (c as isize + (m - 1 - k) as isize - radius as isize)
+                        .clamp(0, cols as isize - 1) as usize;
+                    sum += kernel[k] * row[source];
                 }
-                out[r * cols + c] = sum;
+                out_row[c] = sum;
             }
         }
     } else {
+        // Degenerately narrow frame: the clamped form everywhere.
         for r in 0..rows {
             for c in 0..cols {
                 let mut sum = 0.0;
                 for k in 0..m {
-                    let source = c as isize + (m - 1 - k) as isize - radius as isize;
-                    let source = source.clamp(0, cols as isize - 1) as usize;
+                    let source = (c as isize + (m - 1 - k) as isize - radius as isize)
+                        .clamp(0, cols as isize - 1) as usize;
                     sum += kernel[k] * data[r * cols + source];
                 }
                 out[r * cols + c] = sum;

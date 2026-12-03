@@ -57,6 +57,23 @@ The scanner carries its own ground truth, and it is cheap to ask:
 - The scanner's own files under `/data/camparam*` are the calibration; read
   them with `--read-device-file` rather than fitting parameters.
 
+## Rust is the implementation of record
+
+Performance-critical code lives in `engine_rust` (and the C++ `fusion_cpp` /
+`src` engines) and must be benchmarked and tuned there. Python (`tools/`,
+`gui_python/`) is the bench harness and non-critical glue: it collects
+captures, replays, measures, and runs the window. Never quote a Python
+timing as the performance of a routine, and never treat Python output as
+the specification of Rust math. A hot routine is correct against **bench
+ground truth** (known shapes, tolerances fixed in advance, consumer units);
+Python<->Rust parity tests pin what consumers read (px, mm), not numpy
+internals — loop order, `np.rint` rounding, conv summation order are not a
+contract. `pika_tracer.rs` was originally written mirroring numpy
+conventions for bit-fidelity; that fidelity is historical and yields to
+speed. (Rule set 2026-12-03, after the numpy-bit-parity contract was found
+to be the reason the Rust tracer's convolutions were scalar and slower
+than numpy.)
+
 ## Hardware rules
 
 - **Leave the scanner in infrared mode and streaming.** Check with

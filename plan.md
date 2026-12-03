@@ -126,10 +126,13 @@ is the first work item of the step.
    today.*
 6. **Calibration coverage + Rust parity** — the fit uses 200/300 mm captures;
    widen. *The Rust half is done (2026-12-03): `engine_rust/src/pika_tracer.rs`
-   mirrors `trace_curves` — ridge detector, follower and merge with the numpy
-   conventions that make parity testable — exposed as `pika_trace_curves`, and
-   pinned by 4 Rust tests plus 3 Python↔Rust parity tests (same tracks, mid
-   within 0.5 px on the same frames). Widening the fit's distance coverage
+   implements `trace_curves` — ridge detector, follower and merge — exposed as
+   `pika_trace_curves`, and pinned by 4 Rust tests plus 3 Python↔Rust parity
+   tests (same tracks, mid within 0.5 px on the same frames). It was written
+   mirroring numpy's internal conventions; the language-of-record rule
+   (2026-12-03) retires that: the Rust implementation stands on its own,
+   parity stays in consumer units, and its performance is no longer held to
+   numpy's loop order.* Widening the fit's distance coverage
    needs bench captures and is gated with step 5.*
 7. **Tracer switch decision** — `trace_curves` passed the flat gate with 2×
    the points and comparable error, and it is the only tracer that sees bent
@@ -243,6 +246,15 @@ documented so a CUDA or POP 4 backend can join without redesign.
 
 ## Standing rules for this work
 
+- **Rust is the implementation of record.** All performance-critical code
+  lives in `engine_rust` (with the C++ `fusion_cpp`/`src` engines) and is
+  evaluated there — stage timings, GPU workloads, tuning. Python (`tools/`,
+  `gui_python/`) is the bench harness and non-critical glue: capture,
+  replay, measurement, GUI. Python output is not the specification of Rust
+  math; parity tests pin what consumers read (mid within 0.5 px, arc within
+  3 px, slopes/residuals in their units), never numpy internals like loop
+  order or rounding mode. (Rule set 2026-12-03; it retires the numpy
+  bit-fidelity conventions `pika_tracer.rs` was written under.)
 - Every distance claim names its capture, its tolerance fixed in advance, and
   which distances were held out. A fit that cannot defend its line identities
   refuses the sweep instead of reporting a number (this withdrew the 3.17 mm).

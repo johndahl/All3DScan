@@ -3451,3 +3451,37 @@ Decisions this forces on 11c, recorded before any code:
   GPU port rather than assumed;
 - 11c's parity oracle is `FrameFusion`'s own `voxelDownsample` on
   saved/mock clouds, in the "same set, same winner" terms above.
+
+## 2026-12-03 — Language of record: Rust, not Python (policy + first fix)
+
+Decision (owner directive): the Rust engine is the implementation of
+record. Performance is evaluated in `engine_rust`/C++; Python is the
+bench harness (capture, replay, measurement) and non-critical glue.
+Python output is not the specification of Rust math - correctness of a
+hot routine is against bench ground truth with consumer-unit tolerances.
+
+Why it mattered immediately: `pika_tracer.rs` was written mirroring
+numpy's *internal* conventions - per-element summation order matching
+`np.convolve`, so LLVM could not vectorize (no f64 reassociation). The
+stage bench (this session) showed the cost: of the Rust tracer's
+131 ms/frame, the five convolutions were 128 ms; eigen+NMS 3 ms,
+follow 5 ms. Meanwhile numpy's version - same math, same f64 - ran
+87 ms because its inner loop is C. The mirror had pinned the wrong
+thing as the contract.
+
+Fix, licensed by the new rule: `convolve_axis` restructured to
+accumulate per tap over contiguous lanes (identical per-element
+arithmetic up to f64 summation order, ~1e-14 relative; parity tests
+are stated in px and already tolerate 0.5 px). Measured on the same
+real m4 frame (`stage_timings_on_a_saved_m4_frame`, --ignored):
+
+| stage | before | after |
+|---|---|---|
+| conv ×5 | 128 ms | 31.8 ms |
+| trace total | 131 ms | 51 ms |
+| ridge points / curves / tracks | 6110 / 8 / 7 | 6110 / 8 / 7 |
+
+(57.4 ms on the first rep - cache; 31.7-31.8 steady.) Decision-level
+output on the real frame is unchanged. Tests: Rust 164+4+2 green,
+Python 413 green (skipped=2) with the 3 Python↔Rust parity tests
+passing under the new summation order.
