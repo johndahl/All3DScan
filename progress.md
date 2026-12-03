@@ -3907,3 +3907,29 @@ better than 2%? (open, pending the tape gauge); is the 7 mm reference-plane
 offset real and constant? (open); does curves beat band on curved objects
 in daily use? (open, unevidenced); does the line laser's eye-invisibility
 matter for operator guidance in the README? (open, cheap to check).
+
+## BENCH-01 dropped (2026-12-04, bench operator's decision)
+
+The lateral-span audit is closed **without a verdict**. Three reading devices
+failed on imaging physics, not on the scanner: the steel rule's graduations
+cannot be read through this imaging chain (two comb estimators of the rule's
+own ticks self-contradict); white and green tape are indistinguishable from
+the card in IR (grey 16.0-16.2 everywhere, measured); marker ink showed no
+band at any exposure and is in any case confounded by the tilted card's own
+shadow under the only fill this unit has. The flush-paper-strip gauge remains
+the designed path if anyone revisits.
+
+What the aborted run banked, all of it measured and recorded in the BENCH-01
+run log: 7 lines traced at a new ~200 mm placement; the neighbour-gap pixel
+fingerprint matching the fit's prediction exactly (identity decode held);
+observed outer-line separations **~1.4% wider in pixels than the fit
+predicts, at any distance**; triangulation depth of the card at **193 mm
+where the rule reads 200 mm to the front face**.
+
+Unresolved by the drop, and it must be said plainly: **the lateral scale of
+this calibration has never been audited.** `fx` could be right to 0.1% or off
+by 5%; no measurement here can tell. Every XYZ output keeps the
+"depth trusted, lateral provisional" caveat; the two numbers above (~1.4%
+span offset, ~7 mm distance offset) are the closest this project came to an
+answer and stay open. The bench operator chose to stop rather than keep
+building gauges; that is recorded as a decision, not a deferral.

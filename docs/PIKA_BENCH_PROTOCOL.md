@@ -58,10 +58,13 @@ session; do not write readings into this one.
 
 ## BENCH-01 - lateral scale at one distance
 
-**Status: run 2026-12-04, not scored - the reading device failed, not the
-scanner. See the run log at the end of this section before re-running; the
-manual rule-reading steps below are replaced by the tape-gauge method found
-there.**
+**Status: DROPPED 2026-12-04 by the bench operator after one partial run
+and three failed gauges (steel rule unreadable through the imaging chain,
+white/green tape invisible in IR, marker ink confounded by card-tilt
+shadows). Do not re-run unless a flush-to-card gauge goes on the rig; the
+lateral-scale caveat in `plan.md` stays open either way. The run log at the
+end of this section is kept as evidence of what was measured before the
+stop.**
 
 ### Purpose
 

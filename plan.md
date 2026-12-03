@@ -85,11 +85,17 @@ item below must be turned into the script-plus-instructions form required by
 the standing rule before it is run; where the script does not exist yet, that
 is the first work item of the step.
 
-1. **Lateral span measurement** — close the calibration's own numbers
-   (14.4–15.2 mm between neighbouring lines, 88.30 mm first-to-last at
-   250 mm) against the target with a steel rule, pass to
-   `--lateral-span-mm`. The disagreement is the focal length's error
-   directly; until then XYZ is provisional and only depth is trusted.
+1. **Lateral span measurement** — **dropped by the bench operator
+   (2026-12-04)** after two gauge attempts failed on imaging physics
+   (tape/ink invisible in IR, card-tilt shadows) - see the BENCH-01 run
+   log in `docs/PIKA_BENCH_PROTOCOL.md`, which stays as evidence. The
+   consequence stands and is not retired with the test: XYZ stays
+   provisional and only depth is trusted, because no measurement has ever
+   audited the lateral scale. What the aborted run did bank: observed
+   outer-line separations ~1.4% wider in pixels than the fit predicts at
+   any distance, and a 193 mm triangulation depth where the rule reads
+   200 mm - both unresolved. If anyone ever revisits it, the flush-paper
+   strip gauge is the designed path.
 2. **End-to-end sweep by the tool** — run `tools/pika_collect_distance.py`
    through the whole capture half (state check, control run, lit run) on a
    real bench; so far that code path has only ever run inside a test.
