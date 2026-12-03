@@ -244,3 +244,27 @@ directory.
 ```sh
 python3 tools/re_probe/pika_fixture_extract.py captures/pika-laser-startup.pcapng --set
 ```
+
+## `m5-lateral` - BENCH-01 first run, 2026-12-04 (partial, not scored)
+
+New placement: A4 card on the table, rule read 200 mm from the unit
+(1 mm graduations). Ran under `pika_capture.py` with the unit verified
+clean before and after (`state: clean`, exposure 1000, Laser Lines Scan).
+Full run log lives at BENCH-01 in `docs/PIKA_BENCH_PROTOCOL.md`.
+
+| Directory | Frames | What it is |
+|---|---|---|
+| `flat-lit` | 32 | line-mode-0 at the new placement; all frames line-like, 7 lines traced |
+| `flat-control` | 32 | all gates dark; max 18 - used as the subtraction control |
+| `rule-check` | 32 | rule propped on the card; rule invisible in a laser-only scene (greys 16-18) |
+| `rule-check-flood` | 16 | gate 6 ('flood') produces no light at all on this unit |
+| `rule-check-fill` | 16 | gate 156 fill at exposure 1200: card + rule visible |
+| `rule-check-fill3000` | 16 | same at exposure 3000, rule too low in frame |
+| `rule-check-fill3000b` | 16 | rule raised; scale band rows ~530-590, inside the ±100-row window |
+| `lines-rule-e1000` | 32 | lines (preset 0) + gate 156 fill together; 19 lit / 13 dark |
+
+Not scored: the rule's graduations could not be read through the imaging
+chain to the needed 0.5 mm (two comb estimators self-contradict; card
+texture sits at tick frequency). The tape-gauge completion path is in the
+protocol. `flat-lit` + `flat-control` remain valid raw material for a
+re-score without re-capturing the span itself.
