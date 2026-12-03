@@ -3976,3 +3976,39 @@ f32 + scratch-arena CPU work still applies first.
 The mock proxy stays in `pika_gpu_profile.py` — it is still the only
 way to watch the O(model) term grow — but it now points at this bench
 so nobody sets a priority from it again.
+
+## 2026-12-04 — tracer CPU work: scratch arena, then f32 — 51 ms to 33 ms per frame
+
+With 11c measured out (see above), the tracer is the live per-frame
+cost. Two CPU increments, each gated on the real m4 frame:
+
+1. **Scratch arena.** `ridge_points` allocated eleven 1.2M-element
+   buffers per frame; they are now a thread-local arena resized in
+   place. The convolution's first kernel tap seeds the accumulator
+   instead of accumulating onto zeroed memory (`0.0 + x` is `x` bit for
+   bit, so the f64 reference path is unchanged to the bit). First
+   attempt *regressed* 3 ms: fresh mallocs are noalias to LLVM and the
+   fused eigen loop vectorized; arena field accesses are not, and it
+   stopped vectorizing. Fixed by taking the fused loop and the NMS
+   pass as plain functions over slices (references carry noalias).
+   Net 50.9 -> 48.6 ms.
+2. **f32 working buffers.** The conv/eigen/NMS machinery is now
+   generic over a private `Scalar` trait; the production path runs it
+   in f32 (8-bit images; f64 stays as the reference path the stage
+   bench exercises). Halving the conv's memory traffic is the whole
+   win: ridge stage 41 -> 24 ms, **total 51 -> 33 ms per m4 frame**,
+   with identical ridge point count (6110), curves (8) and tracks (7)
+   on the real frame.
+
+Parity: the python<->rust tracer parity tests state their tolerances
+in consumer units (mid within 0.5 px, arc within 3 px, slope/residual/
+width/peak within 0.2) - which is exactly the language that licenses
+f32 arithmetic - and they pass, 416 python tests green. Rust 180
+passed / 3 ignored. GUI 293 OK (skipped=15) against the rebuilt
+extension. The Rust mirror is now ~3x faster than the Python
+prototype it was validated against; the prototype stays the bench
+harness, not the specification.
+
+Remaining per-frame: conv x5 in f32 (~15 ms inside ridge), follow
+5 ms, axis/rotate ~3 ms. The GPU candidate (11d) is these convolutions
+plus eigen; the CPU number it must beat is now 24 ms, not 51.

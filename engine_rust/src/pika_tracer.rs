@@ -152,6 +152,75 @@ fn gaussian_derivatives(sigma: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     (g, g1, g2)
 }
 
+/// The working scalar of the convolution/eigen/NMS machinery. It runs
+/// in f64 on the reference path and in f32 on the production path:
+/// the images are 8-bit, and halving the memory traffic of the five
+/// convolutions is the win, with an error budget (~1e-7 relative on
+/// values under 256) far inside the consumer-unit parity the tracer
+/// tests state (px and 0.2-strength, not ulps).
+trait Scalar:
+    Copy
+    + PartialOrd
+    + std::ops::Add<Output = Self>
+    + std::ops::Sub<Output = Self>
+    + std::ops::Mul<Output = Self>
+    + std::ops::Neg<Output = Self>
+    + std::ops::Div<Output = Self>
+    + std::ops::AddAssign
+{
+    const ZERO: Self;
+    fn from_f64(value: f64) -> Self;
+    fn to_f64(self) -> f64;
+    fn sqrt(self) -> Self;
+    fn abs(self) -> Self;
+    fn max(self, other: Self) -> Self;
+    fn is_finite(self) -> bool;
+}
+
+impl Scalar for f64 {
+    const ZERO: f64 = 0.0;
+    fn from_f64(value: f64) -> f64 {
+        value
+    }
+    fn to_f64(self) -> f64 {
+        self
+    }
+    fn sqrt(self) -> f64 {
+        f64::sqrt(self)
+    }
+    fn abs(self) -> f64 {
+        f64::abs(self)
+    }
+    fn max(self, other: f64) -> f64 {
+        f64::max(self, other)
+    }
+    fn is_finite(self) -> bool {
+        f64::is_finite(self)
+    }
+}
+
+impl Scalar for f32 {
+    const ZERO: f32 = 0.0;
+    fn from_f64(value: f64) -> f32 {
+        value as f32
+    }
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+    fn sqrt(self) -> f32 {
+        f32::sqrt(self)
+    }
+    fn abs(self) -> f32 {
+        f32::abs(self)
+    }
+    fn max(self, other: f32) -> f32 {
+        f32::max(self, other)
+    }
+    fn is_finite(self) -> bool {
+        f32::is_finite(self)
+    }
+}
+
 /// True-convolve `data` along `axis` with a 1-D kernel, edge-replicated,
 /// keeping the original shape - the same function `np.convolve(padded,
 /// kernel, 'valid')` over an edge-padded array computes, kernel flip
@@ -168,13 +237,13 @@ fn gaussian_derivatives(sigma: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
 /// reading expressed that way. The old bit-fidelity-to-numpy form cost
 /// 128 ms/frame in scalar loops; this form is the CPU-side answer
 /// before any GPU port.
-fn convolve_axis(
-    data: &[f64],
+fn convolve_axis<T: Scalar>(
+    data: &[T],
     rows: usize,
     cols: usize,
-    kernel: &[f64],
+    kernel: &[T],
     axis: usize,
-    out: &mut Vec<f64>,
+    out: &mut Vec<T>,
 ) {
     let m = kernel.len();
     let radius = (m - 1) / 2;
@@ -182,7 +251,7 @@ fn convolve_axis(
         !std::ptr::eq(out.as_ptr(), data.as_ptr()),
         "convolve_axis cannot write into its own input"
     );
-    out.resize(rows * cols, 0.0);
+    out.resize(rows * cols, T::ZERO);
     // np.convolve: out[i] = sum_k kernel[k] * padded[i + m - 1 - k],
     // with padded clamped to the edge. Restructured: for each tap k,
     // add kernel[k] * (a whole contiguous source line) into the output
@@ -238,7 +307,7 @@ fn convolve_axis(
                 if c >= radius && c < cols - radius {
                     continue;
                 }
-                let mut sum = 0.0;
+                let mut sum = T::ZERO;
                 for k in 0..m {
                     let source = (c as isize + (m - 1 - k) as isize - radius as isize)
                         .clamp(0, cols as isize - 1) as usize;
@@ -251,7 +320,7 @@ fn convolve_axis(
         // Degenerately narrow frame: the clamped form everywhere.
         for r in 0..rows {
             for c in 0..cols {
-                let mut sum = 0.0;
+                let mut sum = T::ZERO;
                 for k in 0..m {
                     let source = (c as isize + (m - 1 - k) as isize - radius as isize)
                         .clamp(0, cols as isize - 1) as usize;
@@ -273,14 +342,14 @@ fn smooth_deriv(image: &[f64], rows: usize, cols: usize, row_kernel: &[f64], col
     out
 }
 
-fn smooth_deriv_into(
-    image: &[f64],
+fn smooth_deriv_into<T: Scalar>(
+    image: &[T],
     rows: usize,
     cols: usize,
-    row_kernel: &[f64],
-    col_kernel: &[f64],
-    tmp: &mut Vec<f64>,
-    out: &mut Vec<f64>,
+    row_kernel: &[T],
+    col_kernel: &[T],
+    tmp: &mut Vec<T>,
+    out: &mut Vec<T>,
 ) {
     convolve_axis(image, rows, cols, row_kernel, 0, tmp);
     convolve_axis(tmp, rows, cols, col_kernel, 1, out);
@@ -294,16 +363,17 @@ fn smooth_deriv_into(
 /// reentrantly, so the single borrow per call is enough.
 #[derive(Default)]
 struct TracerScratch {
-    lxx: Vec<f64>,
-    lyy: Vec<f64>,
-    lxy: Vec<f64>,
-    lx: Vec<f64>,
-    ly: Vec<f64>,
-    tmp: Vec<f64>,
-    strength: Vec<f64>,
-    nx: Vec<f64>,
-    ny: Vec<f64>,
-    offset: Vec<f64>,
+    src: Vec<f32>,
+    lxx: Vec<f32>,
+    lyy: Vec<f32>,
+    lxy: Vec<f32>,
+    lx: Vec<f32>,
+    ly: Vec<f32>,
+    tmp: Vec<f32>,
+    strength: Vec<f32>,
+    nx: Vec<f32>,
+    ny: Vec<f32>,
+    offset: Vec<f32>,
     keep: Vec<bool>,
 }
 
@@ -330,27 +400,34 @@ pub fn ridge_points(
         return Vec::new();
     }
     let (g, g1, g2) = gaussian_derivatives(sigma);
+    let g: Vec<f32> = g.iter().map(|v| *v as f32).collect();
+    let g1: Vec<f32> = g1.iter().map(|v| *v as f32).collect();
+    let g2: Vec<f32> = g2.iter().map(|v| *v as f32).collect();
     SCRATCH.with(|cell| {
         let sc = &mut *cell.borrow_mut();
-        smooth_deriv_into(&image.values, rows, cols, &g, &g2, &mut sc.tmp, &mut sc.lxx);
-        smooth_deriv_into(&image.values, rows, cols, &g2, &g, &mut sc.tmp, &mut sc.lyy);
-        smooth_deriv_into(&image.values, rows, cols, &g1, &g1, &mut sc.tmp, &mut sc.lxy);
-        smooth_deriv_into(&image.values, rows, cols, &g, &g1, &mut sc.tmp, &mut sc.lx);
-        smooth_deriv_into(&image.values, rows, cols, &g1, &g, &mut sc.tmp, &mut sc.ly);
-
         let n = rows * cols;
+        sc.src.resize(n, 0.0);
+        for (to, from) in sc.src.iter_mut().zip(image.values.iter()) {
+            *to = *from as f32;
+        }
+        smooth_deriv_into(&sc.src, rows, cols, &g, &g2, &mut sc.tmp, &mut sc.lxx);
+        smooth_deriv_into(&sc.src, rows, cols, &g2, &g, &mut sc.tmp, &mut sc.lyy);
+        smooth_deriv_into(&sc.src, rows, cols, &g1, &g1, &mut sc.tmp, &mut sc.lxy);
+        smooth_deriv_into(&sc.src, rows, cols, &g, &g1, &mut sc.tmp, &mut sc.lx);
+        smooth_deriv_into(&sc.src, rows, cols, &g1, &g, &mut sc.tmp, &mut sc.ly);
+
         sc.strength.resize(n, 0.0);
         sc.nx.resize(n, 0.0);
         sc.ny.resize(n, 0.0);
         sc.offset.resize(n, 0.0);
         sc.keep.resize(n, false);
         let TracerScratch {
-            lxx, lyy, lxy, lx, ly, tmp: _, strength, nx, ny, offset, keep,
+            src: _, lxx, lyy, lxy, lx, ly, tmp: _, strength, nx, ny, offset, keep,
         } = sc;
         eigen_and_flags(
             n,
-            min_strength,
-            max_offset,
+            min_strength as f32,
+            max_offset as f32,
             lxx,
             lyy,
             lxy,
@@ -373,11 +450,11 @@ pub fn ridge_points(
                 }
                 let shift = offset[i];
                 points.push(RidgePoint {
-                    row: r as f64 + shift * ny[i],
-                    col: c as f64 + shift * nx[i],
-                    strength: strength[i],
-                    tx: -ny[i],
-                    ty: nx[i],
+                    row: (r as f32 + shift * ny[i]) as f64,
+                    col: (c as f32 + shift * nx[i]) as f64,
+                    strength: strength[i] as f64,
+                    tx: -(ny[i] as f64),
+                    ty: nx[i] as f64,
                 });
             }
         }
@@ -389,27 +466,30 @@ pub fn ridge_points(
 /// keep flags. A plain function over slices on purpose: references carry
 /// noalias to LLVM, which the fused loop needs to vectorize; reads back
 /// through the arena struct's fields do not, and cost ~4 ms/frame.
-fn eigen_and_flags(
+fn eigen_and_flags<T: Scalar>(
     n: usize,
-    min_strength: f64,
-    max_offset: f64,
-    lxx: &[f64],
-    lyy: &[f64],
-    lxy: &[f64],
-    lx: &[f64],
-    ly: &[f64],
-    strength: &mut [f64],
-    nx: &mut [f64],
-    ny: &mut [f64],
-    offset: &mut [f64],
+    min_strength: T,
+    max_offset: T,
+    lxx: &[T],
+    lyy: &[T],
+    lxy: &[T],
+    lx: &[T],
+    ly: &[T],
+    strength: &mut [T],
+    nx: &mut [T],
+    ny: &mut [T],
+    offset: &mut [T],
     keep: &mut [bool],
 ) {
+    let four = T::from_f64(4.0);
+    let half = T::from_f64(0.5);
+    let tiny = T::from_f64(1e-9);
     for i in 0..n {
         let trace = lxx[i] + lyy[i];
         let det = lxx[i] * lyy[i] - lxy[i] * lxy[i];
-        let disc = (trace * trace - 4.0 * det).max(0.0).sqrt();
-        let lam_hi = 0.5 * (trace + disc);
-        let lam_lo = 0.5 * (trace - disc);
+        let disc = (trace * trace - four * det).max(T::ZERO).sqrt();
+        let lam_hi = half * (trace + disc);
+        let lam_lo = half * (trace - disc);
         let dominant = if lam_hi.abs() >= lam_lo.abs() { lam_hi } else { lam_lo };
 
         // Eigenvector of the dominant eigenvalue, from whichever of the two
@@ -420,7 +500,7 @@ fn eigen_and_flags(
         let a_norm = (a_x * a_x + a_y * a_y).sqrt();
         let b_norm = (b_x * b_x + b_y * b_y).sqrt();
         let (x, y) = if a_norm >= b_norm { (a_x, a_y) } else { (b_x, b_y) };
-        let norm = a_norm.max(b_norm).max(1e-9);
+        let norm = a_norm.max(b_norm).max(tiny);
         nx[i] = x / norm;
         ny[i] = y / norm;
 
@@ -435,14 +515,14 @@ fn eigen_and_flags(
 }
 
 /// Non-maximum suppression along the normal, in place in `keep`.
-fn suppress(
+fn suppress<T: Scalar>(
     rows: usize,
     cols: usize,
     suppress_radius: usize,
     keep: &mut [bool],
-    nx: &[f64],
-    ny: &[f64],
-    strength: &[f64],
+    nx: &[T],
+    ny: &[T],
+    strength: &[T],
 ) {
     for step in 1..=suppress_radius {
         for sign in [-1.0, 1.0] {
@@ -452,8 +532,10 @@ fn suppress(
                     if !keep[i] {
                         continue;
                     }
-                    let near = ((r as f64) + sign * step as f64 * ny[i]).round_ties_even();
-                    let ncol = ((c as f64) + sign * step as f64 * nx[i]).round_ties_even();
+                    let near =
+                        ((r as f64) + sign * step as f64 * ny[i].to_f64()).round_ties_even();
+                    let ncol =
+                        ((c as f64) + sign * step as f64 * nx[i].to_f64()).round_ties_even();
                     let inside =
                         near >= 0.0 && near < rows as f64 && ncol >= 0.0 && ncol < cols as f64;
                     if inside {
