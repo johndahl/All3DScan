@@ -184,16 +184,98 @@ is the first work item of the step.
    *Step 5, first attempt (2026-12-04):* the first shaped-target capture
    (BENCH-07 - a 40 mm sphere, nearest point taped at 175 mm) could not
    make the decision. The ball is lit and detected (4 arcs in every
-   observation), but the fan-phase filter drops the arcs as off-grid,
-   both tracers stop at the silhouette, and the reconstruction returns
-   only the wall. Before the tracer decision can be made on shaped
-   captures: the fan gate must stop starving non-planar segments, and
-   tracing must handle (or legitimately refuse) the silhouette
-   occlusion break. Driver and full run log:
-   `tools/pika_shape_test.py`, BENCH-07 in `docs/PIKA_BENCH_PROTOCOL.md`.
+   observation), but the arcs die in the ridge detector (Hessian
+   strength 4.85 vs the 5.03 seed floor), then would die again at
+   `min_length` and the follow window; the reconstruction returns only
+   the wall. The prereqs are steps 8-10; the decision waits for step 11.
+   Driver and full run log: `tools/pika_shape_test.py`, BENCH-07 in
+   `docs/PIKA_BENCH_PROTOCOL.md`.
    Fitting the calibration (`--fit`,
    cross-validation) stays Python: it is bench harness, and its JSON is
    a pipeline *input*, not a pipeline stage.
+8. **Step 5 prereq A — ridges at every line width (scale-space ridge
+   detection)** — the ball capture killed the arcs at the ridge detector,
+   measured 2026-12-04: the arcs' Hessian strength maxes at 4.85 and the
+   seed floor is `max(RIDGE_MIN_STRENGTH, min_signal)` = 5.03. The floor
+   is dimensionally wrong - it compares a curvature (levels/px^2) to a
+   signal level (levels) - so any line wider than ~3 px is penalised
+   quadratically for being wide, and a line lit at a grazing angle (a
+   curved surface) is soft AND dim. What the literature does (named from
+   established work, not fetched this session):
+   - Steger (PAMI 1998), "unbiased detector of curvilinear structures"
+     - already the shape of our detector, but run at ONE sigma;
+   - Lindeberg's scale-space result: sigma^2 * lambda is the
+     scale-normalised, width-comparable ridge strength - run the Hessian
+     over a small ladder of sigmas and gate on the normalised value, not
+     the raw one;
+   - the laser-stripe-centre survey literature (Petkovic et al. 2013)
+     classifies the alternatives (threshold, matched filter/correlation,
+     parabolic, Gaussian, Steger); matched-filter extraction is the
+     known robust answer for wide soft stripes.
+   Implementation (Rust is the record: `engine_rust/src/pika_tracer.rs`,
+   with the Python prototype chain kept for A/B): a sigma ladder
+   (1.4/2.0/2.8), scale-normalised strength, and the amplitude question
+   (is there enough light?) separated from the curvature question (is
+   there a ridge at this width?) - each with its own threshold stated in
+   its own units. Gates, fixed before readings: the ball fixture
+   (`captures/step5-ball/`) yields >= 4 ridge chains in the ball region
+   (currently 0); the m4 wall scene yields the same 7 tracks with
+   positions unchanged within the existing parity tolerances; BENCH-03
+   cells A-F keep their fan/ghost behaviour (the ghost rejection lives
+   downstream and must not move).
+9. **Step 5 prereq B — following curves: tangent stepping and a
+   breakpoint policy** - with seeds present, two further limits bite
+   (measured on the same fixture): `min_length = 0.25 x extent` deletes
+   every ball arc (they run 100-180 px), and the follow window (+/-4 px
+   per 2 rows) caps slope near 2 px/row, less than an arc's ends need.
+   Standard practice, again named from the literature: predictive
+   tracking - step along the LOCAL tangent, not along rows; predict the
+   next position from the local direction (constant-velocity model in
+   tracking terms, Bar-Shalom; the weld-seam tracking literature is the
+   industrial cousin), and widen the search gate by prediction
+   uncertainty rather than by a constant. Breakpoints: a line that
+   JUMPS discontinuously is an occlusion edge - a real feature of the
+   scene, not a gap to interpolate. The policy to state and implement:
+   close the segment at the break, re-acquire downstream as a NEW
+   segment of the SAME line identity if the tangent extrapolation finds
+   it inside the gate, otherwise start a new candidate; never emit
+   interpolated points across a breakpoint. `min_length` becomes a
+   per-segment minimum sized in line widths (a segment must span >= 8
+   widths to measure a position honestly), not a fraction of the frame.
+   Also model-free curve tracing for laser triangulation (Sudarsino &
+   Verbeek 2002) is the direct published precedent for following
+   triangular-range curves without assuming their shape. Same gate
+   discipline: Rust first, Rust unit tests (synthetic arcs, silhouette
+   jump, arc-length stepping), Python<->Rust parity in consumer units
+   (0.5 px / 1e-6 slope as today), and the ball fixture shows wall
+   segments ending at row ~510 and arc segments STARTING as separate
+   tracks.
+10. **Step 5 prereq C - per-track identity at the track's own depth** -
+    increment G decodes identity against the calibration predicted at
+    one scene distance. A ball + wall scene has two surfaces in one
+    frame: wall tracks at ~330 mm and arcs at 175-215 mm, both legal
+    instances of the SAME fan lines. The association must iterate: seed
+    depth from the scene claim, match, re-estimate each track's depth
+    from its own across, re-match - a per-track fixed point, standard
+    data-association practice (gate each detection against each track's
+    prediction, not against a global grid). The calibration model itself
+    already supports this: `predict_across`/`depth_at` are per-point
+    inverses, no plane is assumed. Gate: the ball fixture decodes wall
+    AND arc tracks to the same seven identities; m4 (flat, single
+    surface) is bit-for-bit unchanged.
+11. **Step 5 re-run and the tracer decision** - only after 8-10: re-run
+    BENCH-07 on the ball (scoring already in `tools/pika_shape_test.py`:
+    a sphere cluster must EXIST, then radius vs known diameter - the
+    scale-tolerant check - then front pole vs tape), plus a gentle-curve
+    target (a cylinder - separates "fan gate over-removes" from "ridge
+    detector starves") and a step edge (tests the breakpoint policy as
+    output: two segments, no interpolated points). Then, and not before,
+    the step 7 tracer decision can be made on shape, not on starvation.
+    The fan-phase gating itself stays at observation level as designed
+    (it fixes the alternating fans); the correction measured today is
+    that in one-group scenes it never touched the traced image, and the
+    starvation claim in the first BENCH-07 log named the wrong stage -
+    the ridge detector was the gate that mattered here.
 
 Only after milestone 5 is qualified: milestone 6 (native sensor backend) and
 onward. With increment G (step 4) closed, the gate on advertising scanning is

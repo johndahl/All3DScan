@@ -821,31 +821,40 @@ the working model and the capture share readback). Captures:
 | --- | --- |
 | Calibration guard | m4 model (exposure 1000) **refused** the exposure-300 capture. Correct refusal, recorded. |
 | Detector | 11 lines per observation in every observation: 7 wall segments + 4 ball arcs. **The ball is lit and seen.** |
-| Fan gate | one grid (pitch 89.32) fits the 7 wall lines; the 4 arcs sit off it and are filtered. 11 -> 7 before tracing. |
-| Tracers | both band and curves trace the 7 survivors and stop at the ball silhouette (track bottoms rows 508-515 where the ball begins). Neither follows an arc. |
+| Fan gate | one grid (pitch 89.32) fits the 7 wall lines; the 4 arcs sit off it and are filtered **from the summary's line list**. One group, so no observation was dropped: the traced image still contained the arcs. |
+| Ridge detector | **the arcs die here** (measured same day, correction below): arcs' Hessian strength maxes at 4.85, the seed floor is max(RIDGE_MIN_STRENGTH, min_signal) = 5.03. 0 ridge seeds in the ball region despite 5,540 above-threshold pixels. |
+| Tracers | both band and curves trace the wall only, and stop at the ball silhouette (track bottoms rows 508-515 where the ball begins). Even with seeds, `min_length` (0.25 x extent = 240 px; arcs run 100-180 px) and the +/-4 px per 2 rows follow window (slope cap ~2 px/row) would drop the arcs. |
 | Reconstruction | both clouds carry only the wall: z 328-330 mm, 73 points (band) / 206 (curves). No sphere-sized cluster exists. |
 
 What this establishes, at the layer the user operates:
 
 - **Observed**: on this scene the pipeline never reconstructs the ball.
-  The failure is upstream of depth - the fan-phase filter (added for
-  BENCH-03's alternating fans) is a planarity gate: it keeps lines on
-  the flat-wall grid and drops line segments that a curved surface has
-  moved off it. On flat targets that filter is a fix; on curved ones it
-  removes exactly what the curve tracer would need.
+  The failure is upstream of depth.
+- **Corrected the same day** (measured, not inferred): the first write-up
+  of this log blamed the fan-phase filter for starving the tracer. That
+  was wrong for this capture - with a single fan group the filter only
+  prunes the summary's `lines` list, and the traced image retained the
+  arcs. The stage that actually zeroed the arcs is the ridge detector:
+  its seed floor (5.03) is `min_signal`, which compares a curvature
+  (levels/px^2) to a light level (levels), and the arcs' curvature
+  maxes at 4.85. The fan filter remains a planarity gate in principle
+  (it filters the line list by grid membership), but the ball died of a
+  different cause.
 - **Observed**: the occlusion break at the silhouette is large. Wall
   segments end where the ball begins; the arcs restart tens of pixels
-  off the wall grid. Even without the fan gate, the tracer would have
-  to bridge an occlusion discontinuity, which it does not try.
+  off the wall grid. No tracer attempts to bridge or reason about such
+  a break.
 - **Therefore**: the tracer decision (curves vs band as production
   default) cannot be made on this capture as analyzed - both tracers
   are starved of ball data before either gets to show its difference.
   Band did trace 16-22 rows per wall track where curves kept 252-339,
   which is direction-of-travel evidence, not a shape verdict.
 
-The consequence - the fan gate must not starve non-planar segments -
-is a software decision, not a bench measurement: see `progress.md`
-2026-12-04.
+The consequence - the ridge detector must see wide soft stripes, the
+tracer must keep short curved segments, and the silhouette break needs
+a stated policy - is a software decision, not a bench measurement:
+steps 8-11 in `plan.md`, with the literature each part leans on named
+there.
 
 ---
 

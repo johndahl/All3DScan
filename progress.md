@@ -4272,3 +4272,38 @@ plan step 7 annotated.
 - Do the wall points themselves differ band vs curves? partial - the
   row-retention gap is large, but shape-accuracy on the wall was
   already covered by m4 parity.
+
+### Correction, same day: the ball died in the ridge detector, not the fan gate
+
+The entry above blamed the fan-phase filter for starving the tracer of
+the ball arcs. Measured afterwards, that attribution is **wrong for
+this capture** and gets corrected here rather than silently:
+
+- This scene classified as **one** fan group, so `keep = all
+  observations`: the fan filter only pruned the summary's `lines` list
+  (11 -> 7) and **the traced image still contained the arcs**.
+- The stage that zeroed the arcs is `ridge_points`: in the ball region
+  the Hessian strength maxes at **4.85**, the seed floor is
+  `max(RIDGE_MIN_STRENGTH, min_signal)` = **5.03**. 5,540
+  above-threshold pixels there produce **0 ridge seeds**. The floor is
+  dimensionally wrong - a curvature (levels/px^2) gated by a light
+  level (levels) - so wide soft stripes (grazing light on a curved
+  surface) cannot pass, thin bright ones always do.
+- Two further limits were found by reading the tracer and will bite
+  even with seeds: `min_length = 0.25 x extent` (240 px) deletes every
+  arc (they run 100-180 px), and the follow window (+/-4 px per 2 rows)
+  caps slope near 2 px/row, below what an arc's ends need.
+- The fan gate stays exactly where it is: it is correct as
+  observation-level decoding of the alternating fans. The planarity
+  worry is real only for its `lines`-list filtering, which no
+  geometric consumer reads.
+
+The BENCH-07 run log in `docs/PIKA_BENCH_PROTOCOL.md` is corrected to
+match. The implementation response - scale-normalised multi-sigma ridge
+detection (Steger + Lindeberg in the literature), tangent-stepped
+following with a breakpoint policy (predictive tracking; Sudarsino &
+Verbeek's model-free laser-curve tracing is the direct published
+precedent), per-track identity at each track's own depth, then the
+step 5 re-run - is planned as steps 8-11 of `plan.md`, with the fixture
+gates fixed before any readings: >= 4 ridge chains in the ball region,
+m4 wall unchanged, BENCH-03 cells unchanged.
