@@ -1360,18 +1360,21 @@ mod all3dscan_engine {
     /// frames the summarize phase wants, checking that they are one
     /// movie rather than a pile of frames. Shared by `pika_summarize`
     /// and `pika_reconstruct`, which is the same phase plus the fit.
-    /// Returns the summary and the frame's (width, height).
-    fn summarize_from_frames<'py>(
+    /// Copies out of the Python arrays while the GIL is held; the
+    /// compute then runs off it (`py.detach`), because a live
+    /// window's capture thread must not stall behind a reconstruction.
+    /// Returns owned frames and the frame's (width, height).
+    fn grays_from_frames<'py>(
         lit_frames: &[PyArrayLike2<'py, u8, AllowTypeChange>],
         ambient_frames: &[PyArrayLike2<'py, u8, AllowTypeChange>],
         control_mean: Option<&PyArrayLike2<'py, f64, AllowTypeChange>>,
-        min_signal: Option<f64>,
-        saturated_at: f64,
-        min_prominence: f64,
-        min_separation: usize,
-        trace: bool,
-        tracer: &str,
-    ) -> PyResult<(crate::pika_summary::SceneSummary, usize, usize)> {
+    ) -> PyResult<(
+        Vec<pika_tracer::Gray>,
+        Vec<pika_tracer::Gray>,
+        Option<pika_tracer::Gray>,
+        usize,
+        usize,
+    )> {
         if lit_frames.len() != ambient_frames.len() {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "{} lit frames and {} ambient frames: an observation needs \
@@ -1428,20 +1431,7 @@ mod all3dscan_engine {
             let array = control.as_array();
             pika_tracer::Gray::new(array.nrows(), array.ncols(), array.iter().copied().collect())
         });
-        let summary = crate::pika_summary::summarize(
-            &patterns,
-            &lits,
-            width,
-            height,
-            min_signal,
-            saturated_at,
-            min_prominence,
-            min_separation,
-            trace,
-            tracer,
-            control.as_ref(),
-        );
-        Ok((summary, width, height))
+        Ok((patterns, lits, control, width, height))
     }
 
     /// The summarize phase, whole, in one call: lit/ambient periods in,
@@ -1477,18 +1467,25 @@ mod all3dscan_engine {
         tracer: &str,
         control_mean: Option<PyArrayLike2<'py, f64, AllowTypeChange>>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let (summary, _width, _height) = summarize_from_frames(
-            &lit_frames,
-            &ambient_frames,
-            control_mean.as_ref(),
-            min_signal,
-            saturated_at,
-            min_prominence,
-            min_separation,
-            trace,
-            tracer,
-        )?;
+        let (patterns, lits, control, width, height) =
+            grays_from_frames(&lit_frames, &ambient_frames, control_mean.as_ref())?;
         let control_given = control_mean.is_some();
+        let tracer = tracer.to_owned();
+        let summary = py.detach(move || {
+            crate::pika_summary::summarize(
+                &patterns,
+                &lits,
+                width,
+                height,
+                min_signal,
+                saturated_at,
+                min_prominence,
+                min_separation,
+                trace,
+                &tracer,
+                control.as_ref(),
+            )
+        });
         let dict = PyDict::new(py);
         dict.set_item("min_signal", summary.min_signal)?;
         dict.set_item("min_signal_given", summary.min_signal_given)?;
@@ -1688,17 +1685,8 @@ mod all3dscan_engine {
         source: Option<&str>,
         settings_signature: Option<&str>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let (summary, width, height) = summarize_from_frames(
-            &lit_frames,
-            &ambient_frames,
-            control_mean.as_ref(),
-            min_signal,
-            saturated_at,
-            min_prominence,
-            min_separation,
-            trace,
-            tracer,
-        )?;
+        let (patterns, lits, control, width, height) =
+            grays_from_frames(&lit_frames, &ambient_frames, control_mean.as_ref())?;
         let text = if calibration.is_instance_of::<pyo3::types::PyString>() {
             let path = calibration.extract::<String>()?;
             std::fs::read_to_string(&path).map_err(|error| {
@@ -1714,14 +1702,35 @@ mod all3dscan_engine {
         };
         let calibration = crate::pika_reconstruct::Calibration::from_json(&text)
             .map_err(PyValueError::new_err)?;
-        let reconstruction = crate::pika_reconstruct::reconstruct(
-            &summary,
-            &calibration,
-            distance_mm,
-            Some((width, height)),
-            source.unwrap_or("?"),
-            settings_signature,
-        );
+        let tracer = tracer.to_owned();
+        let source = source.unwrap_or("?").to_owned();
+        let settings_signature = settings_signature.map(str::to_owned);
+        // The whole phase - difference, summary, decode, triangulation -
+        // runs detached from the interpreter (pyo3 0.30 detach), so a live window's frame delivery
+        // never queues behind a reconstruction.
+        let reconstruction = py.detach(move || {
+            let summary = crate::pika_summary::summarize(
+                &patterns,
+                &lits,
+                width,
+                height,
+                min_signal,
+                saturated_at,
+                min_prominence,
+                min_separation,
+                trace,
+                &tracer,
+                control.as_ref(),
+            );
+            crate::pika_reconstruct::reconstruct(
+                &summary,
+                &calibration,
+                distance_mm,
+                Some((width, height)),
+                &source,
+                settings_signature.as_deref(),
+            )
+        });
         let dict = PyDict::new(py);
         dict.set_item("status", &reconstruction.status)?;
         let points = PyList::empty(py);

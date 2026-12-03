@@ -3754,3 +3754,61 @@ gated on step 5's known-shape captures, still not taken. `pika_depth.py`
 and the GUI are unchanged — the Python chain still runs in production,
 and now provably agrees with an engine path that could replace all of
 it.
+
+## 2026-12-03 — The live Pika view switched to the engine phase
+
+A bench try of the app said the live view crawled: at most 1 Hz, points
+vanishing. Reading the loop back, the 1 Hz was `LIVE_RECON_GAP_S = 0.8`
+plus a ~0.5 s numpy phase **holding the GIL** — the floor was set at
+0.8 s precisely because the Python trace froze the capture thread
+while it ran. That reason died with `pika_reconstruct`; the gate that
+seemed to block the switch conflated two different switches.
+
+**What the gate really separates.** Step 7 gated "the switch" on step
+5's known-shape captures. Two things were folded in:
+
+- the **tracer decision** (band vs curves as default) — genuinely
+  needs known-shape captures, still gated, unchanged;
+- the **implementation switch** (who computes the same decisions) —
+  pinned not by new captures but by the whole-reconstruction parity
+  that had already passed: same tracer, same thresholds, same decode,
+  same refusal words. Waiting for step 5 to move *that* was my error,
+  and the user paid for it in a slow preview.
+
+**What changed.** `pika_preview.preview_for_periods` now makes one
+`all3dscan_engine.pika_reconstruct` call — the phase whole in Rust —
+instead of `pika_scene.summarize_patterns` + `pika_depth.reconstruct`;
+it builds the scene's settings signature exactly as the prototype
+does and maps the engine answer into the shape the window draws. The
+pyo3 bindings for `pika_reconstruct` and `pika_summarize` run their
+compute under `py.detach` (pyo3 0.30's name for releasing the GIL),
+so frame delivery no longer queues behind a reconstruction — the
+worker docstring's old worry about GIL starvation is now the
+*reason* to use the engine, not against it. `LIVE_RECON_GAP_S` came
+down 0.8 → 0.4 s, with the reason for the old floor recorded where it
+was set. `tracer="curves"` is plumbed through the live path but **not
+flipped**: that flag is step 5's decision, not this one.
+
+**Measured.** Whole live call (numpy handoff + phase + cloud mapping +
+plane fit) on the real m4 capture, 16 periods: **350 ms**, vs ~520 ms
+of phase alone plus GIL-hold before. Expected cadence ~0.7 s per
+result where the cycle was ~1.3 s. The 1 Hz itself was the floor, so
+the honest claim is "the floor and the job both came down", not
+"smooth".
+
+**The gate.** The six existing `LiveReconstructionTests` now run the
+engine path, and they are the right gate because they assert the
+outcomes, not the plumbing: the target recovered at 250±1 mm from
+live frames, flat to rms < 1 mm, three lines in three colours,
+"Matched 7 of 7 lines by position" in the warning, settings-mismatch
+refused, no-calibration and no-periods reported not raised. All pass.
+Suites: GUI 293 OK (skipped=15), Python tools 425 OK (skipped=2),
+cargo 180 passed / 2 ignored.
+
+**What this does NOT fix.** "Points often vanish" is the refusal
+policy, which is character-identical to before — a stale cloud under
+a fresh refusal was removed on purpose. If the refusals are frequent
+on the bench the cause is one of the refusal paths (settings drift,
+no tape distance so the anchor walk, target outside the 200–300 mm
+support), and it needs the banner text from a real run to pin which.
+That stays open.

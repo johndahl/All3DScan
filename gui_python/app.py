@@ -592,9 +592,11 @@ class LiveReconstructWorker(QObject):
     the offline preview does, and it is not quick enough to run on the GUI
     thread while frames are arriving: it would stall the feeds. So the window
     hands a snapshot of the periods it has paired to this worker and keeps
-    showing frames while it works. It is pure Python and numpy, so unlike the
-    Rust workers it does not release the GIL — which is why the window keeps at
-    most one job in flight and offers the next only when this one is back."""
+    showing frames while it works. The reconstruction itself runs whole in
+    the engine, detached from the interpreter (all3dscan_engine.
+    pika_reconstruct), so unlike the numpy path it replaces the capture
+    thread is not queued behind it; still one job at a time, because a
+    second job would only wait behind the first anyway."""
 
     # The token the job was sent with, the preview dict, and how long it took.
     reconstructed = pyqtSignal(object, object, float)
@@ -751,18 +753,21 @@ class MainWindow(QMainWindow):
     #: seen since the unit was opened.
     PIKA_SLOT_VOTE_WINDOW = 30
 
-    #: Periods kept for one live reconstruction. More periods trace more of the
-    #: lines, but tracing is pure Python and costs the UI thread nothing only
-    #: because it runs on its own worker — so the window is kept short and the
+    #: Periods kept for one live reconstruction. More periods trace more of
+    #: the lines, but the job, though it runs off the interpreter, is still
+    #: the slowest thing in the loop — so the window is kept bounded and the
     #: next reconstruction waits for this one.
     LIVE_PERIOD_WINDOW = 16
     #: Periods that must be paired before the first reconstruction is worth
     #: starting: fewer than this rarely traces every line the calibration needs.
     LIVE_RECON_MIN_PERIODS = 4
-    #: Seconds between reconstructions, so the feeds keep their frame rate while
-    #: the worker traces. A period that arrives during a reconstruction is kept
-    #: for the next one rather than queued behind it.
-    LIVE_RECON_GAP_S = 0.8
+    #: Seconds between reconstructions. The phase now runs in the engine off
+    #: the GIL (~0.3 s for a full window on this machine, measured), so this
+    #: is no longer the cost of a numpy trace holding the interpreter — it is
+    #: a floor that leaves the GUI thread time to draw each result and the
+    #: feeds time to paint. It was 0.8 s when the trace itself was ~0.5 s of
+    #: Python holding the GIL; that reason is gone, so the floor came down.
+    LIVE_RECON_GAP_S = 0.4
 
     TARGET_FPS = 30
     # Between scans the cameras stay live, so the scanner can be aimed and

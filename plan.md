@@ -158,6 +158,14 @@ is the first work item of the step.
    without a tape distance, refusal texts compared character for
    character, 2026-12-03). What is left is the switch itself, and it
    waits on step 5.
+   *Correction the same day:* that sentence conflated two switches.
+   The **implementation switch** — the phase moving to the engine while
+   the decisions stay identical, band tracer and all — is gated by
+   whole-reconstruction parity, and that parity had already passed.
+   It is done: the live Pika view runs `engine.pika_reconstruct`
+   (2026-12-03, `progress.md`). What still waits on step 5 is the
+   **tracer decision** — making curves the default, live or otherwise.
+   One flag (`tracer="curves"`) is wired but not flipped.
    Fitting the calibration (`--fit`,
    cross-validation) stays Python: it is bench harness, and its JSON is
    a pipeline *input*, not a pipeline stage.

@@ -10,6 +10,7 @@ on the bench, so XYZ is provisional even when the depth fit validates.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -241,18 +242,22 @@ def preview_for_directory(directory: str | Path,
 
 
 def preview_for_periods(periods, calibration_path, *, illumination=None,
-                        distance_mm=None, label="live"):
+                        distance_mm=None, label="live", tracer="lines"):
     """Reconstruct a live stream of lit/ambient periods into a cloud.
 
     This is the live counterpart of `preview_for_directory`. `periods` is an
     iterable of (ambient, lit) frame pairs - the two buffers of a Pika period
     the engine already separates, held in memory rather than read back off
-    disk. It runs the identical tracing (`pika_scene.summarize_patterns`) and
-    the identical calibration (`pika_depth.reconstruct`) the offline preview
-    runs, so a cloud built here is built the same way the offline preview
-    builds one from the same frames. There is no fusion and no tracking here:
-    it is one reconstruction of the periods handed to it, which is the whole
-    of what a live preview can honestly claim before tracking is qualified.
+    disk. The reconstruction itself runs in the engine, whole and in one
+    crossing: `all3dscan_engine.pika_reconstruct` takes the raw periods and
+    the calibration and returns the points, with the tracing, the threshold,
+    the identity decode and the triangulation all inside it (the pipeline is
+    straight - CLAUDE.md, 2026-12-03). The engine call runs detached from
+    the interpreter, so the capture thread is not stalled while it works.
+    This function assembles the arguments and maps the answer back into the
+    shape the window draws; `tools/pika_scene.py` and `tools/pika_depth.py`
+    are the prototypes the engine is pinned against, and they still run for
+    the offline preview.
 
     `illumination` is the device's current settings, as a summary reports
     them. `reconstruct` refuses a scene whose settings differ from the
@@ -261,7 +266,9 @@ def preview_for_periods(periods, calibration_path, *, illumination=None,
     was never fitted for. A live stream whose settings are not the
     calibration's comes back with no cloud and the reason in `problems`.
     """
-    patterns, lit_frames = [], []
+    import all3dscan_engine as engine  # compiled; imported on use like the tools
+
+    lit_frames, ambient_frames = [], []
     width = height = None
     for ambient, lit in periods:
         lit = np.asarray(lit, dtype=np.uint8)
@@ -275,7 +282,7 @@ def preview_for_periods(periods, calibration_path, *, illumination=None,
             raise ValueError("a period is %dx%d, not the %dx%d the others are"
                              % (lit.shape[1], lit.shape[0], width, height))
         lit_frames.append(lit)
-        patterns.append(pika_scene.pattern_difference(lit, ambient))
+        ambient_frames.append(ambient)
 
     problems = []
     calibration = None
@@ -287,33 +294,34 @@ def preview_for_periods(periods, calibration_path, *, illumination=None,
         except (OSError, ValueError) as exc:
             problems.append(str(exc))
 
-    summary = result = cloud = None
-    if not patterns:
-        status = "no-periods"
+    result = None
+    status = "no-periods" if not lit_frames else "no-preview"
+    if not lit_frames:
         problems.append("no lit/ambient periods to reconstruct")
-    else:
-        meta = {
-            "recording": label,
-            "fourcc": "GREY",
-            "width": width, "height": height,
-            "fps": None,
-            "buffers": 2 * len(patterns),
-            "observations": len(patterns),
-            "unlabelled_observations": 0,
-            "rejects": 0,
-            "cluster_gap": 0,
-            "cluster_noise": 0,
-            "illumination": illumination or {},
-        }
-        summary = pika_scene.summarize_patterns(patterns, lit_frames, width,
-                                                height, meta=meta)
-        if calibration is not None:
-            result = pika_depth.reconstruct(summary, calibration,
-                                            distance_mm=distance_mm)
+    elif calibration is not None:
+        # The scene's settings signature, built exactly as the prototype
+        # builds it, so the engine's settings gate sees what pika_depth's
+        # would have seen. No illumination at all is no signature, not an
+        # empty one.
+        signature = None
+        if illumination:
+            signature = json.dumps(
+                {"preset": illumination.get("preset"),
+                 "as_read_back": illumination.get("as_read_back") or {}},
+                sort_keys=True)
+        try:
+            result = engine.pika_reconstruct(
+                lit_frames, ambient_frames, str(calibration_path),
+                tracer=tracer, distance_mm=distance_mm, source=label,
+                settings_signature=signature)
             problems.extend(result.get("problems") or [])
-            cloud = cloud_from_points(result.get("points") or [])
-        status = ("preview" if cloud
-                  else (result or {}).get("status") or "no-preview")
+        except (OSError, ValueError) as exc:
+            problems.append(str(exc))
+
+    summary = {"observations": len(lit_frames)} if lit_frames else None
+    cloud = cloud_from_points(result.get("points") or []) if result else None
+    if result is not None:
+        status = "preview" if cloud else (result.get("status") or "no-preview")
 
     return {
         "status": status,
