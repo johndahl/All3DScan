@@ -168,18 +168,40 @@ fn gaussian_derivatives(sigma: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
 /// reading expressed that way. The old bit-fidelity-to-numpy form cost
 /// 128 ms/frame in scalar loops; this form is the CPU-side answer
 /// before any GPU port.
-fn convolve_axis(data: &[f64], rows: usize, cols: usize, kernel: &[f64], axis: usize) -> Vec<f64> {
+fn convolve_axis(
+    data: &[f64],
+    rows: usize,
+    cols: usize,
+    kernel: &[f64],
+    axis: usize,
+    out: &mut Vec<f64>,
+) {
     let m = kernel.len();
     let radius = (m - 1) / 2;
-    let mut out = vec![0.0; rows * cols];
+    debug_assert!(
+        !std::ptr::eq(out.as_ptr(), data.as_ptr()),
+        "convolve_axis cannot write into its own input"
+    );
+    out.resize(rows * cols, 0.0);
     // np.convolve: out[i] = sum_k kernel[k] * padded[i + m - 1 - k],
     // with padded clamped to the edge. Restructured: for each tap k,
     // add kernel[k] * (a whole contiguous source line) into the output
     // line. Identical arithmetic per element up to f64 summation order.
+    // The first tap *assigns* rather than accumulates: 0.0 + x is x
+    // bit for bit, and a reused output buffer needs no zeroing pass.
     if axis == 0 {
         for r in 0..rows {
             let out_row = &mut out[r * cols..(r + 1) * cols];
-            for k in 0..m {
+            {
+                let source = (r as isize + (m - 1) as isize - radius as isize)
+                    .clamp(0, rows as isize - 1) as usize;
+                let weight = kernel[0];
+                let src = &data[source * cols..source * cols + cols];
+                for (o, s) in out_row.iter_mut().zip(src) {
+                    *o = weight * *s;
+                }
+            }
+            for k in 1..m {
                 let source = (r as isize + (m - 1 - k) as isize - radius as isize)
                     .clamp(0, rows as isize - 1) as usize;
                 let weight = kernel[k];
@@ -194,8 +216,16 @@ fn convolve_axis(data: &[f64], rows: usize, cols: usize, kernel: &[f64], axis: u
             let row = &data[r * cols..(r + 1) * cols];
             let out_row = &mut out[r * cols..(r + 1) * cols];
             // Interior columns read unclamped sources: one contiguous
-            // shifted window per tap.
-            for k in 0..m {
+            // shifted window per tap; the first tap seeds.
+            {
+                let weight = kernel[0];
+                let shift = (m - 1) as isize - radius as isize;
+                for c in radius..cols - radius {
+                    let source = (c as isize + shift) as usize;
+                    out_row[c] = weight * row[source];
+                }
+            }
+            for k in 1..m {
                 let weight = kernel[k];
                 let shift = (m - 1 - k) as isize - radius as isize;
                 for c in radius..cols - radius {
@@ -231,14 +261,55 @@ fn convolve_axis(data: &[f64], rows: usize, cols: usize, kernel: &[f64], axis: u
             }
         }
     }
-    out
 }
 
 /// Separable derivative of the Gaussian-smoothed image; `row_kernel` runs
-/// down axis 0, `col_kernel` across axis 1.
+/// down axis 0, `col_kernel` across axis 1. Allocating wrapper - the hot
+/// callers use [`smooth_deriv_into`] with the scratch arena.
 fn smooth_deriv(image: &[f64], rows: usize, cols: usize, row_kernel: &[f64], col_kernel: &[f64]) -> Vec<f64> {
-    let along_rows = convolve_axis(image, rows, cols, row_kernel, 0);
-    convolve_axis(&along_rows, rows, cols, col_kernel, 1)
+    let mut tmp = Vec::new();
+    let mut out = Vec::new();
+    smooth_deriv_into(image, rows, cols, row_kernel, col_kernel, &mut tmp, &mut out);
+    out
+}
+
+fn smooth_deriv_into(
+    image: &[f64],
+    rows: usize,
+    cols: usize,
+    row_kernel: &[f64],
+    col_kernel: &[f64],
+    tmp: &mut Vec<f64>,
+    out: &mut Vec<f64>,
+) {
+    convolve_axis(image, rows, cols, row_kernel, 0, tmp);
+    convolve_axis(tmp, rows, cols, col_kernel, 1, out);
+}
+
+/// The per-frame working sets of [`ridge_points`] - eleven 1.2M-element
+/// buffers at 1280x960 - kept between calls in a thread-local arena.
+/// A live view calls this once per delivered frame; reallocating and
+/// page-faulting ten fresh 9.6 MB buffers every frame was costing more
+/// than the arithmetic. Nothing in the tracer calls [`ridge_points`]
+/// reentrantly, so the single borrow per call is enough.
+#[derive(Default)]
+struct TracerScratch {
+    lxx: Vec<f64>,
+    lyy: Vec<f64>,
+    lxy: Vec<f64>,
+    lx: Vec<f64>,
+    ly: Vec<f64>,
+    tmp: Vec<f64>,
+    strength: Vec<f64>,
+    nx: Vec<f64>,
+    ny: Vec<f64>,
+    offset: Vec<f64>,
+    keep: Vec<bool>,
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<TracerScratch> =
+        std::cell::RefCell::new(TracerScratch::default());
 }
 
 /// Sub-pixel centers of bright ridges, with their local direction: the
@@ -259,18 +330,80 @@ pub fn ridge_points(
         return Vec::new();
     }
     let (g, g1, g2) = gaussian_derivatives(sigma);
-    let lxx = smooth_deriv(&image.values, rows, cols, &g, &g2);
-    let lyy = smooth_deriv(&image.values, rows, cols, &g2, &g);
-    let lxy = smooth_deriv(&image.values, rows, cols, &g1, &g1);
-    let lx = smooth_deriv(&image.values, rows, cols, &g, &g1);
-    let ly = smooth_deriv(&image.values, rows, cols, &g1, &g);
+    SCRATCH.with(|cell| {
+        let sc = &mut *cell.borrow_mut();
+        smooth_deriv_into(&image.values, rows, cols, &g, &g2, &mut sc.tmp, &mut sc.lxx);
+        smooth_deriv_into(&image.values, rows, cols, &g2, &g, &mut sc.tmp, &mut sc.lyy);
+        smooth_deriv_into(&image.values, rows, cols, &g1, &g1, &mut sc.tmp, &mut sc.lxy);
+        smooth_deriv_into(&image.values, rows, cols, &g, &g1, &mut sc.tmp, &mut sc.lx);
+        smooth_deriv_into(&image.values, rows, cols, &g1, &g, &mut sc.tmp, &mut sc.ly);
 
-    let n = rows * cols;
-    let mut strength = vec![0.0; n];
-    let mut nx = vec![0.0; n];
-    let mut ny = vec![0.0; n];
-    let mut offset = vec![0.0; n];
-    let mut keep = vec![false; n];
+        let n = rows * cols;
+        sc.strength.resize(n, 0.0);
+        sc.nx.resize(n, 0.0);
+        sc.ny.resize(n, 0.0);
+        sc.offset.resize(n, 0.0);
+        sc.keep.resize(n, false);
+        let TracerScratch {
+            lxx, lyy, lxy, lx, ly, tmp: _, strength, nx, ny, offset, keep,
+        } = sc;
+        eigen_and_flags(
+            n,
+            min_strength,
+            max_offset,
+            lxx,
+            lyy,
+            lxy,
+            lx,
+            ly,
+            strength,
+            nx,
+            ny,
+            offset,
+            keep,
+        );
+        suppress(rows, cols, suppress_radius, keep, nx, ny, strength);
+
+        let mut points = Vec::new();
+        for r in 0..rows {
+            for c in 0..cols {
+                let i = r * cols + c;
+                if !keep[i] {
+                    continue;
+                }
+                let shift = offset[i];
+                points.push(RidgePoint {
+                    row: r as f64 + shift * ny[i],
+                    col: c as f64 + shift * nx[i],
+                    strength: strength[i],
+                    tx: -ny[i],
+                    ty: nx[i],
+                });
+            }
+        }
+        points
+    })
+}
+
+/// Per-pixel Gaussian-Hessian eigen decomposition, Newton offsets and the
+/// keep flags. A plain function over slices on purpose: references carry
+/// noalias to LLVM, which the fused loop needs to vectorize; reads back
+/// through the arena struct's fields do not, and cost ~4 ms/frame.
+fn eigen_and_flags(
+    n: usize,
+    min_strength: f64,
+    max_offset: f64,
+    lxx: &[f64],
+    lyy: &[f64],
+    lxy: &[f64],
+    lx: &[f64],
+    ly: &[f64],
+    strength: &mut [f64],
+    nx: &mut [f64],
+    ny: &mut [f64],
+    offset: &mut [f64],
+    keep: &mut [bool],
+) {
     for i in 0..n {
         let trace = lxx[i] + lyy[i];
         let det = lxx[i] * lyy[i] - lxy[i] * lxy[i];
@@ -295,11 +428,22 @@ pub fn ridge_points(
         let directional = nx[i] * lx[i] + ny[i] * ly[i];
         offset[i] = -directional / dominant;
         strength[i] = -dominant;
-        keep[i] =
-            dominant <= -min_strength && offset[i].is_finite() && offset[i].abs() <= max_offset;
+        keep[i] = dominant <= -min_strength
+            && offset[i].is_finite()
+            && offset[i].abs() <= max_offset;
     }
+}
 
-    // Non-maximum suppression along the normal.
+/// Non-maximum suppression along the normal, in place in `keep`.
+fn suppress(
+    rows: usize,
+    cols: usize,
+    suppress_radius: usize,
+    keep: &mut [bool],
+    nx: &[f64],
+    ny: &[f64],
+    strength: &[f64],
+) {
     for step in 1..=suppress_radius {
         for sign in [-1.0, 1.0] {
             for r in 0..rows {
@@ -310,13 +454,10 @@ pub fn ridge_points(
                     }
                     let near = ((r as f64) + sign * step as f64 * ny[i]).round_ties_even();
                     let ncol = ((c as f64) + sign * step as f64 * nx[i]).round_ties_even();
-                    let inside = near >= 0.0
-                        && near < rows as f64
-                        && ncol >= 0.0
-                        && ncol < cols as f64;
+                    let inside =
+                        near >= 0.0 && near < rows as f64 && ncol >= 0.0 && ncol < cols as f64;
                     if inside {
-                        let neighbour =
-                            strength[near as usize * cols + ncol as usize];
+                        let neighbour = strength[near as usize * cols + ncol as usize];
                         if strength[i] < neighbour {
                             keep[i] = false;
                         }
@@ -325,25 +466,6 @@ pub fn ridge_points(
             }
         }
     }
-
-    let mut points = Vec::new();
-    for r in 0..rows {
-        for c in 0..cols {
-            let i = r * cols + c;
-            if !keep[i] {
-                continue;
-            }
-            let shift = offset[i];
-            points.push(RidgePoint {
-                row: r as f64 + shift * ny[i],
-                col: c as f64 + shift * nx[i],
-                strength: strength[i],
-                tx: -ny[i],
-                ty: nx[i],
-            });
-        }
-    }
-    points
 }
 
 /// The value of `work` at a sub-pixel (row, col): the nearest pixel, 0.0
