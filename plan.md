@@ -51,12 +51,18 @@ this paragraph's previous wording).
   are refused on the live unit. "IR_R is the projector model" is
   withdrawn: IR_R is the right imager; the projector's fan model is
   what our line calibration fits.
-- **Open, and it needs a bench**: the even/odd feature offset is not a
-  constant baseline in existing captures - cell A shows ~425 px, the
-  ball scene's wall pair shows ~79 px, which a fixed 67.8 mm baseline
-  and one wall depth cannot both produce. Sensor and projector-pattern
-  multiplexing are likely superposed in the stream. BENCH-08 (cover one
-  camera, tag frames) settles which frames are which imager.
+- **Resolved on disk 2026-12-04** (was open): the non-constant even/odd
+  offset was never a multiplexing puzzle - it is disparity versus depth.
+  The manifest's per-frame slot tags (record field[1] = 3340/3084, the
+  two imagers per the November occlusion run) show a plain frame-by-frame
+  interleave in every capture measured, and with depth taken from stereo
+  instead of the fan fit one baseline explains everything: cell A's wall
+  parallax 426.5 px -> 238 mm, ball scene's wall 80.5 px -> 1261 mm,
+  both consistent with the store's 67.78 mm at their stereo depths. The
+  remaining disagreement is **fan-fit depth vs stereo depth vs tape**
+  (238 vs ~152 vs 150 in cell A): BENCH-08's known-distance run
+  (`tools/pika_dualcam_test.py`) settles the reference plane and which
+  depth scale to trust before stereo is fused with the fan calibration.
 
 ## Superseded: the speckle self-calibration approach
 
@@ -299,7 +305,26 @@ is the first work item of the step.
     (it fixes the alternating fans); the correction measured today is
     that in one-group scenes it never touched the traced image, and the
     starvation claim in the first BENCH-07 log named the wrong stage -
-    the ridge detector was the gate that mattered here.
+    the ridge detector was the gate that mattered here. Superseded
+    wording, same day later: "the alternating fans" are the alternating
+    IMAGERS (slot tags, see the stream-structure finding above), so the
+    filter as written splits cameras, not fans - it must be re-read
+    before any stereo work, and it must not discard right-slot frames
+    once both channels triangulate.
+
+12. **BENCH-08 - reference plane and depth scale** - *tool ready
+    (2026-12-04): `tools/pika_dualcam_test.py`, procedure in
+    `docs/PIKA_BENCH_PROTOCOL.md`; run not yet done.* Stereo disparity
+    is real, slot-tagged and depth-consistent, but stereo depth,
+    fan-fit depth and tape disagree by 60-900 mm (238 vs ~152 vs 150
+    mm in cell A; 1261 vs ~330 mm in the ball scene). The run reads a
+    tape distance the tool then checks against disparity at two
+    distances, producing (a) the housing-face-to-baseline-plane offset
+    BENCH-01/02 left unmeasured and (b) which depth scale to trust.
+    Both gate any fusion of stereo with the fan calibration - the
+    two-channel triangulation of arcs that makes shaped targets
+    robust. Do not build the stereo path on fan-fit depths until this
+    prints.
 
 Only after milestone 5 is qualified: milestone 6 (native sensor backend) and
 onward. With increment G (step 4) closed, the gate on advertising scanning is

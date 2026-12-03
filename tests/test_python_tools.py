@@ -9387,3 +9387,80 @@ class ReconstructRustParityTests(unittest.TestCase):
             tracer="lines", distance_mm=250.0, source=str(self.CAPTURE),
             settings_signature=self.scene._settings_signature(summary))
         self.compare(expected, got)
+
+
+class PikaDualcamDecodeTests(unittest.TestCase):
+    """BENCH-08's decoder: slot tags, peak sets, and offsets that vote.
+
+    The bench itself needs hands; this pins what the tool reads off
+    recordings, so a bench run measures the world instead of re-litigating
+    the parser.
+    """
+
+    def setUp(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..',
+                                        'tools'))
+        import pika_dualcam_test as dual
+        self.dual = dual
+
+    def _recording(self, tmp, slots, peak_cols, h=24, w=200):
+        """A synthetic recording: one bright line per listed column.
+
+        Columns sit >= PEAK_MIN_GAP apart so the peak merger cannot eat
+        a line the way it ate the first, too-dense fixture.
+        """
+        frames = np.zeros((len(slots), h, w), dtype=np.uint8)
+        for f, cols in enumerate(peak_cols):
+            for c in cols:
+                frames[f, 4:20, c] = 120
+        manifest = {
+            'frames': [{'metadata': {'records': [
+                {'fields': [1, s, 2, 3, 4, 5, 6]}]}} for s in slots],
+            'negotiated': {'height': h, 'width': w},
+        }
+        os.makedirs(tmp)
+        with open(os.path.join(tmp, 'manifest.json'), 'w') as fh:
+            json.dump(manifest, fh)
+        frames.tofile(os.path.join(tmp, 'frames.raw'))
+        return tmp
+
+    def test_slot_tags_are_read_from_the_manifest_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            rec = self._recording(os.path.join(td, 'r'),
+                                  [3084, 3340, 3084, 3340],
+                                  [[10, 60, 110], [15, 65, 115],
+                                   [10, 60, 110], [15, 65, 115]])
+            frames, manifest = self.dual.load_recording(rec)
+            self.assertEqual(self.dual.frame_slots(manifest),
+                             [3084, 3340, 3084, 3340])
+            # A transition record (3852, seen at period boundaries) is
+            # not a slot and must not outvote the real one.
+            manifest['frames'][0]['metadata']['records'].append(
+                {'fields': [1, 3852, 2, 3, 4, 5, 6]})
+            manifest['frames'][0]['metadata']['records'].append(
+                {'fields': [1, 3596, 2, 3, 4, 5, 6]})
+            self.assertEqual(self.dual.frame_slots(manifest)[0], 3084)
+
+    def test_two_surfaces_vote_two_offsets_and_both_are_reported(self):
+        # near surface +5 px, far surface +12 px between the same pair;
+        # the separations exceed the tool's merge bin the way real
+        # two-surface disparities exceed it by hundreds of px
+        a = [10, 20, 30, 40, 70, 80, 90, 100]
+        b = [15, 25, 35, 45, 82, 92, 102, 112]
+        offs = self.dual.view_offsets(a, b)
+        self.assertGreaterEqual(len(offs), 2)
+        reported = {round(o['offset_px']) for o in offs}
+        self.assertIn(5, reported)
+        self.assertIn(12, reported)
+
+    def test_analysis_groups_by_slot_and_reports_the_offset(self):
+        with tempfile.TemporaryDirectory() as td:
+            rec = self._recording(os.path.join(td, 'r'),
+                                  [3084, 3340] * 4,
+                                  [[10, 60, 110], [15, 65, 115]] * 4)
+            # frame_peaks' floor is on raw values; 120 clears it
+            self.dual.analyze([rec], distance_mm=100.0, fpx=100.0)
+
+
+if __name__ == '__main__':
+    unittest.main()

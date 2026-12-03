@@ -875,3 +875,83 @@ the sweep's artifact can be scored for lateral scale in the same session.
 
 
 
+
+## BENCH-08 - what the stereo depth says at a known distance
+
+The stream structure is decoded (2026-12-04, on disk, no bench needed):
+the capture manifest carries per-frame imager slot tags (UVCH record
+field[1] = 3340 or 3084; the November occlusion run tied slot 3340 to
+the left lens), and every capture measured alternates slots frame by
+frame, 16/16 in each 32-frame recording. Slot *parity* is not stable
+across captures (cell A and m5-sweep start on 3084, ball-lit starts on
+3340) - never label by even/odd, read the tags. `tools/pika_dualcam_test.py`
+does.
+
+What is NOT settled, and is what this bench measures now:
+
+1. **Slot-to-lens confirmation with the current toolchain.** November's
+   occlusion run predates the tools; one cover capture re-pins it.
+2. **The reference plane and the depth scale.** Stereo disparity and
+   fan-fit depth disagree. On existing captures the tool's best-voted
+   offsets imply: cell A's wall 426.5 px -> 238 mm from the baseline
+   plane (tape said 150 mm to the wall, fan fit says ~152); ball
+   scene's wall 80.5 px -> 1261 mm (fan fit said ~330). One number -
+   the distance from housing face to the camera baseline plane - plus
+   which depth scale to trust, come out of a known-distance run.
+   Until then, fusing stereo with the fan calibration (two-channel
+   triangulation of shaped-target arcs) is guessing.
+
+Driver: `tools/pika_dualcam_test.py` (capture and analyze modes).
+
+Procedure:
+
+1. Stand a target plane (the wall that fills the view, as in BENCH-03)
+   in front of the unit. Read the distance housing-face to target with
+   a tape. **Record the reading as read, the instrument, and which
+   housing face the tape zero sat on** - BENCH-02's keyed-to-requested
+   lesson: typing the requested number instead of the reading makes
+   every absolute claim "off the requested placement".
+2. Audit the unit: `tools/pika_state.py` - dark, all gates 0, exposure
+   at device default, work mode `Laser Lines Scan`.
+3. `tools/pika_dualcam_test.py --capture captures/bench08/stereo-NNN`
+   (lit line-mode-0 recording, 32 frames, exposure default).
+4. Cover ONE imager lens (the two IR windows on the housing; note
+   which one you covered and over which window). Capture to
+   `captures/bench08/stereo-NNN-covered`. This re-pins the November
+   slot-to-lens map, it is not discovery: expect slot 3340 to go dark
+   for a left-lens cover.
+5. `tools/pika_dualcam_test.py --analyze captures/bench08/stereo-NNN
+   captures/bench08/stereo-NNN-covered --distance-mm READING`
+6. Repeat at a second distance (e.g. 300 mm read, not requested) and
+   move nothing else. Repeatability is the check that the offset is a
+   plane, not noise: disparity must drop roughly in proportion to 1/z
+   between the two distances (426.5 px at 238 mm stereo-depth, so
+   ~half at double the depth).
+7. Decide:
+   - the cover capture's dark slot is that lens's slot;
+   - if the implied baseline sits within a few percent of the store's
+     67.78 mm at the typed distance, stereo depth is trusted and the
+     fan-fit's depth scale is the suspect;
+   - if instead a consistent z is implied for the same tape reading at
+     both distances, the difference z_stereo - tape_read is the
+     reference-plane offset. Record it: it is the number BENCH-01 and
+     BENCH-02 left unmeasured, and it rides in every absolute depth
+     claim this project makes.
+8. Leave the unit dark, gates 0, exposure at device default.
+
+What the tool prints, and why: per recording, the slot census, one
+view group per slot, each group's peak columns, then every column
+offset that aligns >= 3 peaks - the strongest first - with the implied
+baseline at the typed distance and the depth the store baseline would
+need. A two-surface scene legitimately prints two offsets (one per
+surface); on the ball fixture the arcs sat below the tool's 30-75%
+row band at that pose, so center the target or the printout will show
+only the wall.
+
+Interpretation guard: the vote-alignment ranking beats shifted copies
+of the true offset (pitch-shifted pairings align fewer peaks at line
+width), but it is a bench aid, not the production matcher.
+
+### Run log
+
+(Not yet run.)

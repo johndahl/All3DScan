@@ -4341,3 +4341,46 @@ New measurements from existing raw frames (no new capture):
   camera, capture, tag which frames go dark; second capture at a
   known tape distance to pin disparity = B*f/z. Until then the fan
   calibration (which camera? which slot?) and stereo cannot be fused.
+
+## 2026-12-04 (later still): stream structure decoded on disk; the 425-vs-79 "contradiction" was depth
+
+`pika_capture.py` manifests carry each frame's UVCH metadata, and record
+field[1] is the imager slot: 3340 / 3084 (November's occlusion run ties
+3340 to the left lens). New BENCH-08 driver `tools/pika_dualcam_test.py`
+reads those tags instead of guessing parity - necessary, because parity
+is NOT stable across captures: cell A and `m5-sweep` start on slot 3084,
+`ball-lit` starts on 3340. Every capture measured alternates slots frame
+by frame, 16/16 in each 32-frame recording. 3 unit tests added
+(`PikaDualcamDecodeTests`: slot tags incl. 3596/3852 transition records,
+two-offset voting, slot-grouped analysis).
+
+Resolved by measurement, no new capture:
+- `cellA-lit`: slot-to-slot offset -426.5 px, 7/7 lines aligned
+  (pitch-shifted copies align 6 or fewer at line width). Stereo depth
+  67.78 x 1497.5 / 426.5 = **238 mm** for the wall BENCH-03 taped at
+  150 mm and the fan fit put at ~152-160.
+- `ball-lit`: wall offset -80.5 px (6/7) -> **1261 mm**. The ball
+  scene's wall was never at 330 mm; that number was the fan fit's.
+- The 425-vs-79 px puzzle in yesterday's entry dissolves: it is
+  disparity versus depth, one baseline (67.78 mm) covers both scenes at
+  their stereo depths. No projector-pattern multiplexing is visible in
+  these captures - cell A peaks are frame-identical within a slot across
+  8 consecutive slot frames.
+- **Correction to yesterday's entry**: "ball arcs sit ... nowhere in odd
+  frames" is wrong. In rows 560-900 the right slot (3084) carries arcs
+  at 567/671/758/860/949 (values 34-91) against left-slot arcs at
+  208/286/373/472; pairings 286->671, 373->758, 472->860 are a
+  consistent ~+385-390 px -> z ~ 262 mm for the lit ball surface. Both
+  imagers see the ball. The band-mean peak scan used for the tool misses
+  them because at that pose the ball hangs below the 30-75% row band -
+  the BENCH-07 re-run centers the target.
+- **New disagreement, flagged not resolved**: stereo depth vs fan-fit
+  depth vs tape differ by 60-900 mm (238 vs ~152 vs 150 in cell A;
+  1261 vs ~330 in the ball scene). Either the fan calibration's depth
+  scale, the store's B, or the reference plane (tape zero vs the
+  baseline plane inside the housing) is off. Lateral scale is unaudited,
+  so all three suspects stay live. BENCH-08 as now written in
+  `docs/PIKA_BENCH_PROTOCOL.md` measures the reference plane and picks
+  the trustworthy depth scale at two tape-read distances. Until that
+  runs, two-channel triangulation of arcs (fan plane + stereo) is
+  architecture, not output.
