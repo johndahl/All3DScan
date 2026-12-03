@@ -3,7 +3,9 @@
 Companion to `plan.md`. Update this after every milestone, including the ones
 that do not go well.
 
-Status as of 2026-11-23: **milestone 1 is done. Milestone 2 has been run on the
+Status as of 2026-11-23 (superseded in parts - the newest dated section at
+the end of this file is the live ledger; this paragraph remains as context):
+**milestone 1 is done. Milestone 2 has been run on the
 bench and is qualified except for one case (pulling the cable mid-stream), which
 needs a hand on the cable. Milestone 3's offline half is done — framing, replay,
 the axis, the tracer, control subtraction, and a distance fit that now reports
