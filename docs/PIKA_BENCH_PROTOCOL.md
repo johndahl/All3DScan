@@ -335,9 +335,20 @@ absorbs IR), **52.0 mm edge to edge** (set with the rule: ±0.5 mm over
 mid-height. Ink bands read as strong dark steps in ordinary laser frames
 and their edges measure to well under a pixel; the laser lines visibly
 terminate at the ink, which double-checks the gauge position. Then score:
-measured outer-line span mm = span_px / (ink_gap_px/52.0), against the fit
+measured outer-line span mm = span_px / (ink_gap_px/66.0), against the fit
 prediction at the measured distance, `--lateral-span-mm/--lateral-distance-mm`
 as above.
+
+**The marker path met a confound (2026-12-04, `ink-*` captures):** a thin
+vertical ink line is a flat feature on a card that sits ~10° tilted back, and
+the only fill on this unit is a low side-mounted LED - the card's own shadow
+can fall exactly on the ink strips, so a dark band there measures geometry,
+not ink IR opacity, and is not trustworthy. The unconfounded form of the same
+gauge: a **flat rigid strip ~66 mm wide pressed flush to the card face**
+(its edges then live in the measured plane, no shadow question, and the
+capture needs no fill at all). The outer-line span (530.7 px at row 487) is
+already measured and stands regardless of which gauge finally works - only
+the px/mm scale is still owed.
 
 Device notes from the run (worth knowing, all observed on this unit):
 gate 6 ('flood' preset) produces **no light at all** - gate 156 is the weak

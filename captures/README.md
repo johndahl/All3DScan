@@ -265,6 +265,10 @@ Full run log lives at BENCH-01 in `docs/PIKA_BENCH_PROTOCOL.md`.
 | `lithold-check` | 16 | lines held lit for a manual step (2026-12-03); max 255 on-sensor while the bench eye saw nothing |
 | `gauge-lit` | 32 | 2026-12-04 retry with two white tape strips 52 mm apart: **tape is invisible in IR** (grey 16, same as card) - gauge failed, marker-line path next |
 | `gauge-control` | 32 | dark control for the above |
+| `ink-lit` / `ink-control` | 32 | two black marker lines 66 mm apart, exposure 1000: no dark band (nothing illuminates the card to shadow) |
+| `ink-lit3000` | 16 | same at exposure 3000: card sits at 21.6, ink invisible |
+| `ink-fill-lit` / `ink-fill-lit3000` | 16 | lines + gate-156 fill at 1200/3000: fill reads back on but the card stays ~20; no ink band |
+| `ink-fill-only` | 16 | fill alone at 3000: card 20.2, max 28 - the fill is far weaker than yesterday's apparently similar capture; unexplained, recorded |
 
 Not scored: the rule's graduations could not be read through the imaging
 chain to the needed 0.5 mm (two comb estimators self-contradict; card
