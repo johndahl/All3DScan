@@ -131,6 +131,8 @@ against them.
 | `m4/depth_calibration_report.txt` | 5,263 | `150eff264026e3eedcfa9d5f9a6636a2dd770e032309dc5fab5f6440ba710fc2` |
 | `m4/depth_calibration_geometry.json` | 25,403 | `6bdb67fb482352a998c1204a63fef36528f6f1abce30ca409513dbf05b38fdce` |
 | `m4/depth_calibration_geometry_report.txt` | 8,371 | `dd5d7dffdeee65b8fba9e69445a8cfc97b1ae9b0d5f319c22e3273745c87810c` |
+| `m4/depth_calibration_decoded.json` | 25,575 | `acdcb64c1bfa23902d3227e770a78493425a8af6311683e24cc0f9b3c3cf6ba7` |
+| `m4/depth_calibration_decoded_report.txt` | 8,528 | `6b01bbe36860e28295564f153a3ee8ab21abdaddb407293caf887a5aef9791d1` |
 
 `depth_calibration.json` is the artifact the notes in `progress.md` were written
 against. It predates the tool's geometry blocks, so it carries no `fan` and no
@@ -139,6 +141,21 @@ per-line `plane`. `depth_calibration_geometry.json` is the same sweep refitted o
 apart by at most 1.3e-9 on values of order 4e4, the same 4.52 mm held-out answer —
 plus the seven planes, the fan check, and the lateral prediction. The original is
 kept unmodified so the older notes still point at something real.
+
+`depth_calibration_decoded.json` is the whole eight-capture sweep, fitted on
+2026-12-03 by the tool with position-based line identity decoding
+(`decode_line_identities`). It includes `flat-150mm` and `flat-150mm-r2`, the
+pair whose six-line/traced-seven disagreement made the old rank guard refuse the
+sweep: the partial capture's lines are now matched onto the provisional lines by
+position at their own known distance instead of by rank. Status `validated`,
+worst held-out line median **4.36 mm** at both 250 mm placements (better than
+the 4.52/4.54 mm of the six-capture identity-consistent subset, as expected from
+adding 2849 samples at 150 mm to the near end of the range), 99.7% of both
+held-out captures' points inside the 10 mm. Whether that fit is *allowed* to
+exist rests on the decoding being right; the decoding is exercised by
+`PikaDepthTests.test_a_sweep_whose_captures_lose_a_line_is_decoded_not_refused`
+and the refusal of genuinely ambiguous sweeps by
+`test_a_sweep_whose_full_captures_disagree_on_their_lines_is_refused`.
 
 The intrinsics those files quote come from `calibration/20261121-222346/`, the
 factory calibration read off the unit by `tools/pika_calibration.py`:
@@ -155,6 +172,20 @@ python3 tools/pika_depth.py --calibrate \
     --holdout-mm 250 --max-error-mm 10 \
     --intrinsics calibration/20261121-222346/manifest.json \
     --write captures/m4/depth_calibration_geometry.json
+```
+
+Reproduce the decoded eight-capture fit (this is the run that writes
+`depth_calibration_decoded.json`):
+
+```sh
+python3 tools/pika_depth.py --calibrate \
+    captures/m4/flat-150mm captures/m4/flat-150mm-r2 \
+    captures/m4/flat-200mm captures/m4/flat-200mm-r2 \
+    captures/m4/flat-300mm captures/m4/flat-300mm-r2 \
+    captures/m4/flat-250mm captures/m4/flat-250mm-r2 \
+    --holdout-mm 250 --max-error-mm 10 \
+    --intrinsics calibration/20261121-222346/manifest.json \
+    --write captures/m4/depth_calibration_decoded.json
 ```
 
 Without `--intrinsics` the depth still validates and `fan`/`lateral` come back

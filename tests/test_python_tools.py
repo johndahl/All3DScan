@@ -7289,19 +7289,43 @@ class PikaDepthTests(unittest.TestCase):
         summary["tracks"] = tracks
         return summary
 
-    def test_a_sweep_whose_captures_lose_a_line_is_refused_not_fitted(self):
+    def test_a_sweep_whose_captures_lose_a_line_is_decoded_not_refused(self):
         # The defect this guards, seen on the bench: `flat-150mm` traced seven
         # lines and `flat-150mm-r2` traced six, so `line-3` named one physical
         # laser line in one capture and a different one in the other. The fit
         # ran anyway, averaged the two into one curve, and reported that line
         # with a residual of 29.7 columns against 0.78 for the lines that
-        # agreed - while saying nothing about it.
+        # agreed - while saying nothing about it. Position decoding now puts
+        # the dropped capture's lines on the physical lines they actually are,
+        # so the sweep fits instead of being thrown away.
         sweep = self.sweep()
         sweep[3] = self.dropped_capture("flat-300mm-r2", 300.0, dropped=0)
         calibration = self.depth.build_calibration(sweep)
+        self.assertEqual(calibration["status"], "no-holdout")
+        self.assertEqual([problem for problem in calibration["problems"]
+                          if "consistent set of lines" in problem], [])
+        self.assertEqual([line["identity"] for line in calibration["lines"]],
+                         ["line-0", "line-1", "line-2"])
+        dropped = [source for source in calibration["sources"]
+                   if source["capture"].endswith("flat-300mm-r2")][0]
+        self.assertEqual(dropped["samples"], 2 * len(self.ROWS))
+
+    def test_a_sweep_whose_full_captures_disagree_on_their_lines_is_refused(self):
+        # Decoding needs a provisional line set to decode the partial captures
+        # against. If the widest captures themselves disagree on which lines are
+        # present, there is no such set, and the old refusal is still the right
+        # answer: averaging two different physical laser planes into one curve
+        # is what the guard exists to stop.
+        sweep = [
+            self.capture("flat-200mm", 200.0, lines=(0, 1)),
+            self.capture("flat-200mm-r2", 200.0, lines=(0, 1)),
+            self.capture("flat-300mm", 300.0, lines=(1, 2)),
+            self.capture("flat-300mm-r2", 300.0, lines=(1, 2)),
+        ]
+        calibration = self.depth.build_calibration(sweep)
         self.assertEqual(calibration["status"], "refused")
         named = [problem for problem in calibration["problems"]
-                 if "not trace the same set of lines" in problem]
+                 if "one consistent set of lines" in problem]
         self.assertEqual(len(named), 1)
         self.assertIn("line-0", named[0])
         self.assertIn("line-2", named[0])

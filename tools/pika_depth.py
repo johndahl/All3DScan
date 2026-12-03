@@ -1028,7 +1028,77 @@ def _min_line_spacing(lines):
     return narrowest
 
 
-def match_tracks_to_lines(tracks, lines, range_mm):
+def _assign_tracks_to_lines(tracks, lines, distance_mm, tolerance):
+    """Assign each traced line to a calibration line when the distance is known.
+
+    With a tape distance the assignment is a small dynamic program, not a search
+    over anchors: every calibration line has a predicted position at that
+    distance, and the traced lines keep their left-to-right order. The DP walks
+    the traced lines in that order and either skips a calibration line (it was
+    not visible) or matches the next traced line to it, paying the column
+    residual. A match is only allowed within `tolerance`, so a line that has
+    moved up a rank cannot be quietly matched to the wrong physical line: the
+    wrong line's predicted position at the known distance is more than half the
+    line spacing away.
+
+    Returns [(track, identity)] in the original track order when every traced
+    line can be placed, or None when one cannot. None is not a reason to trust
+    the rank; it means the geometry does not support a position assignment.
+    """
+    ordered = sorted(lines.values(), key=lambda line: (
+        _identity_index(line['identity'])
+        if _identity_index(line['identity']) is not None else 0,
+        line['identity']))
+    representatives = []
+    for index, track in enumerate(tracks):
+        if not (track.get('rows') or []):
+            continue
+        point = _track_representative(track)
+        if point is not None:
+            representatives.append((point[1], point[0], index, track))
+    if not representatives or len(representatives) > len(ordered):
+        return None
+    representatives.sort(key=lambda item: item[0])
+    count = len(representatives)
+    slots = len(ordered)
+    inf = float('inf')
+    cost = [[inf] * (slots + 1) for _ in range(count + 1)]
+    parent = [[None] * (slots + 1) for _ in range(count + 1)]
+    for slot in range(slots + 1):
+        cost[0][slot] = 0.0
+        if slot:
+            parent[0][slot] = (0, slot - 1, None)
+    for row in range(1, count + 1):
+        across, along, _index, _track = representatives[row - 1]
+        for slot in range(1, slots + 1):
+            best = cost[row][slot - 1]
+            choice = (row, slot - 1, None)
+            predicted = predict_across(ordered[slot - 1], distance_mm, along)
+            residual = abs(across - predicted)
+            if residual <= tolerance and cost[row - 1][slot - 1] + residual < best:
+                best = cost[row - 1][slot - 1] + residual
+                choice = (row - 1, slot - 1, slot - 1)
+            cost[row][slot] = best
+            parent[row][slot] = choice
+    if not math.isfinite(cost[count][slots]):
+        return None
+    matched = {}
+    row, slot = count, slots
+    while row > 0:
+        choice = parent[row][slot]
+        if choice is None:
+            return None
+        previous_row, previous_slot, line_index = choice
+        if line_index is not None:
+            matched[representatives[row - 1][2]] = ordered[line_index]['identity']
+        row, slot = previous_row, previous_slot
+    if len(matched) != len(tracks):
+        return None
+    return [(track, matched[index])
+            for index, track in enumerate(tracks) if index in matched]
+
+
+def match_tracks_to_lines(tracks, lines, range_mm, distance_mm=None):
     """Assign each traced line to a calibration line by position, not by rank.
 
     A traced identity has been the line's rank across the frame, which names one
@@ -1038,20 +1108,18 @@ def match_tracks_to_lines(tracks, lines, range_mm):
     inverts through the wrong fit - which is what turns a curved scene into a
     wall of behind-asymptote refusals. This matches by position instead.
 
-    The lines keep their left-to-right order at any distance, and at a given
-    distance every line sits a common offset (B/d) from its own asymptote, so an
-    order-preserving walk with one global offset recovers which calibration line
-    each traced line is, robust to lines that dropped out. The offset is what
-    disambiguates a uniform one-line shift: evenly-spaced lines with near-equal
-    B make shifting every match by one line almost indistinguishable by position
-    alone, but the shift implies a depth (B / offset) outside the supported
-    range, and only the true assignment puts it inside - so an anchor whose
-    implied depth is out of range is rejected.
+    When the scene carries a tape distance, the assignment is the dynamic
+    program in `_assign_tracks_to_lines`: each calibration line has a predicted
+    position at that distance, and the traced lines keep their left-to-right
+    order. When no distance is known, the lines still keep their order and share
+    one parallax offset (B/d), so an order-preserving walk with one global
+    offset recovers the assignment; the offset is what disambiguates a uniform
+    one-line shift, because a shifted assignment implies a depth outside the
+    supported range.
 
-    Returns [(track, identity_or_None)] for the best anchor, or None when no
-    anchor has an in-range interpretation. None means the target is genuinely
-    outside the fitted range rather than a rank that moved, and the caller falls
-    back to the tracer's rank identity so the refusals are still named.
+    Returns [(track, identity_or_None)] when a position assignment exists, or
+    None when none does. None is not a reason to trust the rank: the caller
+    must decide whether the scene's own ranks are safe to use at all.
     """
     ordered = sorted(lines.values(), key=lambda line: (
         _identity_index(line['identity'])
@@ -1070,6 +1138,10 @@ def match_tracks_to_lines(tracks, lines, range_mm):
     if not narrowest:
         return None
     tolerance = narrowest * MATCH_TOLERANCE_FRACTION
+    if distance_mm is not None:
+        distance = _usable_distance(distance_mm)
+        if distance is not None:
+            return _assign_tracks_to_lines(tracks, lines, distance, tolerance)
     representatives.sort(key=lambda item: item[0])
     best = None
     for anchor in range(len(ordered)):
@@ -1107,6 +1179,97 @@ def match_tracks_to_lines(tracks, lines, range_mm):
     return best[2] if best else None
 
 
+def decode_line_identities(summaries):
+    """Rewrite each capture's track ids onto one physical line numbering.
+
+    A traced id is the line's rank across the frame, so a capture that loses a
+    line renumbers every line after it. Pooling such captures into one fit is
+    the defect the old rank guard refused to paper over. Instead of refusing,
+    decode: captures that see the full set of lines are fitted provisionally by
+    rank, and every other capture is matched to those provisional lines by
+    position at its own known distance. The result is a list of summaries whose
+    tracks carry canonical ids, ready for the ordinary fit.
+
+    Captures that cannot be decoded are left as they came in. The caller still
+    refuses a sweep whose decoded identities disagree, so an ambiguous capture
+    is reported rather than silently averaged.
+    """
+    measured = [summary for summary in summaries
+                if _usable_distance(summary.get('distance_mm')) is not None]
+    if not measured:
+        return list(summaries)
+    traced = identity_sets(measured)
+    if len({tuple(names) for names in traced.values() if names}) <= 1:
+        return list(summaries)
+    axes = sorted({summary.get('line_axis') or 'horizontal'
+                   for summary in measured})
+    signatures = sorted({_settings_signature(summary) or '?'
+                         for summary in measured})
+    if len(axes) > 1 or len(signatures) > 1:
+        return list(summaries)
+    counts = [len(summary.get('tracks') or []) for summary in measured]
+    widest = max(counts)
+    if widest < 2:
+        return list(summaries)
+    reference = [summary for summary in measured
+                 if len(summary.get('tracks') or []) == widest]
+    reference_sets = {tuple(sorted(track.get('id')
+                                   for track in summary.get('tracks') or []))
+                      for summary in reference}
+    if len(reference_sets) > 1:
+        # The widest captures do not agree on which lines they saw, so there is
+        # no provisional line set to decode the rest against. This is the
+        # genuinely ambiguous case the old rank guard refused outright.
+        return list(summaries)
+    provisional = []
+    for summary in reference:
+        tracks = sorted(summary.get('tracks') or [],
+                        key=lambda track: (_track_representative(track)
+                                           or (0.0, 0.0))[1])
+        decoded = dict(summary)
+        decoded['tracks'] = [dict(track, id=index)
+                             for index, track in enumerate(tracks)]
+        provisional.append(decoded)
+    by_identity = {}
+    for summary in provisional:
+        for sample in line_samples(summary):
+            by_identity.setdefault(sample[0], []).append(sample)
+    lines = {}
+    for identity, samples in by_identity.items():
+        chosen, _cross_validated = choose_order(cross_validate(samples))
+        fit, _problem = fit_line(samples, chosen)
+        if fit is not None:
+            fit['identity'] = identity
+            lines[identity] = fit
+    if len(lines) < 2:
+        return list(summaries)
+    limits = supported_range({
+        'sources': [{'distance_mm': _usable_distance(summary.get('distance_mm'))}
+                    for summary in provisional]})
+    if not limits:
+        return list(summaries)
+    narrowest = _min_line_spacing(list(lines.values()))
+    if not narrowest:
+        return list(summaries)
+    tolerance = narrowest * MATCH_TOLERANCE_FRACTION
+    decoded = []
+    for summary in summaries:
+        distance = _usable_distance(summary.get('distance_mm'))
+        tracks = list(summary.get('tracks') or [])
+        if distance is None or not tracks:
+            decoded.append(summary)
+            continue
+        assignment = _assign_tracks_to_lines(tracks, lines, distance, tolerance)
+        if assignment is None or len(assignment) != len(tracks):
+            decoded.append(summary)
+            continue
+        new = dict(summary)
+        new['tracks'] = [dict(track, id=_identity_index(identity))
+                         for track, identity in assignment]
+        decoded.append(new)
+    return decoded
+
+
 def reconstruct(summary, calibration, distance_mm=None):
     """One scene summary's traced positions, put through a calibration.
 
@@ -1114,10 +1277,10 @@ def reconstruct(summary, calibration, distance_mm=None):
     scene is refused, rather than reconstructed point by point, when the scene
     is not the kind of scene the calibration was fitted on: a different line
     axis means `along` and `across` are each other, different device settings
-    mean the two runs are not one experiment, and a different set of traced
-    identities means the ranks have moved - a line that drops out of the trace
-    shifts every identity after it, so line-1 of this scene is not line-1 of
-    the calibration, and there is no per-sample test that finds that.
+    mean the two runs are not one experiment, and a traced line that cannot be
+    matched to any fitted line has no depth to give. A shifted rank is not a
+    reason to refuse by itself - position matching recovers it - but a scene
+    whose ranks have moved and whose positions cannot be matched is not trusted.
 
     `distance_mm` is the tape reading for this scene, when there is one. It is
     not used to reconstruct anything; it is what the per-point error is measured
@@ -1150,29 +1313,38 @@ def reconstruct(summary, calibration, distance_mm=None):
     # physical line only while the same set of lines is visible. A curved or
     # partly-occluded object drops lines and shifts every rank after them, so
     # rank-N names a different physical line and its position inverts through the
-    # wrong fit. Match each traced line to a calibration line by position
-    # instead; only when no position interpretation is in range - a target truly
-    # outside the fitted range, not a rank that moved - fall back to rank, so the
-    # refusals are still named line by line rather than left anonymous.
+    # wrong fit. Match each traced line to a calibration line by position. The
+    # tracer's rank is used only when the scene's own identities are exactly the
+    # calibration's - the one case where rank names physical lines without
+    # decoding - and never as a blanket fallback for a shifted rank.
     tracks = list(summary.get('tracks') or [])
     limits = supported_range(calibration)
-    assignment = match_tracks_to_lines(tracks, lines, limits)
-    # Position matching is used only when it explains every traced line. If it
-    # leaves any line unmatched - a fan whose lines cross and reorder, or a
-    # traced line the calibration has no fit for - fall back to the tracer's
-    # rank identity, so a scene is never refused for a matching the geometry
-    # could not support; the rank path then names and refuses it as before.
+    assignment = match_tracks_to_lines(tracks, lines, limits, distance_mm)
     matched_by_position = (assignment is not None
                            and all(identity is not None
                                    for _track, identity in assignment))
+    traced_ranks = sorted(set('line-%s' % track.get('id') for track in tracks))
+    rank_used = False
     if not matched_by_position:
-        assignment = [(track, 'line-%s' % track.get('id')) for track in tracks]
-    unfitted = sorted(set('line-%s' % track.get('id') for track in tracks
-                          if 'line-%s' % track.get('id') not in lines))
+        if traced_ranks == sorted(lines):
+            assignment = [(track, 'line-%s' % track.get('id'))
+                          for track in tracks]
+            rank_used = True
+        else:
+            assignment = [(track, None) for track in tracks]
+    unfitted = sorted(set(traced_ranks) - set(lines))
     if unfitted and not matched_by_position:
         problems.append('this scene traced %s, which the calibration has no fit '
                         'for (it was fitted on %s)'
                         % (', '.join(unfitted), ', '.join(sorted(lines))))
+    elif tracks and not matched_by_position and not rank_used:
+        problems.append('this scene traced %d laser line%s, but position matching '
+                        'could not place every one of them on the calibration '
+                        '(%d fitted), and its ranks (%s) are not the '
+                        'calibration%s, so no line can be trusted'
+                        % (len(tracks), '' if len(tracks) == 1 else 's',
+                           len(lines), ', '.join(traced_ranks),
+                           '' if len(lines) == 1 else "'s"))
     intrinsics = calibration.get('intrinsics')
     size = frame_size(summary)
     if intrinsics and size:
@@ -1230,11 +1402,20 @@ def reconstruct(summary, calibration, distance_mm=None):
                       'calibration was fitted for'
                       % (matched, len(tracks), int(limits[0]), int(limits[1])))
         else:
-            detail = ('this scene traced %d laser line%s and the calibration was '
-                      'fitted on %d; a line may have dropped out and shifted the '
-                      'ranks, or the target is outside the range the calibration '
-                      'was fitted for'
-                      % (len(tracks), '' if len(tracks) == 1 else 's', len(lines)))
+            if rank_used:
+                detail = ('this scene traced the same ranks as the calibration '
+                          '(%d lines), so the ranks name the fitted lines; every '
+                          'position inverted outside the supported range, and '
+                          'the target is outside the %d-%d mm the calibration '
+                          'was fitted for'
+                          % (len(tracks), int(limits[0]), int(limits[1])))
+            else:
+                detail = ('this scene traced %d laser line%s and the calibration '
+                          'was fitted on %d; a line may have dropped out and '
+                          'shifted the ranks, or the target is outside the range '
+                          'the calibration was fitted for'
+                          % (len(tracks), '' if len(tracks) == 1 else 's',
+                             len(lines)))
         problems.append('no traced position came back inside the calibration\'s '
                         'supported range (%s); %s' % (reasons, detail))
     elif not points:
@@ -1412,13 +1593,17 @@ def build_calibration(summaries, holdout_mm=None, max_error_mm=None,
     that leaves any of those out can still be evaluated by a reader who was in
     the room when it was written, and cannot be evaluated by anyone else.
 
-    Captures that do not trace the same set of lines are refused rather than
-    fitted. A traced identity is a rank across the frame, so when one line
-    drops out of a capture every line after it changes which physical laser
-    line its number names, and a fit over the lot would quietly average two
-    different laser planes into one curve and report no problem doing it.
+    Captures that do not trace the same set of lines are decoded before they are
+    fitted. A traced identity is a rank across the frame, so when one line drops
+    out of a capture every line after it changes which physical laser line its
+    number names. `decode_line_identities` matches those captures to the
+    provisional lines from the full captures by position at their own known
+    distance. If decoding leaves captures that still disagree, the fit is
+    refused: averaging two different physical laser planes into one curve is
+    exactly what the old rank guard existed to stop.
     """
     tolerance = _usable_tolerance(max_error_mm)
+    summaries = decode_line_identities(summaries)
     measured = [summary for summary in summaries
                 if _usable_distance(summary.get('distance_mm')) is not None]
     problems = []
@@ -1452,14 +1637,18 @@ def build_calibration(summaries, holdout_mm=None, max_error_mm=None,
                         'nothing left to fit')
     traced = identity_sets(training)
     ranks = dict((source, names) for source, names in traced.items() if names)
-    if len(set(tuple(names) for names in ranks.values())) > 1:
-        problems.append(
-            'these captures do not trace the same set of lines (%s), and a '
-            'traced identity is a rank across the frame: when one line drops '
-            'out every line after it moves up a number, so the fit would be '
-            'one curve through two different physical laser lines'
-            % '; '.join('%s: %s' % (source, ', '.join(names))
-                        for source, names in sorted(ranks.items())))
+    if ranks:
+        sets = [set(names) for names in ranks.values()]
+        full = max(sets, key=len)
+        if any(not names.issubset(full) for names in sets):
+            problems.append(
+                'these captures do not trace one consistent set of lines even '
+                'after position decoding (%s), and a traced identity is a rank '
+                'across the frame: when one line drops out every line after it '
+                'moves up a number, so the fit would be one curve through two '
+                'different physical laser lines'
+                % '; '.join('%s: %s' % (source, ', '.join(names))
+                            for source, names in sorted(ranks.items())))
     calibration = {
         'tool': 'pika_depth.py',
         'model': MODEL,

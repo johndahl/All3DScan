@@ -1,79 +1,159 @@
-# Pika IR-Stereo Depth Reconstruction
+# Pika Scanning — Plan
 
-## Status: Milestone 1 complete, Milestone 2 finding documented
+Updated 2026-12-03. Companion to `progress.md`, which carries the evidence
+behind every claim below; this file only says what is decided, what is done,
+and what comes next. When the two disagree, `progress.md` wins.
 
-## Key finding (2026-11-27)
+## Status: milestones 1–4 done or bench-qualified; milestone 5 is the gate
 
-The Pika uses **structured light** (one IR camera + projector), not passive
-stereo. Evidence:
+The active line of work is **laser-line scanning** on the Creality Pika
+(`2bc5:0c0b`). Depth on flat targets is measured and validated; shape
+tolerance is the open problem; nothing beyond offline reconstruction is
+built yet.
 
-1. The two buffers per frame period on the "De" node are **ambient** (mean
-   18.5, max 38) and **pattern-lit** (mean 26.2, max 255, 43k bright pixels)
-   - confirmed by pixel analysis of captures/m2-acceptance/speckle-1.
-2. The three work modes are "Laser Lines Scan", "Speckle Scan", "Factory
-   Calibration" - no stereo mode.
-3. Properties 4045-4047 (DUAL_CAMERA_PARAMS_0..2) and 4037
-   (DE_IR_RECTIFY_PARAMS) are refused (INVALID_REQUEST) on the live unit.
-4. Property 4026 reports baseline=-67.9075 mm with focalPix=1497.51 - this
-   is the **projector-to-camera** baseline, not camera-to-camera.
-5. The param store's IR_L and IR_R are both 1280x960 with cx~645/648. The
-   live property 4027 "depth" camera has cx=518 (the rectified depth output,
-   not a raw IR view).
+| Milestone | State |
+| --- | --- |
+| 1 Evidence and baselines | **done** — baselines recorded, captures in `captures/`, fixtures in `tests/fixtures/pika/` |
+| 2 Reliable laser-mode session | **bench-qualified** except the mid-stream cable-pull case, which needs a hand on the cable |
+| 3 Data and timing model | **done** — framing, replay, observation grouping, exposure tag; controlled distance scenes (`captures/m4`) closed the bench half |
+| 4 Calibration for reconstruction | **validated on flat targets** — held-out 250 mm recovered to 4.52 mm worst (per-line median) against a 10 mm tolerance fixed before the sweep; repeat-to-repeat bars 0.045–0.245 mm. An earlier 3.17 mm claim is withdrawn (the fit merged two different physical laser lines). Still open as *measurements*: the lateral-span check and a sweep taken end-to-end by `pika_collect_distance.py` itself |
+| 5 Laser depth offline | **in progress** — `pika_depth.py` reconstructs a distance the fit never saw and validates it; **not qualified**: no stepped or curved target reconstructed, no observation rejected on purpose, lateral scale unmeasured (XYZ provisional where depth is right), float-millimetre audit of the engine's `u16` depth buffers not done |
+| 6 Native Pika sensor backend | not started |
+| 7 Tracking on laser data | not started |
+| 8 App workflow | not started (the window previews one recorded capture; that is all) |
+| 9 Fusion, meshing, saving, export | not started |
+| 10 Qualification, then `2bc5:0c0b` into `DRIVABLE` | not started |
 
-**Interpretation:** IR_R in the param store is the **projector model** (a
-virtual camera at the projector's position, used for triangulation). The
-67.8 mm baseline is projector-to-camera. The hardware may have two physical
-IR sensors (for factory calibration), but only one is active during scanning.
+## Key finding (settled, keep for context)
 
-## What this means for the stereo module
+The Pika is **structured light**, not passive stereo: one active IR camera
+plus a projector, with a projector-to-camera baseline of 67.9 mm (property
+4026). The param store's "IR_R" is the projector model. The three work modes
+are Laser Lines Scan, Speckle Scan, Factory Calibration; there is no stereo
+mode and the dual-camera properties are refused on the live unit. Evidence in
+`progress.md` and `docs/protocol/RE_NOTES.md`.
 
-The triangulation formula Z = fx * B / d is identical for stereo and
-structured light. The stereo module (tools/pika_stereo.py) provides correct
-geometry. To use it for structured light depth:
-- "Left image" = the pattern-lit camera frame
-- "Right image" = the projected pattern in projector coordinates (known)
-- Disparity = pattern feature shift between projector and camera views
+## Superseded: the speckle self-calibration approach
 
-## Milestone 1: Stereo reconstruction module (DONE)
+The plan this file carried until 2026-11 was a speckle-correlation approach
+(`pattern_reference_from_plane` / `depth_from_pattern_reference` in
+`tools/pika_stereo.py`, `--self-calibrate`). It is code-complete and still
+passes its tests, but the laser-line path superseded it: the line fit gives a
+calibration that scores itself against held-out distances, which speckle
+correlation never did. **Parked, not deleted.** Revisit only if the line path
+fails milestone 5's shape gates and speckle's wider coverage is needed.
 
-**File:** `tools/pika_stereo.py` - 19 tests passing (383 total).
+## Why shape is the hard part (2026-11-27, diagnosis settled)
 
-Implements: Bouguet rectification, block-matching disparity with uniqueness
-and LR-consistency, triangulation to metric depth/XYZ. Ready for:
-- POP 4 stereo (which has true two-camera stereo)
-- Pika structured light (with pattern-matching front-end)
-- Future Pika firmware that exposes both IR cameras
+On non-flat surfaces the laser lines bend toward horizontal in the frame, and
+the production tracer (`trace_lines` in `tools/pika_scene.py`) models each
+line as one column per row with a band-max profile — a bent line smears into a
+plateau and is **not detected at all** in the bending region. On the curved
+capture `/tmp/curved` the band tracer recovers 3 of 7 lines. This is
+representational, not a tuning gap: lowering `TRACE_MIN_SPAN` trades one
+failure for another and was reverted.
 
-Output helpers: `save_depth_png()`, `save_point_cloud_ply()`.
-CLI modes: `--export-cal`, `--pattern-analysis`, `--depth-npy`, `--save-ply`.
+The answer, built and gated through increment F:
 
-## Milestone 2: Resolve image acquisition (BLOCKED)
+- **Increment A** — `ridge_points()`: 2-D Hessian ridge detector,
+  orientation-agnostic, localizes a bent line where band-max cannot.
+- **Increment B/C** — `link_ridges()` / `trace_curves()`: chain ridges into
+  curves. On real speckle the chains fragment at speckle dropouts; kept as A/B.
+- **Increment D** — `follow_curves()`: active-contour following, steps along
+  the running direction, searches across the line's normal, jumps speckle
+  gaps. On `/tmp/curved`: 7 line positions recovered vs the band tracer's 3.
+- **Increment E** — `_merge_overlapping()`: 15 overlapping follows collapse to
+  7 clean curves, one per line.
+- **Increment F** — the triangulation gate on the m4 ground-truth sweep (250 mm
+  held out, 10 mm tolerance): band tracer 4.54 mm worst / 1577 points; curve
+  tracer **4.70 mm worst / 3103 points (~2× density)**. Both validate. Required
+  one fix: `FOLLOW_SEED_STRENGTH` 6.0 → 4.0 so all seven lines are recovered on
+  every m4 repeat.
 
-The second IR view is not accessible in the current firmware. Options:
-- Switch to "Factory Calibration" mode (untested, needs device)
-- Firmware update adding a stereo/raw-IR-R mode
-- Use structured light approach (pattern matching, not stereo matching)
+`summarize_patterns` / `analyze` / the CLI now carry a
+`--tracer {lines,curves}` switch. **Production default is still `lines`.**
+`/tmp/curved` itself is only a plausibility check through the m4 calibration
+(different object/pose); the proof so far is that the curve tracer's output is
+triangulation-usable on flat ground truth.
 
-## Milestone 3: Structured light depth (DONE - code complete, needs bench data)
+## Next steps
 
-Self-calibration approach implemented:
-- `pattern_reference_from_plane()`: builds camera→projector mapping from a
-  flat-surface capture at known distance
-- `depth_from_pattern_reference()`: matches observed speckle to reference,
-  triangulates depth via vectorized 2D lookup (115x faster than grid approach)
-- Validated on real speckle capture: 23k points, 0.012s runtime
-- CLI: `--self-calibrate REF_DIR SCENE_DIR --pcapng CAL --z-ref 200 --out depth.npy --save-ply`
-- Outputs: depth.npy, depth.png (16-bit), cloud.ply (binary LE with IR colors)
-- Needs: a capture of a flat target at known distance (bench task)
+In order. Items 1–3 close milestone 4's measurement half and need the bench;
+items 4–6 close milestone 5; item 7 decides the production tracer. Each bench
+item below must be turned into the script-plus-instructions form required by
+the standing rule before it is run; where the script does not exist yet, that
+is the first work item of the step.
 
-## Milestone 4: Wire into pika_preview.py
+1. **Lateral span measurement** — close the calibration's own numbers
+   (14.4–15.2 mm between neighbouring lines, 88.30 mm first-to-last at
+   250 mm) against the target with a steel rule, pass to
+   `--lateral-span-mm`. The disagreement is the focal length's error
+   directly; until then XYZ is provisional and only depth is trusted.
+2. **End-to-end sweep by the tool** — run `tools/pika_collect_distance.py`
+   through the whole capture half (state check, control run, lit run) on a
+   real bench; so far that code path has only ever run inside a test.
+   `docs/PIKA_BENCH_PROTOCOL.md` says how, `docs/PIKA_BENCH_RESULTS_TEMPLATE.md`
+   is the sheet that gets filled. Neither has been run.
+3. **Close milestone 2's last case** — operator-assisted cable pull mid-stream,
+   reconnect, verify session exit and gate restore. No BENCH section and no
+   driver script covers this yet: write the procedure in
+   `docs/PIKA_BENCH_PROTOCOL.md` and a script that watches the stream,
+   records the disconnect and audits the unit afterwards before the pull
+   happens. Also settle why an interior line drops out at 150 mm
+   (column ≈448) and why a different one drops between repeats — that one is
+   BENCH-03 and its commands are already written out.
+4. **Increment G** — *done 2026-12-03, committed with this plan*: multi-hypothesis
+   position decoding (`decode_line_identities`) replaced the trusted rank
+   fallback; rank is now used only when the scene's identities are exactly the
+   calibration's. The refused eight-capture m4 sweep decodes and validates at
+   4.36 mm worst (`captures/m4/depth_calibration_decoded.json`). Residual
+   ambiguity — an unknown-distance scene with two position interpretations is
+   refused rather than resolved — is acceptable until step 5's shaped captures
+   say whether it bites.
+5. **Increment H + milestone 5's shape gates** — capture stepped and curved
+   targets at known geometry (no such capture exists; everything on disk is
+   flat), reconstruct them, and validate against the known shape rather than
+   a single distance. Then: one observation deliberately rejected on purpose,
+   and the float-millimetre audit of the engine's `u16` depth buffers.
+6. **Calibration coverage + Rust parity** — the fit uses 200/300 mm captures;
+   widen, and mirror the curve-tracer contract in the Rust side before any
+   live use.
+7. **Tracer switch decision** — `trace_curves` passed the flat gate with 2×
+   the points and comparable error, and it is the only tracer that sees bent
+   lines at all. Make it the production default *after* step 5 shows it
+   triangulates a known *shape*, with A/B comparison kept in production output.
 
-Add a depth preview mode showing reconstructed geometry from captures.
+Only after milestone 5 is qualified: milestone 6 (native sensor backend) and
+onward. With increment G (step 4) closed, the gate on advertising scanning is
+milestone 5's qualification — a rank mis-assignment is a wrong 3-D point, not a
+cosmetic miss, and step 4 removed the silent path to one.
 
-## Milestone 5: Live engine integration
+## Test baselines to beat
 
-Port to Rust/C++ engine, feed into registration/fusion pipeline.
+- `tests/test_python_tools.py`: 396 green (was 395 before increment F's gate test)
+- `build/` `ctest`: `unit_tests` + `python_tools` passing (65 C++ cases, 6621 assertions)
+- `gui_python/tests`: 235 run, 0 failed, 4 skipped (as of 2026-11-23)
+- `gui_python/app.py --smoke-test` under `QT_QPA_PLATFORM=offscreen`: exit 0
 
-## Milestone 6: Enable Pika scanning in the app
+## Standing rules for this work
 
-Only after end-to-end acceptance with real captures.
+- Every distance claim names its capture, its tolerance fixed in advance, and
+  which distances were held out. A fit that cannot defend its line identities
+  refuses the sweep instead of reporting a number (this withdrew the 3.17 mm).
+- A tool that exists is not a milestone that is qualified. The capture path
+  runs on the bench, not only inside a test, before the milestone moves.
+- Bench hygiene per `docs/PIKA_BENCH_PROTOCOL.md`: leave the unit in a known
+  mode with every emitter gate at 0 and exposure at the device default.
+- **No bench test runs without a written, script-driven procedure.** Before
+  anyone stands at the scanner, the test needs: (a) a Python script that
+  drives it end to end — audit, capture, measurement, scoring — from the
+  project's own tools (`pika_state.py`, `pika_session.py`,
+  `pika_collect_distance.py`, `pika_scene.py`, `pika_depth.py`, and new
+  drivers under `tools/` when none fits); and (b) numbered instructions in
+  `docs/PIKA_BENCH_PROTOCOL.md` saying how to run it: rig setup, the exact
+  commands, what to record as read, the pass/fail criterion fixed in advance,
+  and where the results sheet goes. A person with a steel rule may supply a
+  reading no script can take — that reading is still recorded inside the
+  script's procedure, with the script doing everything it can around it.
+  A measurement that cannot be expressed this way is not a milestone gate
+  yet; it is an experiment to design first.

@@ -3132,3 +3132,50 @@ tolerance. Suite: 396 green (was 395).
 
 
 
+
+## 2026-12-03 — Increment G: position decoding replaces the rank guard (plan step 4)
+
+`decode_line_identities()` in `tools/pika_depth.py`. A sweep whose captures
+lose a line is no longer refused outright: the captures that see the full line
+set are fitted provisionally by rank, and every partial capture is matched onto
+those provisional lines **by position at its own known distance** — a small
+order-preserving dynamic program (`_assign_tracks_to_lines`) that only allows a
+match within half the narrowest line spacing, so a line that moved up a rank
+cannot land on a neighbouring physical line. When no tape distance is known the
+older global-offset walk still runs, and the refusal survives where it should:
+if the *widest* captures disagree on which lines they saw there is no
+provisional set to decode against, and the fit says so.
+
+`reconstruct` no longer falls back to the tracer's rank when position matching
+leaves a line unplaced. Rank is used only when the scene's identities are
+exactly the calibration's — the one case where rank names physical lines
+without decoding — and otherwise every point is refused with a named reason.
+This removes the last path where a shifted rank could be *silently trusted*,
+which is what the increment existed for. Mirrored in
+`engine_rust/src/pika_calibration.rs` (`assign_tracks_to_lines`, the rank rule
+in `reconstruct`) for parity.
+
+**Run against the real captures, not just fixtures.** The eight-capture m4
+sweep — the one containing `flat-150mm-r2`, whose six traced lines where the
+rest trace seven made the old guard refuse the whole sweep and withdraw the
+3.17 mm claim — now fits. New artifact `captures/m4/depth_calibration_decoded.json`
+(+ report), hashes in `captures/README.md`; the two older artifacts were left
+byte-identical (hashes re-checked against the README before writing). Observed:
+status `validated`, worst held-out 250 mm line median **4.36 mm** at both
+placements (against 4.52/4.54 mm for the six-capture identity-consistent
+subset — expected, since decoding adds 2849 samples at 150 mm), 99.7% of both
+held-out captures' points inside the 10 mm. The six-capture reproduction still
+gives exactly the documented 4.54 mm, so decoding did not move the old answer;
+it admitted captures the old guard threw away.
+
+What is still open behind this: decoding a *scene* (not a sweep) at an unknown
+distance still rests on the global-offset walk, and its ambiguity is refused
+rather than multi-hypothesised — a curved object at an untaped distance can
+come back "no line can be trusted" where a second interpretation existed.
+Shaped-target proof (plan step 5) is a capture that does not exist yet.
+
+Tests: `PikaDepthTests.test_a_sweep_whose_captures_lose_a_line_is_decoded_not_refused`
+(the bench defect, now fitted), `...test_a_sweep_whose_full_captures_disagree_on_their_lines_is_refused`
+(the ambiguous case still refused). Suites: **test_python_tools 397 green
+(skipped=2)**, `cargo test --release` all green (157+4+2), and the m4
+reproductions above run by hand, not inside a test.

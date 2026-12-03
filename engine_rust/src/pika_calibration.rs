@@ -317,6 +317,105 @@ fn min_line_spacing(lines: &[&LineCalibration]) -> Option<f64> {
     narrowest
 }
 
+/// Where a calibration line is expected at a known distance, at `along`.
+fn predict_across(line: &LineCalibration, distance_mm: f64, along: f64) -> f64 {
+    let parallax = line.coefficients.get(1).copied().unwrap_or(0.0);
+    parallax / distance_mm + shape_at(line, along)
+}
+
+/// Assign each traced line to a calibration line when the distance is known.
+///
+/// With a tape distance the assignment is a small dynamic program: every
+/// calibration line has a predicted position at that distance, and the traced
+/// lines keep their left-to-right order. The DP walks the traced lines in that
+/// order and either skips a calibration line (it was not visible) or matches the
+/// next traced line to it, paying the column residual. A match is only allowed
+/// within `tolerance`, so a line that has moved up a rank cannot be quietly
+/// matched to the wrong physical line.
+fn assign_tracks_to_lines(
+    summary: &Value,
+    calibration: &PikaDepthCalibration,
+    distance_mm: f64,
+    tolerance: f64,
+) -> Option<HashMap<i64, String>> {
+    let mut ordered: Vec<&LineCalibration> = calibration.lines.values().collect();
+    ordered.sort_by(|a, b| {
+        let ka = identity_index(&a.identity).unwrap_or(0);
+        let kb = identity_index(&b.identity).unwrap_or(0);
+        ka.cmp(&kb).then_with(|| a.identity.cmp(&b.identity))
+    });
+    let mut representatives: Vec<(f64, f64, i64)> = Vec::new();
+    for track in array(summary.get("tracks")) {
+        let has_rows = track
+            .get("rows")
+            .and_then(Value::as_array)
+            .map_or(false, |rows| !rows.is_empty());
+        if !has_rows {
+            continue;
+        }
+        let Some(id) = track.get("id").and_then(as_finite_f64) else {
+            continue;
+        };
+        if let Some((along, across)) = track_representative(track) {
+            representatives.push((across, along, id as i64));
+        }
+    }
+    if representatives.is_empty() || representatives.len() > ordered.len() {
+        return None;
+    }
+    representatives.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let count = representatives.len();
+    let slots = ordered.len();
+    let inf = f64::INFINITY;
+    let mut cost = vec![vec![inf; slots + 1]; count + 1];
+    let mut parent: Vec<Vec<Option<(usize, usize, Option<usize>)>>> =
+        vec![vec![None; slots + 1]; count + 1];
+    for slot in 0..=slots {
+        cost[0][slot] = 0.0;
+        if slot > 0 {
+            parent[0][slot] = Some((0, slot - 1, None));
+        }
+    }
+    for row in 1..=count {
+        let (across, along, _) = representatives[row - 1];
+        for slot in 1..=slots {
+            let mut best = cost[row][slot - 1];
+            let mut choice = Some((row, slot - 1, None));
+            let predicted = predict_across(ordered[slot - 1], distance_mm, along);
+            let residual = (across - predicted).abs();
+            if residual <= tolerance && cost[row - 1][slot - 1] + residual < best {
+                best = cost[row - 1][slot - 1] + residual;
+                choice = Some((row - 1, slot - 1, Some(slot - 1)));
+            }
+            cost[row][slot] = best;
+            parent[row][slot] = choice;
+        }
+    }
+    if !cost[count][slots].is_finite() {
+        return None;
+    }
+    let mut matched = HashMap::new();
+    let mut row = count;
+    let mut slot = slots;
+    while row > 0 {
+        let Some((previous_row, previous_slot, line_index)) = parent[row][slot] else {
+            return None;
+        };
+        if let Some(line_index) = line_index {
+            matched.insert(
+                representatives[row - 1].2,
+                ordered[line_index].identity.clone(),
+            );
+        }
+        row = previous_row;
+        slot = previous_slot;
+    }
+    if matched.len() != count {
+        return None;
+    }
+    Some(matched)
+}
+
 /// Assign each traced line to a calibration line by position, not by rank.
 ///
 /// A traced identity has been the line's rank across the frame, which names one
@@ -326,20 +425,18 @@ fn min_line_spacing(lines: &[&LineCalibration]) -> Option<f64> {
 /// the wrong fit - which is what turns a curved scene into a wall of
 /// behind-asymptote refusals. This matches by position instead.
 ///
-/// The lines keep their left-to-right order at any distance, and at a given
-/// distance every line sits a common offset (B/d) from its own asymptote, so an
-/// order-preserving walk with one global offset recovers which calibration line
-/// each traced line is, robust to lines that dropped out. The offset is what
-/// disambiguates a uniform one-line shift: evenly-spaced lines with near-equal B
-/// make shifting every match by one line almost indistinguishable by position
-/// alone, but the shift implies a depth (B / offset) outside the supported range,
-/// and only the true assignment puts it inside - so an anchor whose implied depth
-/// is out of range is rejected.
+/// When the scene carries a tape distance, the assignment is the dynamic
+/// program in `assign_tracks_to_lines`: each calibration line has a predicted
+/// position at that distance, and the traced lines keep their left-to-right
+/// order. When no distance is known, the lines still keep their order and share
+/// one parallax offset (B/d), so an order-preserving walk with one global offset
+/// recovers the assignment; the offset is what disambiguates a uniform one-line
+/// shift, because a shifted assignment implies a depth outside the supported
+/// range.
 ///
 /// Returns the best anchor's `[(track id, identity or None)]`, or None when no
-/// anchor has an in-range interpretation. None means the target is genuinely
-/// outside the fitted range rather than a rank that moved, and the caller falls
-/// back to the tracer's rank identity so the refusals are still named.
+/// position assignment exists. None is not a reason to trust the rank: the
+/// caller must decide whether the scene's own ranks are safe to use at all.
 fn match_tracks_to_lines(
     summary: &Value,
     calibration: &PikaDepthCalibration,
@@ -374,6 +471,22 @@ fn match_tracks_to_lines(
         return None;
     }
     let tolerance = narrowest * MATCH_TOLERANCE_FRACTION;
+    if let Some(distance_mm) = summary
+        .get("distance_mm")
+        .and_then(as_finite_f64)
+        .filter(|value| *value > 0.0)
+    {
+        if let Some(matched) = assign_tracks_to_lines(summary, calibration, distance_mm, tolerance) {
+            return Some(
+                matched
+                    .into_iter()
+                    .map(|(id, identity)| (id, Some(identity)))
+                    .collect(),
+            );
+        }
+        return None;
+    }
+
     representatives.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut best: Option<(usize, f64, Vec<(i64, Option<String>)>)> = None;
     for anchor in 0..ordered.len() {
@@ -486,15 +599,21 @@ pub fn reconstruct(summary: &Value, calibration: &PikaDepthCalibration) -> Recon
     // Match each traced line to a calibration line by position, not by rank. A
     // scene that sees only some of the calibration's lines - a card angled or
     // partly out of frame, or a curved object occluding all but a few lines - is
-    // accepted: the lines it sees are reconstructed and the rest are absent.
-    // Position matching is used only when it explains every traced line; if any
-    // line cannot be placed (crossing or reordered lines, or a target genuinely
-    // outside the fitted range), fall back to the tracer's rank identity so the
-    // refusals are still named rather than silently relabelled.
+    // accepted: the lines it sees are reconstructed and the rest are absent. The
+    // tracer's rank is used only when the scene's own identities are exactly the
+    // calibration's - the one case where rank names physical lines without
+    // decoding - and never as a blanket fallback for a shifted rank.
+    let tracks: Vec<&Value> = array(summary.get("tracks")).collect();
     let assignment = match_tracks_to_lines(summary, calibration);
     let matched_by_position = assignment
         .as_ref()
         .map_or(false, |a| !a.is_empty() && a.iter().all(|(_, identity)| identity.is_some()));
+    let traced_ranks: BTreeSet<String> = tracks
+        .iter()
+        .filter_map(|track| track.get("id").and_then(as_finite_f64))
+        .map(|id| format!("line-{}", id as i64))
+        .collect();
+    let rank_used = !matched_by_position && traced_ranks == calibration.lines.keys().cloned().collect::<BTreeSet<_>>();
     let identity_of: HashMap<i64, String> = if matched_by_position {
         assignment
             .as_ref()
@@ -502,8 +621,9 @@ pub fn reconstruct(summary: &Value, calibration: &PikaDepthCalibration) -> Recon
             .iter()
             .filter_map(|(id, identity)| identity.clone().map(|name| (*id, name)))
             .collect()
-    } else {
-        array(summary.get("tracks"))
+    } else if rank_used {
+        tracks
+            .iter()
             .filter_map(|track| {
                 track
                     .get("id")
@@ -511,18 +631,18 @@ pub fn reconstruct(summary: &Value, calibration: &PikaDepthCalibration) -> Recon
                     .map(|id| (id as i64, format!("line-{}", id as i64)))
             })
             .collect()
+    } else {
+        HashMap::new()
     };
-    // Only the rank fallback can name a line the calibration has no fit for: a
-    // position match has already placed every traced line on a fitted line, so
-    // there is nothing unfitted to refuse.
     if !matched_by_position {
-        let traced: BTreeSet<String> = identity_of.values().cloned().collect();
-        let unfitted: BTreeSet<String> = traced
+        let unfitted: BTreeSet<String> = traced_ranks
             .into_iter()
             .filter(|name| !calibration.lines.contains_key(name))
             .collect();
         if !unfitted.is_empty() {
             problems.push(format!("this scene traced {}, which the calibration has no fit for (it was fitted on {})", joined(&unfitted), joined(&calibration.lines.keys().cloned().collect())));
+        } else if !tracks.is_empty() && !rank_used {
+            problems.push(format!("this scene traced {} laser line(s), but position matching could not place every one of them on the calibration ({} fitted), and its ranks are not the calibration's, so no line can be trusted", tracks.len(), calibration.lines.len()));
         }
     }
 
@@ -622,7 +742,16 @@ pub fn reconstruct(summary: &Value, calibration: &PikaDepthCalibration) -> Recon
             .map(|(reason, n)| format!("{} {}", n, reason))
             .collect::<Vec<_>>()
             .join(", ");
-        problems.push(format!("no traced position came back inside the calibration's supported range ({}); a line may have dropped out and shifted the ranks, or the target is outside the range the calibration was fitted for", reasons));
+        let detail = if matched_by_position {
+            format!("the traced lines were matched to the calibration by position, so this is not a rank that moved: every position inverted outside the supported range, and the target is outside the {:.0}-{:.0} mm the calibration was fitted for", calibration.supported_range_mm.0, calibration.supported_range_mm.1)
+        } else if rank_used {
+            format!("this scene traced the same ranks as the calibration ({} lines), so the ranks name the fitted lines; every position inverted outside the supported range, and the target is outside the {:.0}-{:.0} mm the calibration was fitted for", tracks.len(), calibration.supported_range_mm.0, calibration.supported_range_mm.1)
+        } else {
+            format!("this scene traced {} laser line(s) and the calibration was fitted on {}; a line may have dropped out and shifted the ranks, or the target is outside the range the calibration was fitted for", tracks.len(), calibration.lines.len())
+        };
+        problems.push(format!("no traced position came back inside the calibration's supported range ({}); {}", reasons, detail));
+    } else if points.is_empty() && rejected.is_empty() {
+        problems.push("no laser line was traced in this scene, so there was nothing to put through the calibration — is the projector on, aimed at the target, and bright enough at this exposure?".into());
     }
     ReconstructionResult {
         status: if points.is_empty() {
