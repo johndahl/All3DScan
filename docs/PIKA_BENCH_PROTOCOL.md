@@ -549,6 +549,19 @@ session's weak line raw as well (+20 against +24 to +41) - the
 column ~448 dropout visible in the numbers even in the run that
 traced it.
 
+A second layer of the same finding, from the saved `scene.json` files:
+the detector's own candidate lists stop at column ~706 in every cell -
+the five full-strength raw lines at 782 to 1126 never reach the
+tracker at all. So the seven-of-twelve choice is made by detection,
+not selection. Also visible there: cell D's tilt split the scene
+detector into **22 candidates** (a tilted line smears in the row
+projection) and the tracker still reported seven; cell A carries a
+candidate at 437 seen in only 3 of 15 observations beside the real
+one at 443; cells E and F carry 609/613/623 splits that look like the
+same smear or a ghost. What filter prunes the right-half lines and
+what keeps seven out of 22 in cell D are unresolved code questions
+for `pika_scene`.
+
 What this does to the dropout question: the pattern is at least
 twelve lines, scenes differ in how many a target intercepts, ghosts
 sit between the true lines, and one true line in m4 ran at half
