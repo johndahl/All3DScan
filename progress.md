@@ -4012,3 +4012,37 @@ harness, not the specification.
 Remaining per-frame: conv x5 in f32 (~15 ms inside ridge), follow
 5 ms, axis/rotate ~3 ms. The GPU candidate (11d) is these convolutions
 plus eigen; the CPU number it must beat is now 24 ms, not 51.
+
+## 2026-12-03 — BENCH-03 run: the 150 mm dropout did not reproduce, and the scene has faint companions
+
+The dropout matrix ran end to end on the bench (`captures/bench03-dropout`,
+full run log in the protocol's BENCH-03 section). Six cells at 150 mm -
+baseline, exposure 2000, card +10 mm, 10 deg tilt, lamp off, 10 s settle -
+and **every cell traced all seven lines**. The baseline itself did not
+drop a line, so by the rule fixed before the run the verdict is
+**finding**: the `flat-150mm-r2` defect is intermittent and none of the
+six changes tested reproduces or clears it at this rig. BENCH-02's
+150 mm placement is no longer blocked, with the caveat below.
+
+The matrix also surfaced something it did not ask about, visible in the
+difference images at 150 mm: **every bright line has a faint companion
+30-50 px to its right**, across the whole frame, present in the original
+m4 capture as well. They sit below the tracker's strength floor at
+exposure 1000; at exposure 2000 (cell B) one crossed the floor and was
+tracked as an eighth line 299 px beyond `line-6`. A bright line and a
+companion merging or trading rank at that floor is a concrete candidate
+mechanism for the original dropout (six traced, everything renumbered)
+and fits BENCH-01's contradictory comb periods. Whether the companions
+come from the projector optics or an internal reflection, and whether
+they exist at 250 mm, is **unresolved** - the 250 mm captures were not
+re-examined in this session.
+
+Getting the matrix runnable took two tool fixes that say more than the
+measurements do: `bench03` crashed on its first line (`--min-lines` was
+declared only on `bench01`'s parser), and `audit_unit` fed the state
+tool's stdout to `read_json`, which opens files - so the unit audit had
+never once passed against a live unit for any subcommand. Both fixed
+with tests at the command boundary (`04e376d`, `c8f3e8a`). The rule in
+CLAUDE.md about testing at the layer the user operates caught this
+third time in a row: a tool with 416 passing tests had never been
+*invoked* as the bench invokes it.

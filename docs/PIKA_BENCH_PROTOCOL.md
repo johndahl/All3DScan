@@ -486,6 +486,53 @@ The dropout is explained when two back-to-back captures at 150 mm both trace
 seven lines with one named change, and putting that one change back brings the
 dropout back. Anything else is a finding to write up, not a fix.
 
+### Run log - 2026-12-03 (`captures/bench03-dropout`)
+
+Rig: card square to the scanner, face-to-face 150 mm (tape measure,
+resolution not stated); room lamp on for A-D, off for E, back on for
+F; exposure 1000 everywhere but B; `line-mode-0`, 32 frames plus a
+32-frame closed-gate control per cell. Opening and closing audits both
+clean (every gate zero, exposure back to 1000, Laser Lines Scan).
+
+| Cell | Change | Lines traced |
+| --- | --- | --- |
+| A | baseline repeat | 7 of 7 |
+| B | exposure 2000 | 8 - all seven, plus a faint companion tracked at column 1006 |
+| C | card lifted ~10 mm | 7 of 7 |
+| D | card tilted ~10 deg backward | 7 of 7 |
+| E | room lamp off | 7 of 7 |
+| F | 10 s settle before streaming | 7 of 7 |
+
+Decision, by the rule fixed above: **finding**. The baseline itself
+traced seven lines, so there was no dropout in this session for any
+cell to explain, and no cell needed to be named. The `flat-150mm-r2`
+defect is intermittent, and none of the six changes tested here
+reproduced or fixed it at this rig. BENCH-02's 150 mm placement is not
+blocked by anything this matrix found - but it inherits the finding
+below.
+
+**Observation the matrix did not ask for, and it matters.** The 150 mm
+scene carries a second, fainter line set: every bright line has a
+companion 30-50 px to its right, visible in the difference image
+across the whole frame. At exposure 1000 the companions sit below the
+tracker's strength floor; at exposure 2000 (cell B) one crossed it and
+was tracked as an eighth line 299 px beyond `line-6`. The companions
+are present in the original m4 `flat-150mm` capture too. This is a
+candidate mechanism for the original dropout - a bright line and its
+companion merging or trading rank at the strength threshold would
+trace six and renumber the rest - and it is consistent with BENCH-01's
+contradictory comb periods at 150-200 mm. **Unresolved**: whether the
+companions are a second fan from the projector optics or an internal
+reflection, and whether they exist at 250 mm as well (the m4 250 mm
+captures are not re-examined here). Nothing in this run closes that.
+
+Tool state this run exposed, fixed and tested before the matrix was
+run (`04e376d`, `c8f3e8a`): `bench03` crashed at start (`--min-lines`
+was declared only for `bench01`), and the unit audit parsed the state
+tool's stdout with a file reader, so the audit had never passed for
+any subcommand against a live unit. Both had to be true for anyone to
+have run this matrix before; nobody had.
+
 ---
 
 ## BENCH-04 and BENCH-05 - shaped targets
