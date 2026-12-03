@@ -23,7 +23,7 @@ built yet.
 | 8 App workflow | not started (the window previews one recorded capture; that is all) |
 | 9 Fusion, meshing, saving, export | not started |
 | 10 Qualification, then `2bc5:0c0b` into `DRIVABLE` | not started |
-| 11 GPU compute for the Pika pipeline (Vulkan-first) | 11a, 11b done; 11c closed as a measured null (real Pika `Fusion::add` is 1.2–3.1 ms, downsample 0.13 ms — the 320 ms figure was a mock artifact, see `progress.md` 2026-12-04); next is 11d, the ridge detector, and the tracer f32 CPU work |
+| 11 GPU compute for the Pika pipeline (Vulkan-first) | 11a, 11b done; 11c closed as a measured null (real Pika `Fusion::add` is 1.2–3.1 ms, downsample 0.13 ms — the 320 ms figure was a mock artifact, see `progress.md` 2026-12-04); tracer CPU work landed (arena + f32, 51→33 ms/frame); 11d (ridge on GPU) must beat 24 ms and prove the win is worth having |
 
 ## Key finding (settled, keep for context)
 
