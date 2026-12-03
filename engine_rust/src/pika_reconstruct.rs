@@ -1120,6 +1120,9 @@ mod tests {
             profile_widest: 0.0,
             threshold_sweep: Vec::new(),
             lines_per_observation: Vec::new(),
+            fan_phases: Vec::new(),
+            fan_dominant: None,
+            fan_unclassified: Vec::new(),
             control: crate::pika_summary::ControlNote::default(),
             lines: Vec::new(),
             tracks: vec![

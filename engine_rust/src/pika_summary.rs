@@ -34,8 +34,8 @@
 //!   sweep, so a count that holds across the range is visible as one.
 use crate::pika_lines::{
     line_centers, measure_pattern, median_of, row_position, trace_lines, MeasuredLine,
-    DEFAULT_MIN_SIGNAL, MIN_COLUMNS_PER_ROW, TRACE_AMBIGUOUS_RATIO, TRACE_MAX_JUMP,
-    TRACE_MIN_SPAN, TRACE_ROW_STEP, TRACE_SEARCH,
+    DEFAULT_MIN_SIGNAL, MIN_COLUMNS_PER_ROW, MIN_LINE_SEPARATION, TRACE_AMBIGUOUS_RATIO,
+    TRACE_MAX_JUMP, TRACE_MIN_SPAN, TRACE_ROW_STEP, TRACE_SEARCH,
 };
 use crate::pika_tracer::{line_axis, row_profile, trace_curves, CurveTrack, Gray};
 
@@ -502,6 +502,326 @@ pub fn aggregate(
     (merged, counts)
 }
 
+/// The fan selectors' smallest pitch, in the same units as the centers.
+/// Below this, a "grid" is the scene's own texture, not a projector fan.
+pub const FAN_MIN_LINES: usize = 4;
+pub const FAN_RESIDUAL_ROWS: f64 = 4.0;
+
+/// Python's `%` on floats: the result carries the modulus's sign, not the
+/// dividend's. Rust's `%` is the IEEE remainder, so every wrapped
+/// computation here needs this instead.
+fn pmod(value: f64, modulus: f64) -> f64 {
+    let remainder = value % modulus;
+    if remainder < 0.0 {
+        remainder + modulus
+    } else {
+        remainder
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FanFit {
+    pub spacing: f64,
+    pub offset: f64,
+    pub lines: usize,
+    pub rms: f64,
+    pub matched: Vec<f64>,
+}
+
+/// The best evenly-spaced grid through a set of line centers, or None.
+///
+/// Every pair of neighbors proposes a pitch; the candidate that lands the
+/// most centers within `residual` wins, ties going to the smaller rms, and
+/// the winner is refined by least squares over the matched centers. A
+/// fan's neighbors are adjacent, so the matched steps must run
+/// consecutively (one gap allowed for a line that dropped out of this
+/// observation): without that, any set of integer-ish centers fits some
+/// fine-pitched grid - measured on a real cell-A frame, a six-pixel grid
+/// through seven split-and-all L-fan lines scored every one within 0.8 px.
+pub fn fan_fit(centers: &[f64], min_lines: usize, residual: f64) -> Option<FanFit> {
+    let mut points = centers.to_vec();
+    points.sort_by(|a, b| a.total_cmp(b));
+    if points.len() < min_lines {
+        return None;
+    }
+    let mut best: Option<FanFit> = None;
+    for index in 0..points.len() - 1 {
+        let pitch = points[index + 1] - points[index];
+        if pitch < MIN_LINE_SEPARATION as f64 {
+            continue;
+        }
+        let base = points[index];
+        let matched: Vec<(f64, f64)> = points
+            .iter()
+            .map(|&center| (((center - base) / pitch).round(), center))
+            .filter(|(step, center)| (center - (base + step * pitch)).abs() <= residual)
+            .collect();
+        let mut steps: Vec<f64> = matched.iter().map(|(step, _)| *step).collect();
+        steps.sort_by(|a, b| a.total_cmp(b));
+        steps.dedup();
+        if steps.len() < min_lines || steps.windows(2).any(|w| w[1] - w[0] > 2.0) {
+            continue;
+        }
+        let n = matched.len() as f64;
+        let mean_step = matched.iter().map(|(s, _)| *s).sum::<f64>() / n;
+        let mean_row = matched.iter().map(|(_, r)| *r).sum::<f64>() / n;
+        let mut denom: f64 = matched.iter().map(|(s, _)| (s - mean_step).powi(2)).sum();
+        if denom == 0.0 {
+            denom = 1.0;
+        }
+        let slope: f64 =
+            matched.iter().map(|(s, r)| (s - mean_step) * (r - mean_row)).sum::<f64>() / denom;
+        let offset = mean_row - slope * mean_step;
+        let rms = (matched
+            .iter()
+            .map(|(s, r)| (r - (offset + slope * s)).powi(2))
+            .sum::<f64>()
+            / n)
+            .sqrt();
+        let better = match &best {
+            None => true,
+            Some(previous) => {
+                steps.len() > previous.lines
+                    || (steps.len() == previous.lines && rms < previous.rms)
+            }
+        };
+        if better {
+            best = Some(FanFit {
+                spacing: slope,
+                offset,
+                lines: steps.len(),
+                rms,
+                matched: matched.iter().map(|(_, r)| *r).collect(),
+            });
+        }
+    }
+    best
+}
+
+/// Does this center sit on the fitted grid?
+pub fn on_fan(center: f64, fit: &FanFit) -> bool {
+    let step = ((center - fit.offset) / fit.spacing).round();
+    (center - (fit.offset + step * fit.spacing)).abs() <= FAN_RESIDUAL_ROWS
+}
+
+/// Split phase values (mod pitch) into clusters separated by more than
+/// `min_gap`. Wrapped, so a cluster straddling the wrap stays one cluster;
+/// clusters smaller than `min_members` fold into their neighbors rather
+/// than become phases of their own.
+fn circular_clusters(
+    phases: &[f64],
+    pitch: f64,
+    min_gap: f64,
+    min_members: usize,
+) -> Vec<Vec<f64>> {
+    if phases.is_empty() {
+        return vec![];
+    }
+    let mut points: Vec<f64> = phases.iter().map(|p| pmod(*p, pitch)).collect();
+    points.sort_by(|a, b| a.total_cmp(b));
+    let n = points.len();
+    let mut cuts: Vec<usize> = vec![];
+    for index in 0..n {
+        let here = points[index];
+        let next = if index + 1 < n { points[index + 1] } else { points[0] + pitch };
+        if next - here > min_gap {
+            cuts.push(index);
+        }
+    }
+    if cuts.is_empty() {
+        return vec![points];
+    }
+    let mut clusters: Vec<Vec<f64>> = vec![];
+    let mut start = cuts[cuts.len() - 1] + 1;
+    for cut in &cuts {
+        let mut cluster = vec![];
+        let mut index = start % n;
+        loop {
+            cluster.push(points[index]);
+            if index == *cut {
+                break;
+            }
+            index = (index + 1) % n;
+        }
+        clusters.push(cluster);
+        start = cut + 1;
+    }
+    let mut merged: Vec<Vec<f64>> = vec![];
+    for cluster in clusters {
+        if cluster.len() < min_members && !merged.is_empty() {
+            merged.last_mut().unwrap().extend(cluster);
+        } else {
+            merged.push(cluster);
+        }
+    }
+    merged
+}
+
+/// Mean of wrapped values, unwrapped around the first one.
+fn circular_mean(values: &[f64], pitch: f64) -> f64 {
+    let Some(first) = values.first() else {
+        return 0.0;
+    };
+    let base = pmod(*first, pitch);
+    let spread: Vec<f64> = values
+        .iter()
+        .map(|v| base + pmod(pmod(*v, pitch) - base + pitch * 1.5, pitch) - pitch / 2.0)
+        .collect();
+    pmod(spread.iter().sum::<f64>() / spread.len() as f64, pitch)
+}
+
+fn phase_distance(center: f64, phase: f64, pitch: f64) -> f64 {
+    let difference = pmod(center - phase, pitch);
+    difference.min(pitch - difference)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FanGroup {
+    pub spacing: f64,
+    pub offset: f64,
+    pub observations: Vec<usize>,
+    pub mean_lines: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FanAnswer {
+    pub fits: Vec<Option<FanFit>>,
+    pub unclassified: Vec<usize>,
+    pub groups: Vec<FanGroup>,
+    pub dominant: Option<usize>,
+}
+
+/// Group observations by the fan their line centers sit on.
+///
+/// The pitch of the fan comes from the median of the per-observation grid
+/// fits - no seven-line observation can pin it tighter, but dozens
+/// together come within a few tenths of a pixel. With the pitch fixed,
+/// every line has a phase (its position mod the pitch), and the phases
+/// separate the fans: one cluster means one grid, two clusters mean fans
+/// that alternate (BENCH-03: the two fans share a pitch to 0.3 px and
+/// differ only in phase; in one scene pose that phase gap is ~12 px and
+/// they are two grids, in another it closes and they are one grid whose
+/// halves alternate - the phase histogram sees both without being told).
+///
+/// Each line votes for the phase nearest it, not for every phase it is
+/// within tolerance of: the two BENCH-03 grids are only ~7 px apart in
+/// phase, so a tolerance-based vote handed the far fan to the near one
+/// (measured in cell F: 30 of 32 observations landed on one grid when the
+/// pose holds two). The observation follows the majority of its votes. The
+/// dominant group is the one with most observations, ties by total line
+/// signal - the fan the scene actually shows, and the one worth
+/// summarising.
+pub fn classify_phases(measured: &[Vec<MeasuredLine>]) -> FanAnswer {
+    let mut fits: Vec<Option<FanFit>> = measured
+        .iter()
+        .map(|observation| {
+            fan_fit(
+                &observation.iter().map(|line| line.center as f64).collect::<Vec<f64>>(),
+                FAN_MIN_LINES,
+                FAN_RESIDUAL_ROWS,
+            )
+        })
+        .collect();
+    let fitted: Vec<(usize, &FanFit)> = fits
+        .iter()
+        .enumerate()
+        .filter_map(|(index, fit)| fit.as_ref().map(|fit| (index, fit)))
+        .collect();
+    let mut unclassified: Vec<usize> = fits
+        .iter()
+        .enumerate()
+        .filter(|(_, fit)| fit.is_none())
+        .map(|(index, _)| index)
+        .collect();
+    let mut nullify: Vec<usize> = vec![];
+    if fitted.is_empty() {
+        return FanAnswer { fits, unclassified, groups: vec![], dominant: None };
+    }
+    let pitch = median_of(&fitted.iter().map(|(_, fit)| fit.spacing).collect::<Vec<f64>>());
+    let centers: Vec<f64> =
+        fitted.iter().flat_map(|(_, fit)| fit.matched.iter().copied()).collect();
+    let mut groups: Vec<FanGroup> = circular_clusters(&centers, pitch, 6.0, 3)
+        .iter()
+        .map(|cluster| FanGroup {
+            spacing: pitch,
+            offset: circular_mean(cluster, pitch),
+            observations: vec![],
+            mean_lines: 0.0,
+        })
+        .collect();
+    for (index, fit) in &fitted {
+        let mut tally = vec![0usize; groups.len()];
+        for &center in &fit.matched {
+            let phase = pmod(center, pitch);
+            let mut nearest = 0usize;
+            let mut best_distance = f64::INFINITY;
+            for group in 0..groups.len() {
+                let distance = phase_distance(phase, groups[group].offset, pitch);
+                if distance < best_distance {
+                    best_distance = distance;
+                    nearest = group;
+                }
+            }
+            if best_distance <= FAN_RESIDUAL_ROWS {
+                tally[nearest] += 1;
+            }
+        }
+        // Python's max() keeps the first maximum; max_by_key keeps the last.
+        let mut best = 0usize;
+        for group in 1..groups.len() {
+            if tally[group] > tally[best] {
+                best = group;
+            }
+        }
+        if tally[best] >= FAN_MIN_LINES
+            || tally[best] as f64 >= 0.6 * fit.matched.len() as f64
+        {
+            groups[best].observations.push(*index);
+        } else {
+            unclassified.push(*index);
+            nullify.push(*index);
+        }
+    }
+    // The prototype drops the fit of an observation it could not place, so
+    // the fan filter downstream keeps all its lines rather than filtering
+    // against a grid it voted for no fan of.
+    for index in nullify {
+        fits[index] = None;
+    }
+    for group in &mut groups {
+        group.mean_lines = if group.observations.is_empty() {
+            0.0
+        } else {
+            let total: usize =
+                group.observations.iter().map(|&index| measured[index].len()).sum();
+            ((total as f64 / group.observations.len() as f64) * 100.0).round() / 100.0
+        };
+    }
+    let mut dominant: Option<usize> = None;
+    let mut best_key: Option<(usize, f64)> = None;
+    for group in 0..groups.len() {
+        if groups[group].observations.is_empty() {
+            continue;
+        }
+        let signal: f64 = groups[group]
+            .observations
+            .iter()
+            .flat_map(|&index| measured[index].iter())
+            .map(|line| line.peak_signal)
+            .sum();
+        let key = (groups[group].observations.len(), signal);
+        let better = match best_key {
+            None => true,
+            Some(previous) => key.0 > previous.0 || (key.0 == previous.0 && key.1 > previous.1),
+        };
+        if better {
+            best_key = Some(key);
+            dominant = Some(group);
+        }
+    }
+    FanAnswer { fits, unclassified, groups, dominant }
+}
+
 /// How much of one image is a scaled copy of the other - reported for
 /// the control run, correlated before anything is subtracted, because
 /// after the subtraction that number is zero by construction.
@@ -644,11 +964,28 @@ pub struct SceneSummary {
     pub profile_widest: f64,
     pub threshold_sweep: Vec<SweepRow>,
     pub lines_per_observation: Vec<usize>,
+    /// Which fan each observation sits on, and which one was summarised.
+    /// More than one group means the projector alternates patterns
+    /// between frames; the medians in `lines` then describe one fan, not
+    /// the mean of all of them, and the unclassified observations were
+    /// too thin to place on any grid.
+    pub fan_phases: Vec<FanPhaseReport>,
+    pub fan_dominant: Option<usize>,
+    pub fan_unclassified: Vec<usize>,
     /// Whatever a control run accounted for: correlation before the
     /// subtraction and pattern mean after. Empty without a control.
     pub control: ControlNote,
     pub lines: Vec<AggregatedLine>,
     pub tracks: Vec<(SummaryTrack, Repeat)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FanPhaseReport {
+    pub spacing: f64,
+    pub offset: f64,
+    pub rms: Option<f64>,
+    pub observations: Vec<usize>,
+    pub mean_lines: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -699,12 +1036,12 @@ pub fn summarize(
         None => threshold_from_level(level, SIGNAL_OVER_P99),
         Some(given) => given,
     };
-    let mean_pattern = mean_pattern(&patterns, height, width);
+    let full_mean = mean_pattern(&patterns, height, width);
     // Which way the lines run, decided once for the recording and
     // applied to every observation of it: the finder profiles rows, and
     // profiled along the wrong axis the count that comes back is the
     // profile's own texture (measured at 192=0: 107 where seven run).
-    let axis = line_axis(&mean_pattern, threshold, 1.5);
+    let axis = line_axis(&full_mean, threshold, 1.5);
     let to_along = |frame: &Gray| -> Gray {
         if axis == "vertical" { frame.transposed() } else { frame.clone() }
     };
@@ -718,7 +1055,53 @@ pub fn summarize(
             measure_pattern(pattern, lit, threshold, saturated_at, min_prominence, min_separation)
         })
         .collect();
-    let (lines, counts) = aggregate(&measured, LINE_MATCH_ROWS);
+    // Which fan each observation shows, before anything is merged. A
+    // frame of one fan merged with a frame of another is a pattern that
+    // was never on the target (BENCH-03: the unit alternates fans
+    // between frames). The dominant fan - most observations, ties by
+    // signal - is what gets merged and traced; candidates that sit off
+    // its grid are dropped, which is how an optical ghost that cleared
+    // the signal threshold stays out.
+    let phases = classify_phases(&measured);
+    let counts: Vec<usize> = measured.iter().map(|observation| observation.len()).collect();
+    let keep: Vec<usize> = if phases.groups.len() > 1 && phases.dominant.is_some() {
+        phases.groups[phases.dominant.unwrap()].observations.clone()
+    } else {
+        (0..measured.len()).collect()
+    };
+    let selecting = keep.len() != measured.len();
+    let selected: Vec<Vec<MeasuredLine>> = keep
+        .iter()
+        .map(|&index| {
+            measured[index]
+                .iter()
+                .cloned()
+                .filter(|line| match phases.fits[index].as_ref() {
+                    None => true,
+                    Some(fit) => on_fan(line.center as f64, fit),
+                })
+                .collect()
+        })
+        .collect();
+    let (lines, _phase_counts) = aggregate(&selected, LINE_MATCH_ROWS);
+
+    // The image everything downstream traces and pictures. With one
+    // fan that is the mean over observations, as it has always been.
+    // With alternating fans the mean over ALL observations is a
+    // twelve-line pattern no frame ever showed, so the trace follows
+    // the mean of the dominant fan only.
+    let phase_patterns: Vec<Gray> = if selecting {
+        keep.iter().map(|&index| patterns[index].clone()).collect()
+    } else {
+        patterns.clone()
+    };
+    let phase_lit: Vec<Gray> = if selecting {
+        keep.iter().map(|&index| lit_frames[index].clone()).collect()
+    } else {
+        lit_frames.to_vec()
+    };
+    let phase_pattern: Gray =
+        if selecting { mean_pattern(&phase_patterns, height, width) } else { full_mean.clone() };
 
     // The same lines followed along their own length, on the mean over
     // observations, because what repeats is the projector: a track
@@ -729,11 +1112,11 @@ pub fn summarize(
         // put at each position, not the mean: one clipped observation
         // contaminates that position's mean, and the mean is what is
         // being traced.
-        let lit_guard = if lit_frames.is_empty() {
+        let lit_guard = if phase_lit.is_empty() {
             None
         } else {
-            let mut guard = lit_frames[0].clone();
-            for frame in &lit_frames[1..] {
+            let mut guard = phase_lit[0].clone();
+            for frame in &phase_lit[1..] {
                 for (guard_value, value) in guard.values.iter_mut().zip(&frame.values) {
                     if *value > *guard_value {
                         *guard_value = *value;
@@ -744,11 +1127,11 @@ pub fn summarize(
         };
         if tracer == "curves" {
             let (curves, _track_axis) =
-                trace_curves(&mean_pattern, threshold, Some(&axis), None);
+                trace_curves(&phase_pattern, threshold, Some(&axis), None);
             for curve in curves {
                 let repeat = track_repeat(
-                    &patterns,
-                    lit_frames,
+                    &phase_patterns,
+                    &phase_lit,
                     &axis,
                     curve.mid_along,
                     curve.mid,
@@ -759,7 +1142,7 @@ pub fn summarize(
             }
         } else {
             let (bands, _track_axis) = trace_lines(
-                &mean_pattern,
+                &phase_pattern,
                 threshold,
                 None,
                 TRACE_MAX_JUMP,
@@ -771,8 +1154,8 @@ pub fn summarize(
             );
             for band in bands {
                 let repeat = track_repeat(
-                    &patterns,
-                    lit_frames,
+                    &phase_patterns,
+                    &phase_lit,
                     &axis,
                     band.mid_along,
                     band.mid,
@@ -807,8 +1190,35 @@ pub fn summarize(
         }
         profile
     };
-    let shape = pattern_shape(&mean_pattern, threshold, width);
+    let shape = pattern_shape(&full_mean, threshold, width);
     let sweep = profile_sweep(&along_patterns, level, min_prominence, min_separation);
+
+    // The fans the observations fit, and which one was summarised. The
+    // rounding is the report's: a fan pitch of 87.543 px says nothing a
+    // 87.54 does not, and the bench reads these numbers off two
+    // implementations.
+    let fan_phases: Vec<FanPhaseReport> = phases
+        .groups
+        .iter()
+        .map(|group| {
+            let rmss: Vec<f64> = group
+                .observations
+                .iter()
+                .filter_map(|&index| phases.fits[index].as_ref().map(|fit| fit.rms))
+                .collect();
+            FanPhaseReport {
+                spacing: (group.spacing * 100.0).round() / 100.0,
+                offset: (group.offset * 100.0).round() / 100.0,
+                rms: if rmss.is_empty() {
+                    None
+                } else {
+                    Some((median_of(&rmss) * 100.0).round() / 100.0)
+                },
+                observations: group.observations.clone(),
+                mean_lines: group.mean_lines,
+            }
+        })
+        .collect();
 
     SceneSummary {
         min_signal: threshold,
@@ -847,6 +1257,9 @@ pub fn summarize(
         profile_widest: profile.iter().copied().fold(f64::NEG_INFINITY, f64::max),
         threshold_sweep: sweep,
         lines_per_observation: counts,
+        fan_phases,
+        fan_dominant: phases.dominant,
+        fan_unclassified: phases.unclassified,
         control,
         lines,
         tracks,
@@ -1020,5 +1433,72 @@ mod tests {
         // The two clean rows are identical, so what remains is still a
         // perfect agreement - excluded, not averaged in.
         assert_eq!(repeat.spread, 0.0);
+    }
+
+    #[test]
+    fn a_near_neighbor_is_not_part_of_the_fan() {
+        // The real BENCH-03 cell-A frame: the fifth line's 437 is a
+        // ghost beside the fourth at 443. Without consecutive grid steps
+        // a pitch-6 grid through them scores better than the true
+        // pitch-87 fan; the ghost must instead sit outside the fit.
+        let centers = [179.0, 267.0, 355.0, 437.0, 443.0, 527.0, 616.0, 706.0];
+        let fit = fan_fit(&centers, FAN_MIN_LINES, FAN_RESIDUAL_ROWS)
+            .expect("the seven-line fan is not recognized");
+        assert!((fit.spacing - 87.5).abs() < 0.5, "pitch {}", fit.spacing);
+        assert!(fit.matched.contains(&443.0));
+        assert!(!fit.matched.contains(&437.0), "the ghost joined the fan");
+    }
+
+    fn fan_lines(centers: &[f64]) -> Vec<MeasuredLine> {
+        centers
+            .iter()
+            .map(|&center| MeasuredLine {
+                center: center as usize,
+                window: (0, 0),
+                columns: 0,
+                first_column: 0,
+                last_column: 0,
+                median_row: center,
+                min_row: center,
+                max_row: center,
+                profile: Vec::new(),
+                saturated_columns: 0,
+                peak_signal: 100.0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn alternating_phases_split_and_never_merge() {
+        // The cell-A geometry: two grids, pitch 87.5, half a pitch apart.
+        let low: Vec<f64> = (0..7).map(|k| 180.0 + 87.5 * k as f64).collect();
+        let high: Vec<f64> = (0..7).map(|k| 224.0 + 87.5 * k as f64).collect();
+        let measured: Vec<Vec<MeasuredLine>> = (0..32)
+            .map(|frame| fan_lines(if frame % 2 == 0 { &low } else { &high }))
+            .collect();
+        let answer = classify_phases(&measured);
+        assert_eq!(answer.groups.len(), 2, "the two phases merged");
+        let mut sizes: Vec<usize> =
+            answer.groups.iter().map(|g| g.observations.len()).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [16, 16]);
+        assert!(answer.unclassified.is_empty());
+        assert!(answer.dominant.is_some());
+    }
+
+    #[test]
+    fn one_grid_stays_one_fan_even_across_the_frame_halves() {
+        // The cell-E geometry: one grid, its left half lit in some
+        // frames and its right half in others. Subsets of one grid must
+        // not read as two phases.
+        let left: Vec<f64> = (0..7).map(|k| 180.0 + 87.2 * k as f64).collect();
+        let right: Vec<f64> =
+            (0..7).map(|k| 180.0 + 87.2 * (k as f64 + 5.0)).collect();
+        let measured: Vec<Vec<MeasuredLine>> = (0..32)
+            .map(|frame| fan_lines(if frame % 2 == 0 { &left } else { &right }))
+            .collect();
+        let answer = classify_phases(&measured);
+        assert_eq!(answer.groups.len(), 1, "one grid split into two phases");
+        assert_eq!(answer.groups[0].observations.len(), 32);
     }
 }

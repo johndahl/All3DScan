@@ -140,6 +140,18 @@ MAX_LINE_WINDOW = 12
 # threshold, not where the line sits.
 LINE_MATCH_ROWS = 6
 
+# The projector's lines are an evenly-spaced angular fan, so on any target
+# they land on an evenly-spaced pixel grid (BENCH-03, 2026-12-03: the
+# assumption that one frame carries one fan broke - the unit *alternates* two
+# seven-line fans between frames, at pitches of 87.2 and 90.7 px, and frame
+# means over both phases fake a twelve-line pattern no frame ever showed).
+# Selection therefore fits the grid per observation and groups observations by
+# which fan they show, instead of summarising across phases.
+# How many lines must sit on a candidate grid for it to be a fan at all.
+FAN_MIN_LINES = 4
+# Residual, in pixels, for a center to count as sitting on the grid.
+FAN_RESIDUAL_ROWS = 4.0
+
 # Pattern signal, in levels above the ambient buffer, for a pixel to count. The
 # measured pattern contribution over the whole frame runs 0.79 to 7.19 levels
 # across the exposure sweep, while the per-buffer level noise is 0.02-0.03, so a
@@ -1667,6 +1679,200 @@ def _assign(candidates, limit):
     return taken
 
 
+def fan_fit(centers, min_lines=FAN_MIN_LINES, residual=FAN_RESIDUAL_ROWS):
+    """The best evenly-spaced grid through a set of line centers, or None.
+
+    Every pair of neighbors proposes a pitch; the candidate that lands the
+    most centers within `residual` wins, ties going to the smaller rms, and
+    the winner is refined by least squares over the matched centers. Lines
+    drop out of single observations (speckle, the multiplex between slots),
+    so a grid missing lines still has to be recognised - what it may not do
+    is claim a center that sits off the grid, which is how an optical ghost
+    or a split track would otherwise join the fan.
+    """
+    points = sorted(centers)
+    if len(points) < min_lines:
+        return None
+    best = None
+    for index in range(len(points) - 1):
+        pitch = points[index + 1] - points[index]
+        if pitch < MIN_LINE_SEPARATION:
+            continue
+        matched = []
+        for center in points:
+            step = int(round((center - points[index]) / pitch))
+            if abs(center - (points[index] + step * pitch)) <= residual:
+                matched.append((step, center))
+        # A fan's neighbors are adjacent: the matched steps must run
+        # consecutively (allowing one gap for a line that dropped out of
+        # this observation). Without that, any set of integer-ish centers
+        # fits some fine-pitched grid - measured: a six-pixel grid through
+        # seven split-and-all L-fan lines, every one within 0.8 px.
+        steps = sorted({step for step, _ in matched})
+        if len(steps) < min_lines or any(b - a > 2 for a, b in zip(steps, steps[1:])):
+            continue
+        pairs = [(step, row) for step, row in matched if step in set(steps)]
+        steps = [step for step, _ in pairs]
+        rows = [row for _, row in pairs]
+        mean_step = sum(steps) / len(steps)
+        mean_row = sum(rows) / len(rows)
+        denom = sum((step - mean_step) ** 2 for step in steps) or 1.0
+        slope = sum((step - mean_step) * (row - mean_row)
+                    for step, row in zip(steps, rows)) / denom
+        offset = mean_row - slope * mean_step
+        rms = (sum((row - (offset + slope * step)) ** 2
+                   for step, row in zip(steps, rows)) / len(rows)) ** 0.5
+        if (best is None or len(steps) > best['lines']
+                or (len(steps) == best['lines'] and rms < best['rms'])):
+            best = {'spacing': slope, 'offset': offset,
+                    'lines': len(steps), 'rms': rms,
+                    'matched': [row for _, row in pairs]}
+    return best
+
+
+def on_fan(center, fit):
+    """Does this center sit on the fitted grid?"""
+    step = int(round((center - fit['offset']) / fit['spacing']))
+    return (abs(center - (fit['offset'] + step * fit['spacing']))
+            <= FAN_RESIDUAL_ROWS)
+
+
+def _circular_clusters(phases, pitch, min_gap=6.0, min_members=3):
+    """Split phase values (mod pitch) into clusters separated by > min_gap.
+
+    Wrapped, so a cluster straddling the wrap stays one cluster; clusters
+    smaller than `min_members` fold into their neighbors rather than become
+    phases of their own.
+    """
+    if not phases:
+        return []
+    points = sorted(p % pitch for p in phases)
+    cuts = []
+    for index in range(len(points)):
+        here = points[index]
+        nxt = (points[index + 1] if index + 1 < len(points)
+               else points[0] + pitch)
+        if nxt - here > min_gap:
+            cuts.append(index)
+    if not cuts:
+        return [points]
+    clusters = []
+    start = cuts[-1] + 1
+    for cut in cuts:
+        cluster = []
+        index = start % len(points)
+        while True:
+            cluster.append(points[index] if index < len(points)
+                           else points[index % len(points)] + pitch)
+            if index == cut:
+                break
+            index = (index + 1) % len(points)
+        clusters.append(cluster)
+        start = cut + 1
+    merged = []
+    for cluster in clusters:
+        if len(cluster) < min_members and merged:
+            merged[-1].extend(cluster)
+        else:
+            merged.append(cluster)
+    return merged
+
+
+def _circular_mean(values, pitch):
+    """Mean of wrapped values, unwrapped around the first one."""
+    if not values:
+        return 0.0
+    base = values[0] % pitch
+    spread = [base + (((v % pitch) - base + pitch * 1.5) % pitch) - pitch / 2
+              for v in values]
+    return sum(spread) / len(spread) % pitch
+
+
+def _phase_distance(center, phase, pitch):
+    difference = (center - phase) % pitch
+    return min(difference, pitch - difference)
+
+
+def classify_phases(measured):
+    """Group observations by the fan their line centers sit on.
+
+    The pitch of the fan comes from the median of the per-observation grid
+    fits - no seven-line observation can pin it tighter, but dozens together
+    come within a few tenths of a pixel. With the pitch fixed, every line
+    has a phase (its position mod the pitch), and the phases separate the
+    fans: one cluster means one grid, two clusters mean fans that alternate
+    (BENCH-03: the two fans share a pitch to 0.3 px and differ only in
+    phase; in one scene pose that phase gap is ~12 px and they are two
+    grids, in another it closes and they are one grid whose halves
+    alternate - the phase histogram sees both without being told).
+
+    An observation belongs to the phase most of its lines vote for. The
+    dominant group is the one with most observations, ties broken by total
+    line signal - the fan the scene actually shows, and the one worth
+    summarising.
+    """
+    fits = []
+    fitted = []
+    unclassified = []
+    for index, observation in enumerate(measured):
+        fit = fan_fit([line['center'] for line in observation])
+        fits.append(fit)
+        if fit is None:
+            unclassified.append(index)
+        else:
+            fitted.append((index, fit))
+    if not fitted:
+        return {'fits': fits, 'unclassified': unclassified, 'groups': [],
+                'dominant': None}
+    pitch = statistics.median(fit['spacing'] for _, fit in fitted)
+    clusters = _circular_clusters(
+        [center for _, fit in fitted for center in fit['matched']], pitch)
+    groups = [{'spacing': pitch,
+               'offset': _circular_mean(cluster, pitch),
+               'observations': [], 'mean_lines': 0.0}
+              for cluster in clusters]
+    for index, fit in fitted:
+        # Each line votes for the phase nearest it, not for every phase it
+        # is within tolerance of: the two BENCH-03 grids are only ~7 px
+        # apart in phase, so a tolerance-based vote handed the far fan to
+        # the near one (measured in cell F: 30 of 32 observations landed
+        # on one grid when the pose holds two). The observation follows
+        # the majority of its votes.
+        tally = {group: 0 for group in range(len(groups))}
+        for center in fit['matched']:
+            phase = center % pitch
+            nearest = min(range(len(groups)),
+                          key=lambda g: _phase_distance(
+                              phase, groups[g]['offset'], pitch))
+            if (_phase_distance(phase, groups[nearest]['offset'], pitch)
+                    <= FAN_RESIDUAL_ROWS):
+                tally[nearest] += 1
+        best = max(range(len(groups)), key=lambda g: tally[g])
+        if (tally[best] >= FAN_MIN_LINES
+                or tally[best] >= 0.6 * len(fit['matched'])):
+            groups[best]['observations'].append(index)
+        else:
+            unclassified.append(index)
+            fits[index] = None
+    for group in groups:
+        group['mean_lines'] = round(
+            sum(len(measured[index]) for index in group['observations'])
+            / len(group['observations']), 2) if group['observations'] else 0.0
+    dominant = None
+    if groups:
+        def weight(index):
+            return (len(groups[index]['observations']),
+                    sum(line['peak_signal']
+                        for obs in groups[index]['observations']
+                        for line in measured[obs]))
+        candidates = [index for index in range(len(groups))
+                      if groups[index]['observations']]
+        if candidates:
+            dominant = max(candidates, key=weight)
+    return {'fits': fits, 'unclassified': unclassified, 'groups': groups,
+            'dominant': dominant}
+
+
 def aggregate(lines_per_observation, match_rows=LINE_MATCH_ROWS):
     """Merge the same line across observations by per-column median.
 
@@ -1888,7 +2094,36 @@ def summarize_patterns(patterns, lit_frames, width, height, *, meta,
                                 min_prominence=min_prominence,
                                 min_separation=min_separation)
                 for pattern, lit in zip(patterns, lit_frames)]
-    merged, counts = aggregate(measured)
+    # Which fan each observation shows, before anything is merged. A frame of
+    # one fan merged with a frame of another is a pattern that was never on
+    # the target (BENCH-03: the unit alternates fans between frames). The
+    # dominant fan - most observations, ties by signal - is what gets merged
+    # and traced; candidates that sit off its grid are dropped, which is how
+    # an optical ghost that cleared the signal threshold stays out.
+    phases = classify_phases(measured)
+    counts = [len(observation) for observation in measured]
+    if len(phases['groups']) > 1 and phases['dominant'] is not None:
+        keep = phases['groups'][phases['dominant']]['observations']
+    else:
+        keep = range(len(measured))
+    selected = []
+    for index in keep:
+        fit = phases['fits'][index]
+        selected.append([line for line in measured[index]
+                         if fit is None or on_fan(line['center'], fit)])
+    merged, _phase_counts = aggregate(selected)
+    # The image everything downstream traces and pictures. With one fan that
+    # is the mean over observations, as it has always been. With alternating
+    # fans the mean over ALL observations is a twelve-line pattern no frame
+    # ever showed, so the trace follows the mean of the dominant fan only.
+    if list(keep) != list(range(len(patterns))) and patterns:
+        phase_pattern = np.mean([patterns[index] for index in keep], axis=0)
+        phase_lit = [lit_frames[index] for index in keep]
+        phase_patterns = [patterns[index] for index in keep]
+    else:
+        phase_pattern = mean_pattern
+        phase_lit = lit_frames
+        phase_patterns = patterns
     # The same lines followed along their own length, which is the only way a
     # drifting line stays one line and the only way to get a position for every
     # row rather than one number per line. Traced on the mean over observations
@@ -1907,7 +2142,7 @@ def summarize_patterns(patterns, lit_frames, width, height, *, meta,
         # position's mean, and the mean is what is being traced. It goes in the
         # same orientation the mean pattern goes in - the tracer turns it the
         # same way it turns the pattern.
-        lit_guard = (np.max(np.stack(lit_frames), axis=0) if lit_frames
+        lit_guard = (np.max(np.stack(phase_lit), axis=0) if phase_lit
                      else None)
         if tracer == 'curves':
             # The ridge-and-follow tracer: it re-detects the line at every step,
@@ -1916,15 +2151,15 @@ def summarize_patterns(patterns, lit_frames, width, height, *, meta,
             # dicts, so everything downstream - `repeat`, the depth fit - reads
             # it unchanged. It carries no clip guard (a followed ridge is not a
             # row centroid), so `clipped` stays 0 on its tracks.
-            tracks, _track_axis = trace_curves(mean_pattern, min_signal=threshold,
+            tracks, _track_axis = trace_curves(phase_pattern, min_signal=threshold,
                                                axis=axis)
         else:
             tracks, _track_axis = trace_lines(
-                mean_pattern, min_signal=threshold, axis=axis, lit=lit_guard,
+                phase_pattern, min_signal=threshold, axis=axis, lit=lit_guard,
                 saturated_at=saturated_at)
         for track in tracks:
-            track['repeat'] = track_repeat(patterns, track, axis, threshold,
-                                           lit_frames=lit_frames,
+            track['repeat'] = track_repeat(phase_patterns, track, axis,
+                                           threshold, lit_frames=phase_lit,
                                            saturated_at=saturated_at)
     # The shape of the profile, which is what says whether this scene is a
     # set of separated lines at all. A scene whose median row spans a third of
@@ -1972,6 +2207,25 @@ def summarize_patterns(patterns, lit_frames, width, height, *, meta,
         'profile_widest': float(profile.max()),
         'threshold_sweep': sweep,
         'lines_per_observation': counts,
+        # The fans the observations fit, and which one was summarised. More
+        # than one group means the projector alternates patterns between
+        # frames; the medians below then describe one fan, not the mean of
+        # all of them, and the unclassified observations were too thin to
+        # place on any grid.
+        'fan_phases': [{'spacing': round(group['spacing'], 2),
+                        'offset': round(group['offset'], 2),
+                        'rms': (round(statistics.median(
+                            phases['fits'][index]['rms']
+                            for index in group['observations']
+                            if phases['fits'][index] is not None), 2)
+                            if any(phases['fits'][index] is not None
+                                   for index in group['observations'])
+                            else None),
+                        'observations': group['observations'],
+                        'mean_lines': group['mean_lines']}
+                       for group in phases['groups']],
+        'fan_dominant': phases['dominant'],
+        'fan_unclassified': phases['unclassified'],
         # What was taken out of the pattern, and how much of the pattern the
         # control accounted for. None when no control was given: the difference
         # is then the whole difference, standing offsets included, and the
@@ -2561,6 +2815,15 @@ def format_report(result, log=print):
         return
     counts = result['lines_per_observation']
     log('  peaks per observation: %s' % counts)
+    fan_phases = result.get('fan_phases') or []
+    if len(fan_phases) > 1:
+        log('  %d fans alternate across the observations: %s. The fan with the '
+            'most observations is the one summarised below; the others exist, '
+            'are measured, and are not mixed into these medians.'
+            % (len(fan_phases), '; '.join(
+                'pitch %.1f px over %d observation(s)'
+                % (phase['spacing'], len(phase['observations']))
+                for phase in fan_phases)))
     if shape.get('blobs') and not shape.get('line_like'):
         swept = ', '.join('%d' % point['peaks'] for point in sweep)
         log('  WARNING: this pattern is not a set of lines, so those peaks are '

@@ -1544,6 +1544,31 @@ mod all3dscan_engine {
         }
         dict.set_item("threshold_sweep", sweep)?;
         dict.set_item("lines_per_observation", summary.lines_per_observation)?;
+        let fans = PyList::empty(py);
+        for fan in &summary.fan_phases {
+            let entry = PyDict::new(py);
+            entry.set_item("spacing", fan.spacing)?;
+            entry.set_item("offset", fan.offset)?;
+            entry.set_item(
+                "rms",
+                match fan.rms {
+                    Some(value) => value.into_pyobject(py)?.into_any(),
+                    None => py.None().into_bound(py),
+                },
+            )?;
+            entry.set_item("observations", fan.observations.clone())?;
+            entry.set_item("mean_lines", fan.mean_lines)?;
+            fans.append(entry)?;
+        }
+        dict.set_item("fan_phases", fans)?;
+        dict.set_item(
+            "fan_dominant",
+            match summary.fan_dominant {
+                Some(index) => index.into_pyobject(py)?.into_any(),
+                None => py.None().into_bound(py),
+            },
+        )?;
+        dict.set_item("fan_unclassified", summary.fan_unclassified.clone())?;
         // No control given: the prototype's control key is None, and a
         // reader branches on it - "the difference is then the whole
         // difference, standing offsets included".

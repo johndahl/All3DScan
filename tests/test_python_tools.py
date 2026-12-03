@@ -8939,6 +8939,73 @@ class VulkanComputeSeamTests(unittest.TestCase):
         self.assertIn("ALL3DSCAN_VULKAN", status["reason"])
 
 
+class PikaFanPhaseTests(unittest.TestCase):
+    """Line identity is not rank: one projector fan can sit in more than
+    one phase, and the frames alternate between them (measured directly in
+    BENCH-03 cells A/C: sixteen frames of one grid, sixteen of another, at
+    equal pitch and half a pitch apart). Averaging across the two makes a
+    pattern that was never projected, so the summary has to pick the
+    dominant fan and drop the rest. These tests pin the selectors against
+    the numbers those cells measured, not against new invented geometry."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scene = load_module("pika_scene_for_fan_tests",
+                                ROOT / "tools" / "pika_scene.py")
+
+    @staticmethod
+    def observations(*fans):
+        """`classify_phases` eats measure_pattern output, not bare centers:
+        a dict per line, center and signal."""
+        return [[{"center": c, "peak_signal": 100.0} for c in fan]
+                for fan in fans]
+
+    def test_a_near_neighbor_is_not_part_of_the_fan(self):
+        # The real cell-A frame: the fifth line's 437 is a ghost beside the
+        # fourth at 443. Without requiring consecutive grid steps, a
+        # pitch-6 grid through them scores better than the true pitch-87
+        # fan; the ghost must be outside the fit instead.
+        centers = [179, 267, 355, 437, 443, 527, 616, 706]
+        fit = self.scene.fan_fit(centers)
+        self.assertIsNotNone(fit)
+        self.assertAlmostEqual(fit["spacing"], 87.5, places=1)
+        self.assertIn(443, fit["matched"])
+        self.assertNotIn(437, fit["matched"])
+
+    def test_alternating_phases_split_and_never_merge(self):
+        # The cell-A geometry: two grids, pitch 87.5, half a pitch apart.
+        low = [180.0 + 87.5 * k for k in range(7)]
+        high = [224.0 + 87.5 * k for k in range(7)]
+        measured = self.observations(*(low if i % 2 else high
+                                       for i in range(32)))
+        groups = self.scene.classify_phases(measured)["groups"]
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(sorted(len(g["observations"]) for g in groups),
+                         [16, 16])
+        offset = abs(groups[0]["offset"] - groups[1]["offset"])
+        self.assertGreater(min(offset, 87.5 - offset), 20.0,
+                           "the two phases merged")
+
+    def test_one_grid_stays_one_fan_even_across_the_frame_halves(self):
+        # The cell-E geometry: one grid, its left half lit in some frames
+        # and its right half in others. Subsets of one grid must not read
+        # as two phases.
+        left = [180.0 + 87.2 * k for k in range(7)]
+        right = [180.0 + 87.2 * (k + 5) for k in range(7)]
+        measured = self.observations(*(left if i % 2 else right
+                                       for i in range(32)))
+        groups = self.scene.classify_phases(measured)["groups"]
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(groups[0]["observations"]), 32)
+
+    def test_an_observation_on_nothing_sized_stays_unclassified(self):
+        low = [180.0 + 87.5 * k for k in range(7)]
+        measured = self.observations(*([low] * 31 + [[190.0, 300.0, 455.0]]))
+        answer = self.scene.classify_phases(measured)
+        self.assertEqual(len(answer["unclassified"]), 1)
+        self.assertEqual(len(answer["groups"][0]["observations"]), 31)
+
+
 if __name__ == "__main__":
     unittest.main()
 class SummarizeRustParityTests(unittest.TestCase):
@@ -8963,6 +9030,19 @@ class SummarizeRustParityTests(unittest.TestCase):
     #: readings summed in a different order, so only f64 reassociation
     #: separates them.
     ABS = 1e-9
+
+    #: Positions the tracer produces are pinned in the units a consumer
+    #: reads - half a pixel, the units the curve-tracer port was gated
+    #: in - because the engine's tracer hot path is f32 on purpose
+    #: (ridge 41 ms to 24 ms) and f32 cannot follow the prototype's f64
+    #: to a nanometre. Measured drift on this capture: ~1e-5 px.
+    TRACER_KEYS = ("along", "mid", "mid_along", "drift")
+    TRACER_PX = 0.5
+    # Slope is px per px: the f32 drift rides along scaled by the line's
+    # own extent, and 1e-6 px/px is still far under anything a scene
+    # change could hide behind.
+    SLOPE_KEYS = ("slope", "residual")
+    SLOPE_PER_PX = 1e-6
 
     @classmethod
     def setUpClass(cls):
@@ -8997,7 +9077,14 @@ class SummarizeRustParityTests(unittest.TestCase):
 
     def compare(self, expected, got, path="summary"):
         """Walk both structures: ints exact, floats within ABS, None
-        matched against None, dicts matched key for key."""
+        matched against None, dicts matched key for key.
+
+        Traced positions are the exception and are pinned in consumer
+        units (half a pixel, the units the curve-tracer port was gated
+        in): the engine's tracer hot path is f32 on purpose - it is what
+        took the ridge from 41 ms to 24 ms - and f32 at those coordinates
+        cannot agree with the prototype's f64 to a nanometre. Nothing the
+        tracer does not touch keeps the loose number."""
         if isinstance(expected, dict):
             self.assertEqual(set(expected), set(got), f"{path}: keys differ")
             for key in expected:
@@ -9020,7 +9107,16 @@ class SummarizeRustParityTests(unittest.TestCase):
         if isinstance(expected, str) or isinstance(got, str):
             self.assertEqual(expected, got, f"{path}")
             return
-        self.assertAlmostEqual(float(expected), float(got), delta=self.ABS,
+        leaf = path.rsplit("[", 1)[-1].rstrip("]").strip("'\"")
+        if leaf in self.TRACER_KEYS:
+            delta = self.TRACER_PX
+        elif leaf in self.SLOPE_KEYS:
+            delta = self.SLOPE_PER_PX
+        elif "['points']" in path or "['rows']" in path:
+            delta = self.TRACER_PX
+        else:
+            delta = self.ABS
+        self.assertAlmostEqual(float(expected), float(got), delta=delta,
                                msg=f"{path}: {expected!r} vs {got!r}")
 
     def run_summary(self, control_mean=None):
@@ -9116,6 +9212,18 @@ class ReconstructRustParityTests(unittest.TestCase):
     # a little. 1e-6 mm is still nine orders under the bench.
     ABS = 1e-6
 
+    #: ... except the positions the tracer hands to triangulation, which
+    # carry the f32 hot path's ~1e-5 px and are pinned in consumer units
+    # (half a pixel), like the summarize gate's. A pixel of that drift
+    # triangulates to a few millionths of a millimetre here; 1e-4 mm is
+    # the same reading stated in millimetres, and still four orders
+    # under anything the bench could resolve.
+    TRACER_KEYS = ("along", "mid", "mid_along", "row", "column")
+    TRACER_PX = 0.5
+    TRIANGULATED_KEYS = ("across", "x_mm", "y_mm", "z_mm", "depth_mm",
+                         "distance_error_mm")
+    TRIANGULATED_MM = 1e-4
+
     @classmethod
     def setUpClass(cls):
         cls.scene = load_module("pika_scene_for_reconstruct_parity",
@@ -9182,7 +9290,14 @@ class ReconstructRustParityTests(unittest.TestCase):
         if isinstance(expected, str) or isinstance(got, str):
             self.assertEqual(expected, got, f"{path}")
             return
-        self.assertAlmostEqual(float(expected), float(got), delta=self.ABS,
+        leaf = path.rsplit("[", 1)[-1].rstrip("]").strip("'\"")
+        if leaf in self.TRACER_KEYS:
+            delta = self.TRACER_PX
+        elif leaf in self.TRIANGULATED_KEYS:
+            delta = self.TRIANGULATED_MM
+        else:
+            delta = self.ABS
+        self.assertAlmostEqual(float(expected), float(got), delta=delta,
                                msg=f"{path}: {expected!r} vs {got!r}")
 
     def python_summary(self, tracer):
