@@ -4034,24 +4034,27 @@ mid-gray plateau **is zero** and a visually-50 % companion is not a
 control, rows 450-520) and found the thing that actually matters:
 **today's 150 mm scene has twelve full-strength lines** - diffs of
 ~120 at columns 181 through 1126 on a ~85 px grid - and the tracker
-reports seven. The five beyond column ~740 are the projector fan
-continuing past the card's edge onto the background. The m4 scenes,
-same measure, had exactly seven (diffs +20 to +41, nothing past 708):
-the m4 card covered the fan, today's does not, and today returns 3-4x
-the light at the same preset and exposure for a reason nobody has
-named yet. The "companions" are only a few faint inter-line features
-(+5 to +25 at exposure 1000, +14 to +46 at 2000); the one at column
-1005 crossed the tracker's floor in cell B and became the eighth
-track. The `flat-150mm` weak line at column ~450 (+20 vs +24 to +41)
-was already there in m4's raw numbers.
+reports seven. The target, the operator confirmed, is a **wall
+filling the view**, so those twelve are the projected pattern itself:
+`line-mode-0` puts at least twelve full-strength lines out, and
+"seven lines" was only ever what the m4 card intercepted (m4 scenes,
+same measure: seven, +20 to +41, nothing past 708). The few faint
+inter-line features (+5 to +25 at exposure 1000, +14 to +46 at 2000;
+the one at column 1005 crossed the tracker's floor in cell B and
+became the eighth track) are **ghosts from the projector optics** -
+operator-confirmed at the bench, and 5-20 % of a true line raw. The
+`flat-150mm` weak line at column ~450 (+20 vs +24 to +41) was already
+there in m4's raw numbers.
 
-Consequence, stated carefully: with twelve full-strength line
-features on the sensor and a contract that says seven, "six traced,
-everything renumbered" is the exact exposure increment G exists to
-survive, and this bench demonstrated the scene can hand the tracker
-more lines than the calibration expects. Whether the tracker's
-ignoring of the five extras is principled or lucky is unresolved and
-belongs next to step 5's captures.
+Consequence, stated carefully: the vendor pattern is at least twelve
+lines, scenes intercept different counts of it, ghosts sit between
+the true lines, and a tracker contract that says seven is picking
+seven out of what may be twelve. "Six traced, everything renumbered"
+is the exact exposure increment G exists to survive, and whether the
+tracker's choice of seven is principled or incidental is unresolved
+and belongs next to step 5's captures. Also unresolved: why the same
+preset and exposure return ~120 raw from the wall and ~20-41 from the
+m4 card.
 
 Getting the matrix runnable took two tool fixes that say more than the
 measurements do: `bench03` crashed on its first line (`--min-lines` was

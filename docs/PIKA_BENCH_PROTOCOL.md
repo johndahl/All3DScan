@@ -488,11 +488,16 @@ dropout back. Anything else is a finding to write up, not a fix.
 
 ### Run log - 2026-12-03 (`captures/bench03-dropout`)
 
-Rig: card square to the scanner, face-to-face 150 mm (tape measure,
-resolution not stated); room lamp on for A-D, off for E, back on for
-F; exposure 1000 everywhere but B; `line-mode-0`, 32 frames plus a
-32-frame closed-gate control per cell. Opening and closing audits both
-clean (every gate zero, exposure back to 1000, Laser Lines Scan).
+Rig: scanner facing the target at face-to-face 150 mm (tape measure,
+resolution not stated). The operator has since confirmed the target
+for this run is a **wall filling the view**, not the card the earlier
+sections assume - the cell C and cell D readings were taken as the
+operator moved whatever "the target" is on this rig, and the run log
+records the answers as given. Room lamp on for A-D, off for E, back
+on for F; exposure 1000 everywhere but B; `line-mode-0`, 32 frames
+plus a 32-frame closed-gate control per cell. Opening and closing
+audits both clean (every gate zero, exposure back to 1000, Laser
+Lines Scan).
 
 | Cell | Change | Lines traced |
 | --- | --- | --- |
@@ -516,38 +521,41 @@ the verdict.** Measured on raw frames - mean of 32 lit minus mean of
 the control, rows 450-520, no rendering stretch - today's 150 mm
 scene carries **twelve full-strength lines**, not seven: diffs of
 ~120 at columns 181, 269, 356, 441, 527, 615, 704, 782, 867, 953,
-1038, 1126, a ~85 px grid running to the frame edge. The tracker
-traced the first seven. The other five are full brightness beyond
-roughly column 740, which is consistent with the card not covering
-the projector fan at this distance: the fan continues onto the
-background, and the scene's line count is a property of the rig, not
-of the projector. Why the tracker leaves the full-strength extras
-untracked is not established.
+1038, 1126, a uniform ~85 px grid running to the frame edge. The
+tracker traced the first seven. The target today is a **wall that
+fills the view** (operator, at the bench, correcting an inference of
+this log that the fan ran past a card edge): the twelve are therefore
+the projected pattern itself - `line-mode-0` puts at least twelve
+full-strength lines on the wall. "Seven lines" was never the
+projector's line count; it is how many the *m4 card* intercepted.
+The m4 scenes, same raw measure, show exactly seven (+20 to +41)
+with nothing beyond column 708: a card narrower than the fan.
 
-The faint inter-line features first seen as a "companion set" were a
-rendering artifact: `difference.png` is min/max-stretched, and its
-mid-gray plateau is zero, so a visual "50 % companion" is not a
-50 % companion. Raw, the inter-line features are +5 to +25 at
-exposure 1000 (offsets +15 to +71 after some lines), strengthening to
-+14 to +46 at exposure 2000; the one at column 1005 crossed the
-tracker's floor in cell B and was tracked as the eighth line.
+The faint inter-line features are **ghosts from the projector
+optics**, confirmed by the operator at the bench and quantified raw:
++5 to +25 at exposure 1000 (5-20 % of a true line), +14 to +46 at
+exposure 2000; the one at column 1005 crossed the tracker's floor in
+cell B and was tracked as the eighth line. They were first seen in
+`difference.png`, which is min/max-stretched and whose mid-gray
+plateau is zero - a visual "50 % companion" is not a 50 % companion,
+and the raw measure is what the numbers above are from.
 
-The same raw measure on the m4 captures says the m4 scene was
-different: exactly seven lines (diffs +20 to +41), nothing beyond
-column 708, no inter-line feature above ~10 - the card covered the
-fan. The same preset and exposure put today's lines at ~120 and
-m4's at ~20-41, a 3-4x difference in returned light whose cause
-(card? distance? warm-up?) is unresolved. The `flat-150mm` line at
-column ~450 was that session's weak line raw as well (+20 against
-+24 to +41) - the column ~448 dropout visible in the numbers even in
-the run that traced it.
+Two things today's scene does not resolve, stated as open: why the
+same preset and exposure returned ~120 raw from the wall and ~20-41
+from the m4 card (surface, distance, warm-up - unnamed); and what
+makes the tracker's choice of seven out of twelve principled rather
+than incidental. The `flat-150mm` line at column ~450 was that
+session's weak line raw as well (+20 against +24 to +41) - the
+column ~448 dropout visible in the numbers even in the run that
+traced it.
 
-What this does to the dropout question: with twelve full-strength
-line features on the sensor and a tracker that reports seven, "six
-traced, everything renumbered" is exactly the failure the identity
-logic is exposed to, and this session demonstrated the scene can put
-more lines on the sensor than the calibration expects. That is a
-rig-state and software-hardening finding, not a fix.
+What this does to the dropout question: the pattern is at least
+twelve lines, scenes differ in how many a target intercepts, ghosts
+sit between the true lines, and one true line in m4 ran at half
+strength. "Six traced, everything renumbered" is exactly the failure
+the identity decoding exists to survive, and this session showed the
+sensor can carry more true lines than the calibration names. That is
+a rig-state and software-hardening finding, not a fix.
 
 Tool state this run exposed, fixed and tested before the matrix was
 run (`04e376d`, `c8f3e8a`): `bench03` crashed at start (`--min-lines`
