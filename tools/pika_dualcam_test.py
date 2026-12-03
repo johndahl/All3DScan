@@ -1,33 +1,38 @@
 #!/usr/bin/env python3
-"""BENCH-08: which frames are which imager, and what is the real baseline.
+"""BENCH-08: which frames carry which pattern phase, and what is real
+stereo.
 
-The De stream was shown (November lens-occlusion run, `progress.md`) to
-interleave two physical IR imagers by metadata slot 3340 / 3084, and raw
-frames agree: `cellA-lit` even frames peak at [605..1126] and odd frames
-at [182..705] - the same seven lines at a constant 421-427 px offset,
-stereo-consistent across all seven. But the ball scene's wall pair is
-only ~79 px apart, which a fixed 67.8 mm baseline and one wall depth
-cannot both produce. Sensor multiplexing and projector-pattern
-multiplexing (the November seq13=X / seq14=Y pattern boundary) are
-likely superposed, and nothing downstream may fuse stereo with the fan
-calibration until the stream structure is decoded.
+Decoded state (2026-12-04 part 1 run, `progress.md` + protocol run
+log): the stream alternates TWO PROJECTOR LINE-SETS (A/B, ~7 lines
+each), slot-tagged 3340/3084, not two camera views. The A/B
+separation shrinks with distance (426 px at 150 mm, 287 at 200, 29 at
+400 - converging near 425 mm), which projected pattern geometry does
+and camera disparity does not. Steady cover of one window makes one
+slot fully black and removes one set from every frame: each slot's
+exposure is gated to one pattern phase. One imager with two exposure
+phases vs two imagers gated per phase is still open, and the param
+store's IR_L/IR_R + 67.78 mm extrinsic is unexplained by measurement.
 
-This driver decodes it with the cheapest decisive evidence: cover one
-camera and see which frames go dark.
+So the "implied baseline" printout below measures pattern-phase
+separation until a real camera baseline is established on the bench.
+
+This driver decodes what it can with the cheapest decisive evidence:
+cover one window and see which frames go dark and which set survives.
 
 Modes:
 
   capture (hardware, one command per bench step):
     tools/pika_dualcam_test.py --capture DIR [--frames 32] [--exposure N]
-      one lit line-mode-0 recording; run it once uncovered, once with
-      the left IR lens covered, once with the right covered
+      one lit line-mode-0 recording; run it once uncovered, once per
+      window covered (state the viewpoint in the directory name)
 
   analyze (no hardware, any recordings):
     tools/pika_dualcam_test.py --analyze REC [REC ...] [--distance-mm D]
-      groups frames into view groups (same line pattern = same imager
-      and pattern state), reports the stream period, the column offset
-      between lit view groups, which group goes dark per cover run, and
-      the baseline the offsets imply at the typed tape distance
+      groups frames by slot tag, reports the stream period, the column
+      offset between view groups (pattern-phase separation, see above),
+      which group goes black per cover run (per-frame max, not group
+      means), and - labelled as such - what baseline the offsets would
+      imply IF they were camera disparity
 
 The distance is TYPED from the tape reading, not the requested placement
 (BENCH-02 lesson): an absolute claim keyed to a requested number is off
@@ -56,13 +61,11 @@ STORE_BASELINE_MM = 67.78
 # Calibration focal length from calibration/20261121-222346/manifest.json.
 DEFAULT_FPX = 1497.512
 
-# Peak extraction defaults, chosen from the raw frames they must sort:
-# wall lines peak at 50-110 in these captures, ball arcs at 30-60, scene
-# floor sits under 20. min_gap 18 px is well under the ~87 px fan pitch
-# and well over line width.
+# Peak grouping default: min_gap 18 px is well under the ~87 px fan
+# pitch and well over line width. The peak VALUE floor is adaptive
+# (see frame_peaks), not a constant here.
 PEAK_MIN_GAP = 18
 VIEW_TOL = 3.0      # px: two peaks this close are the same line
-DARK_FRACTION = 0.3  # group mean this far under the lit reference = dark
 
 
 def load_recording(rec_dir: str):
@@ -246,7 +249,6 @@ load_frames_cache: dict = {}
 
 
 def analyze(rec_dirs: list, distance_mm: float, fpx: float) -> None:
-    lit_means = []
     per_rec = []
     for rec in rec_dirs:
         frames, manifest = load_recording(rec)
@@ -263,10 +265,6 @@ def analyze(rec_dirs: list, distance_mm: float, fpx: float) -> None:
             groups = group_views(peaks)
         means = [float(f.mean()) for f in frames]
         per_rec.append((rec, peaks, groups, means, slots))
-        for g in groups:
-            # the brightest group anywhere is the uncovered-scene reference
-            lit_means.append(np.mean([means[i] for i in g]))
-    reference = max(lit_means) if lit_means else 0.0
 
     for rec, peaks, groups, means, slots in per_rec:
         print(f'\n=== {rec}')
@@ -281,17 +279,29 @@ def analyze(rec_dirs: list, distance_mm: float, fpx: float) -> None:
                   f'no metadata slots in manifest')
         for gi, g in enumerate(groups):
             gm = float(np.mean([means[i] for i in g]))
-            state = ('dark' if reference and gm < DARK_FRACTION * reference
-                     else 'lit')
+            # Darkness is decided per frame, not on the group mean: the
+            # 2026-12-04 cover run had slot 3340 black in 12 of 16
+            # frames (finger slipping) and the mean of a black scene
+            # (16.0) is barely under the mean of a lit one (19.1) -
+            # mean level cannot separate them, frame max can (18 vs
+            # 255).
+            n_dark = sum(1 for i in g
+                         if load_frames_cache[rec][i].max() < 30.0)
+            state = 'dark' if 2 * n_dark > len(g) else 'lit'
             gslots = sorted({s for s in (slots[i] for i in g) if s})
-            rep = peaks[g[0]]
-            print(f'  view {gi}: {len(g)} frames, {parity_label(g)}, '
-                  f'slot(s) {gslots or "?"}, {len(rep)} peaks, '
-                  f'mean {gm:.1f} [{state}]')
+            rep = peaks[max(g,
+                            key=lambda i: load_frames_cache[rec][i].max())]
+            print(f'  view {gi}: {len(g)} frames ({n_dark} black), '
+                  f'{parity_label(g)}, slot(s) {gslots or "?"}, '
+                  f'{len(rep)} peaks, mean {gm:.1f} [{state}]')
             print(f'    peaks: {rep}')
         for i in range(len(groups)):
             for j in range(i + 1, len(groups)):
-                offs = view_offsets(peaks[groups[i][0]], peaks[groups[j][0]])
+                ra = max(groups[i],
+                         key=lambda k: load_frames_cache[rec][k].max())
+                rb = max(groups[j],
+                         key=lambda k: load_frames_cache[rec][k].max())
+                offs = view_offsets(peaks[ra], peaks[rb])
                 if not offs:
                     print(f'  views {i} vs {j}: no offset aligns 3+ peaks')
                     continue
@@ -306,7 +316,8 @@ def analyze(rec_dirs: list, distance_mm: float, fpx: float) -> None:
                                                 distance_mm, fpx)
                         z_store = (STORE_BASELINE_MM * fpx
                                    / off['offset_px'])
-                        line += (f'\n    at typed {distance_mm} mm implies '
+                        line += (f'\n    IF this were camera disparity: '
+                                 f'at typed {distance_mm} mm it implies '
                                  f'baseline {b:.1f} mm (store '
                                  f'{STORE_BASELINE_MM} mm); the store '
                                  f'baseline needs that surface at '
@@ -316,20 +327,22 @@ def analyze(rec_dirs: list, distance_mm: float, fpx: float) -> None:
     if len(per_rec) > 1:
         print('\n=== cover test verdict')
         for rec, peaks, groups, means, slots in per_rec[1:]:
-            dark = [gi for gi, g in enumerate(groups)
-                    if np.mean([means[i] for i in g])
-                    < DARK_FRACTION * reference]
-            if dark:
-                for gi in dark:
-                    g = groups[gi]
-                    gslots = sorted({s for s in (slots[i] for i in g) if s})
-                    print(f'  {rec}: view {gi} ({parity_label(g)}, '
-                          f'slot(s) {gslots or "?"}) went dark -> the covered '
-                          f'lens serves that slot')
-            else:
-                print(f'  {rec}: no view group went dark - the cover missed, '
-                      f'the cover changed nothing, or one imager sees both '
-                      f'views')
+            dark = [(gi, sum(1 for i in groups[gi]
+                             if load_frames_cache[rec][i].max() < 30.0))
+                    for gi in range(len(groups))
+                    if sum(1 for i in groups[gi]
+                           if load_frames_cache[rec][i].max() < 30.0) * 2
+                    > len(groups[gi])]
+            for gi, n_dark in dark:
+                g = groups[gi]
+                gslots = sorted({s for s in (slots[i] for i in g) if s})
+                print(f'  {rec}: slot(s) {gslots or "?"} frames go black '
+                      f'({n_dark}/{len(g)}) -> the covered window feeds '
+                      f'that slot')
+            if not dark:
+                print(f'  {rec}: no slot goes black - the cover sat over '
+                      f'the projector (both slots keep the scene, lose '
+                      f'the lines), missed, or covered both windows')
 
 
 def main(argv=None) -> int:

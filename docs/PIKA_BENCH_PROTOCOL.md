@@ -878,6 +878,15 @@ the sweep's artifact can be scored for lateral scale in the same session.
 
 ## BENCH-08 - what the stereo depth says at a known distance
 
+> **Premise falsified 2026-12-04, part 1 run (see run log below).**
+> The slot-to-slot "disparity" this procedure measures is the
+> separation of the two projector line-sets (A/B), which *shrinks*
+> with distance (426 px at 150 mm -> 287 at 200 -> 29 at 400,
+> converging near 425 mm). Do not read implied baselines or stereo
+> depths from this until the imager/projector window map and the
+> single-vs-two-imager question are settled by the redesigned part 2
+> below the run log.
+
 The stream structure is decoded (2026-12-04, on disk, no bench needed):
 the capture manifest carries per-frame imager slot tags (UVCH record
 field[1] = 3340 or 3084; the November occlusion run tied slot 3340 to
@@ -954,4 +963,53 @@ width), but it is a bench aid, not the production matcher.
 
 ### Run log
 
-(Not yet run.)
+**2026-12-04, part 1 - run closed FALSIFIED (its premise, not its
+measurements; the measurements are the finding).**
+
+Instruments: tape, wall filling the view (same rig as BENCH-03/m4).
+Operator: john. Cover wording is operator's, viewpoint pinned in
+brackets. Unit audit passed first: dark, gates 0, exposure default,
+`Laser Lines Scan`.
+
+| capture | content (raw frames) |
+|---|---|
+| `stereo-200` (typed 200 mm, not a reading - BENCH-02 lesson restated) | slot 3340 16/16 set A' [247,335,422,507,593,681,771]; slot 3084 16/16 B' [525,617,707,794,881,969,1058]; A'->B' +278..+287 px |
+| `stereo-200-covered` (right-from-behind window, finger, unsteady) | 3340 black (max 18) 12/16; its 4 lit frames carry B' columns; 3084 lit at B' throughout |
+| `stereo-400` (typed 400 mm) | A [360,451,539,627,716,806,899], B [386,480,570,659,746,834,924], ~+29 px; A/B beats across slots (period 4); adjacent cross-slot frames at 0 px offset, all 32 frames distinct (pixel MAD 0.2-1.3) |
+| `stereo-400-covered-left` (left window, steady) | 3084 black **16/16**; 3340 lit **16/16, set A only** - set B absent from every frame |
+
+Findings:
+1. Two projector line-sets alternate per frame; their separation
+   shrinks with distance (426 -> 287 -> 29 px at 150/200/400 mm),
+   converging near ~425 mm. That is projected pattern geometry, not
+   camera disparity (disparity grows toward the unit; a real baseline
+   would show 150-250 px at 400 mm, measured 0).
+2. Steady cover ties the left window to set B and slot 3084's light:
+   3084 frames go fully black, 3340 keeps set A and never sees set B.
+   Each slot's exposure is gated to one pattern phase; the lock is
+   tight at 150-200 mm and loose (period-4 beat) at 400 mm.
+3. One-imager-with-two-exposure-phases and two-imagers-gated-per-phase
+   both fit every capture measured. The param store's IR_L/IR_R
+   intrinsics + 67.78 mm extrinsic are unexplained by measurement.
+4. The ~7 mm fan-fit-vs-tape gap and the depth-scale question remain
+   open: the 60-900 mm "stereo vs fan" disagreement was the pattern
+   separation all along.
+5. Slot-to-window map so far (viewpoint pinned): right-from-behind
+   -> 3340 (finger, unsteady); left -> 3084 (steady, 16/16). November's
+   "left lens = 3340" was worded facing the scanner; conventions
+   clashed, hardware didn't. Cover wording MUST state the viewpoint.
+6. Instrument note: darkness is decided per frame by frame max
+   (dark 18 vs lit 255); group means (16.0 vs 19.1) are not
+   separable. Tool updated accordingly.
+
+Part 2 design (procedure to be written before next run):
+- probe `line-mode-1/2/3`: does each light one set? Then the emitter
+  count and what a "slot" is follow directly;
+- cover each window and score *what* disappears: a whole slot's scene
+  (imager window) vs one line-set from every frame (projector
+  window);
+- only after the window map: per-phase known-distance runs (tape as
+  READ, not requested) for the reference-plane offset.
+
+Unit left dark, gates 0, exposure default, `Laser Lines Scan` after
+every capture (restore verified in-capture, status ok).

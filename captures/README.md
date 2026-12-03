@@ -339,3 +339,26 @@ Verdict and stage-by-stage record: BENCH-07 run log in
 `docs/PIKA_BENCH_PROTOCOL.md`. The ball is lit in the frames (4 arcs)
 and never reconstructed - the fan-phase filter drops the arcs and both
 tracers stop at the silhouette.
+
+## `bench08/` - BENCH-08 part 1: two projector line-sets (2026-12-04)
+
+Wall filling the view, typed distances (not tape readings - flagged in
+the protocol). Four 32-frame recordings at exposure default:
+
+- `stereo-200/` - slot 3340 = line-set A' [247..771], slot 3084 = B'
+  [525..1058], separation +287 px, slot-bound 16/16.
+- `stereo-200-covered/` - right-from-behind window covered (finger,
+  unsteady): 3340 black 12/16 (max 18 = dark scene), its 4 lit frames
+  carry B' columns; 3084 lit throughout.
+- `stereo-400/` - sets A [360..899] and B [386..924], ~+29 px apart,
+  beating across slots (period 4); cross-slot neighbours at 0 px.
+- `stereo-400-covered-left/` - left window steady: 3084 black 16/16,
+  3340 lit 16/16 with set A only.
+
+The A/B separation (426 -> 287 -> 29 px at 150/200/400 mm) is
+projector pattern geometry, not camera disparity; analysis and
+withdrawn claims in `progress.md` 2026-12-04 (evening) and
+`docs/PIKA_BENCH_PROTOCOL.md` BENCH-08 run log. Cell A's (-426.5 px)
+and the ball scene's (+385 px arc pairing) measurements point at the
+same A/B structure: those older numbers are suspect, do not reuse them
+as stereo.

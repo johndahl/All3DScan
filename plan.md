@@ -27,42 +27,51 @@ built yet.
 
 ## Key finding (settled, keep for context)
 
-The Pika is **structured light** - a projector plus **two IR cameras**
-(operator's physical observation, 2026-12-04, and our own older record, not
-this paragraph's previous wording).
+The Pika is **structured light**: at least one projector pattern and
+at least one IR imager behind three front windows. "Two IR cameras"
+is the operator's physical observation (2026-12-04) and the param
+store's shape; our own measurements no longer separate two-imager from
+one-imager-with-two-exposure-phases (see below).
 
-- **Two IR imagers are established by a real test**: the November
-  lens-occlusion run (`progress.md`, "two physical IR sensors... the
-  decisive test was a lens-occlusion run") darkened metadata slot 3340
-  while slot 3084 stayed lit. The De stream interleaves the two sensors
-  frame by frame. The param store carries Brown models for IR_L, IR_R
-  and COLOR plus an IR_L->IR_R extrinsic, t = (-67.78, 0.23, 4.92) mm.
-- **Raw frames agree** (measured 2026-12-04): in `cellA-lit`, even
-  frames show line peaks at [605,695,783,869,954,1040,1126] and odd
-  frames at [182,270,357,442,528,615,705] - the same seven lines with a
-  constant 421-427 px offset, stereo-consistent across all seven. The
-  "two projector fans with a half-pitch phase offset" reported by
-  BENCH-03's analysis was this: 425 mod 87.5 = 76, which is the exact
-  phase offset the fan classifier found. It is parallax, not two fans.
+- **Two IR imagers: operator's physical observation, still possible,
+  but no longer our evidence.** The November lens-occlusion run and its
+  repeat today (steady cover, 16/16 black slot) each darken one slot
+  while the other stays lit - but that is equally consistent with ONE
+  imager whose exposures alternate between two projector-pattern
+  phases. Which of the three front windows is imager and which are
+  projector outputs is unmeasured.
+- **Raw frames (measured 2026-12-04, `captures/bench08/`): the stream
+  alternates two projector line-sets, not two camera views.** Sets A
+  and B (7 lines each) sit 426 px apart at 150 mm, 287 px at 200 mm,
+  29 px at 400 mm - they **converge near 425 mm**, the opposite of
+  camera disparity (which grows toward the unit). Steady cover of the
+  left window makes set B absent from every frame. The two sets are
+  read out slot-tagged (3340/3084) with the phase-lock tight at short
+  range and a period-4 beat at 400 mm. The param store's IR_L/IR_R
+  intrinsics and 67.78 mm extrinsic are not explained by any measured
+  number yet.
+- The "two projector fans with a half-pitch phase offset" reported by
+  BENCH-03's analysis was the A/B pattern pair: 425 mod 87.5 = 76, the
+  phase offset the fan classifier found. It is the second projector
+  set, not a second fan and not parallax.
 - What survives of the old claim: depth in laser mode is **active**
   (fan-plane triangulation, property 4026's `baseline_mm -67.9075`,
   `disp_offset 250`), the modes are Laser Lines Scan / Speckle Scan /
   Factory Calibration, and the DUAL_CAMERA_PARAMS properties (4045-4047)
-  are refused on the live unit. "IR_R is the projector model" is
-  withdrawn: IR_R is the right imager; the projector's fan model is
-  what our line calibration fits.
-- **Resolved on disk 2026-12-04** (was open): the non-constant even/odd
-  offset was never a multiplexing puzzle - it is disparity versus depth.
-  The manifest's per-frame slot tags (record field[1] = 3340/3084, the
-  two imagers per the November occlusion run) show a plain frame-by-frame
-  interleave in every capture measured, and with depth taken from stereo
-  instead of the fan fit one baseline explains everything: cell A's wall
-  parallax 426.5 px -> 238 mm, ball scene's wall 80.5 px -> 1261 mm,
-  both consistent with the store's 67.78 mm at their stereo depths. The
-  remaining disagreement is **fan-fit depth vs stereo depth vs tape**
-  (238 vs ~152 vs 150 in cell A): BENCH-08's known-distance run
-  (`tools/pika_dualcam_test.py`) settles the reference plane and which
-  depth scale to trust before stereo is fused with the fan calibration.
+  are refused on the live unit. "IR_R is the projector model" stays
+  withdrawn - IR_R is the vendor's second IR model, but whether it is a
+  second physical imager is, again, unmeasured; the projector's fan
+  model is what our line calibration fits.
+- **Withdrawn 2026-12-04 (same evening)**: the "resolved on disk"
+  stereo reading above. The slot-to-slot offsets it used (426.5 px in
+  cell A, 80.5 px in the ball scene, 287 px at 200 mm) are **pattern
+  separations**, not disparity - see the two-bullets above. The
+  implied stereo depths (238/1261/354 mm) are void, and the ball-arc
+  "+385 px pairing" is suspect until re-measured phase-aware. What
+  stands: the fan-phase filter selects a pattern phase, which is why
+  m4-era single-phase fits stayed coherent and validated. The
+  remaining real disagreement is **fan-fit depth vs tape (~7 mm)**;
+  fan fit is the only working depth scale, provisional.
 
 ## Superseded: the speckle self-calibration approach
 
@@ -306,25 +315,30 @@ is the first work item of the step.
     that in one-group scenes it never touched the traced image, and the
     starvation claim in the first BENCH-07 log named the wrong stage -
     the ridge detector was the gate that mattered here. Superseded
-    wording, same day later: "the alternating fans" are the alternating
-    IMAGERS (slot tags, see the stream-structure finding above), so the
-    filter as written splits cameras, not fans - it must be re-read
-    before any stereo work, and it must not discard right-slot frames
-    once both channels triangulate.
+    wording, same day later: the "alternating fans" are the two
+    projector pattern phases (sets A/B, slot-tagged - see the BENCH-08
+    part 1 finding). The filter's behaviour was right all along (one
+    phase per fit is exactly what the fan calibration needs); only its
+    label was wrong, first "fans", briefly "cameras", now measured as
+    pattern phases.
 
-12. **BENCH-08 - reference plane and depth scale** - *tool ready
-    (2026-12-04): `tools/pika_dualcam_test.py`, procedure in
-    `docs/PIKA_BENCH_PROTOCOL.md`; run not yet done.* Stereo disparity
-    is real, slot-tagged and depth-consistent, but stereo depth,
-    fan-fit depth and tape disagree by 60-900 mm (238 vs ~152 vs 150
-    mm in cell A; 1261 vs ~330 mm in the ball scene). The run reads a
-    tape distance the tool then checks against disparity at two
-    distances, producing (a) the housing-face-to-baseline-plane offset
-    BENCH-01/02 left unmeasured and (b) which depth scale to trust.
-    Both gate any fusion of stereo with the fan calibration - the
-    two-channel triangulation of arcs that makes shaped targets
-    robust. Do not build the stereo path on fan-fit depths until this
-    prints.
+12. **BENCH-08 - reference plane and depth scale** - *part 1 run and
+    closed falsified (2026-12-04): the procedure's premise (slot-to-slot
+    offset = stereo disparity) is wrong; the offsets are projector
+    pattern separations converging near 425 mm. Run log in
+    `docs/PIKA_BENCH_PROTOCOL.md`.* The reference-plane offset and the
+    depth scale are still unmeasured; fan-fit remains the only working
+    scale, provisional against the tape by ~7 mm. Next design, before
+    any absolute-depth or two-channel claim:
+    (a) probe line-mode semantics - if `line-mode-1/2/3` lights one
+    set each, the emitter count and slot meaning follow;
+    (b) a cover test scored by *what* disappears (a whole slot's scene
+    -> imager window; one line-set from every frame -> projector
+    window) to map all three windows;
+    (c) then a per-phase known-distance run for the reference plane.
+    The stereo fusion path (two-channel triangulation of arcs) is on
+    hold until a real camera baseline is established by measurement,
+    not by the store's unexamined 67.78 mm.
 
 Only after milestone 5 is qualified: milestone 6 (native sensor backend) and
 onward. With increment G (step 4) closed, the gate on advertising scanning is

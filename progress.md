@@ -4344,6 +4344,10 @@ New measurements from existing raw frames (no new capture):
 
 ## 2026-12-04 (later still): stream structure decoded on disk; the 425-vs-79 "contradiction" was depth
 
+> **Superseded the same evening** - the slot-to-slot "parallax" measured
+> in this entry is projector-pattern geometry, not camera disparity.
+> See "BENCH-08 part 1: the two 'views' are two projector phases".
+
 `pika_capture.py` manifests carry each frame's UVCH metadata, and record
 field[1] is the imager slot: 3340 / 3084 (November's occlusion run ties
 3340 to the left lens). New BENCH-08 driver `tools/pika_dualcam_test.py`
@@ -4384,3 +4388,83 @@ Resolved by measurement, no new capture:
   the trustworthy depth scale at two tape-read distances. Until that
   runs, two-channel triangulation of arcs (fan plane + stereo) is
   architecture, not output.
+
+## 2026-12-04 (evening): BENCH-08 part 1 - the two "views" are two projector phases, not two camera viewpoints
+
+BENCH-08's first runs falsified their own premise. Four recordings,
+wall scene, `pika_dualcam_test.py`, all numbers from raw frames.
+
+Observed (`captures/bench08/`):
+- `stereo-200` (typed 200 mm, exposure default): slot 3340's 16 frames
+  all carry line-set A' = cols [247,335,422,507,593,681,771]; slot
+  3084's 16 frames all carry B' = [525,617,707,794,881,969,1058].
+  Per-line A'->B' offset +278..+287 px, slot-bound 16/16.
+- `stereo-200-covered` (operator's finger over one window, "right as
+  seen from behind"): slot 3340 frames go **black** (max 18, a dark
+  scene, not a dimmed one) in 12/16 frames; the 4 lit 3340 frames carry
+  B' columns. Slot 3084 lit at B' throughout. Finger slip, not pattern
+  loss - the operator's eyes and slot 3084 agreed.
+- `stereo-400` (typed 400 mm, same wall): two sets again,
+  A = [360,451,539,627,716,806,899] and B = [386,480,570,659,746,834,
+  924], separated only ~+25..+32 px - and **beating across slots**
+  (f0 A, f1 A, f2 B, f3 A, f4 B, f5 B, f6 A, f7 B): at this distance a
+  slot is not bound to a set. Adjacent cross-slot frames carry
+  identical columns (0 px offset) while being distinct frames
+  (pixel MAD 0.2-1.3, all 32 frames unique).
+- `stereo-400-covered-left` (left window covered steadily): slot 3084
+  black **16/16**, slot 3340 lit **16/16 showing set A only** - set B
+  is absent from every frame.
+- A'->B' / A->B separation across the three distances: ~426 px at
+  150 mm (cellA), ~287 px at 200 mm, ~29 px at 400 mm - **converging
+  near ~425 mm**.
+
+Derived (from the above, no extra assumptions):
+- The slot-to-slot "constant offset" is **projected pattern
+  separation, not stereo disparity**. A real camera baseline shows its
+  biggest offset at the *shortest* distance; here the offset shrinks
+  with distance to ~0, and at 400 mm cross-slot frames sit at 0 px
+  offset where any usable baseline would show 150-250 px.
+- Each slot's exposure is gated to one pattern phase: steady cover of
+  the left window kills slot 3084's light entirely while slot 3340
+  keeps seeing set A and never set B. The stream interleaves two
+  **(pattern phase, slot)** states, with the phase-lock tight at
+  150-200 mm and loose (period-4 beat) at 400 mm.
+- Withdrawn, from the entry above: "cellA stereo depth 238 mm",
+  "stereo-200 wall at ~354 mm", and the general "slot offset =
+  disparity" reading. They measured pattern separation. The ball-arc
+  "+385 px pairing" is now **suspect too** - it may pair an arc lit by
+  phase A with the same arc's phase-B appearance rather than
+  left/right views; it needs re-measurement with phase-aware matching.
+- Consequence for the existing pipeline (derived): the fan-phase
+  filter from cd23411 has been selecting a **pattern phase**, which is
+  why m4-era fits stayed coherent (single phase, fan fit ~tape within
+  ~7 mm). That machinery stands; only its label was wrong. BENCH-03
+  cell B's "strong ghost" is plausibly phase-B light leaking into a
+  phase-A exposure - flagged, checkable against that capture.
+
+Still unknown, said plainly:
+- One IR imager with two exposure phases, or two imagers gated per
+  phase? The steady-cover capture fits both models; slot tags track
+  the phase either way. The param store's separate IR_L/IR_R intrinsics
+  and 67.78 mm extrinsic remain unexplained by any measurement here.
+- Which of the three front windows feeds which slot (today's steady
+  cover: left window ↔ slot 3084 light; but whether 3084 is an imager
+  behind that window or the exposure phase lit by an emitter behind it
+  is not settled), and where the IR sensor(s) sit among the windows.
+- The reference-plane offset and the true depth scale: BENCH-08's
+  stereo route as written is invalid; the tape-vs-fan-fit ~7 mm and
+  the stereo-vs-fan 60-900 mm disagreements were largely the pattern
+  offsets, now understood. Fan-fit depth remains the only working
+  scale, provisional.
+- Cover-test wording must pin the viewpoint: today's first cover said
+  "right as seen from behind" (→ slot 3340 dim-out, finger slip);
+  the second said "left camera" (→ slot 3084, steady, same behind
+  viewpoint assumed). November's "left lens = 3340" was worded facing
+  the scanner. Conventions clashed; hardware didn't.
+
+Tool follow-ups: `pika_dualcam_test.py` darkness decided per frame by
+frame max (18 vs 255) instead of group mean (16.0 vs 19.1 - not
+separable); its representative frame per slot is now the brightest,
+not the first; its "implied baseline" output is relabeled - what it
+measures is pattern-phase separation until a real camera baseline is
+established.
