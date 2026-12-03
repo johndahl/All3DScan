@@ -113,11 +113,12 @@ is the first work item of the step.
    drops out at 150 mm (column ≈448) and why a different one drops between
    repeats — BENCH-03 **ran 2026-12-03 and did not reproduce it**: 7/7 lines
    in all six cells, verdict *finding* (run log in the protocol). What the
-   matrix did surface: a companion line +56–66 px right of every bright
-   one at 150 mm (lines saturate today at exposure 1000; they did not in
-   m4, which shows no companions above ~15/255) — the leading candidate
-   for the dropout mechanism; rig-vs-optics and why-today-saturates both
-   unresolved.
+   matrix did surface, raw on the frames: today's 150 mm scene carries
+   twelve full-strength line features (the fan continues past the card's
+   edge) and the tracker reports seven; m4's scene had exactly seven.
+   More features than the calibration expects + one weak line = the exact
+   shape of the dropout; why the tracker ignores the extras, and why today
+   returns 3–4× the light, both unresolved.
 4. **Increment G** — *done 2026-12-03, committed with this plan*: multi-hypothesis
    position decoding (`decode_line_identities`) replaced the trusted rank
    fallback; rank is now used only when the scene's identities are exactly the
