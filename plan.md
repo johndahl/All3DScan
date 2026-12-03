@@ -23,7 +23,7 @@ built yet.
 | 8 App workflow | not started (the window previews one recorded capture; that is all) |
 | 9 Fusion, meshing, saving, export | not started |
 | 10 Qualification, then `2bc5:0c0b` into `DRIVABLE` | not started |
-| 11 POP 4 GPU depth decoding (parallel track) | not started — Vulkan-first so the Adreno X1-85 in the dev laptop decodes POP 4 depth; CUDA kept |
+| 11 GPU compute for the Pika pipeline (Vulkan-first) | not started — the dev laptop is the target: Adreno X1-85, Vulkan 1.4 via Turnip; framework seam left open for POP 4/CUDA later |
 
 ## Key finding (settled, keep for context)
 
@@ -141,58 +141,74 @@ onward. With increment G (step 4) closed, the gate on advertising scanning is
 milestone 5's qualification — a rank mis-assignment is a wrong 3-D point, not a
 cosmetic miss, and step 4 removed the silent path to one.
 
-## Milestone 11 — GPU depth decoding for POP 4 (parallel track, Vulkan-first)
+## Milestone 11 — GPU compute for the Pika pipeline (Vulkan-first)
 
 The dev laptop is a Snapdragon X Elite: measured on it, Vulkan 1.4.335 on an
 **Adreno X1-85** through Mesa Turnip, plus llvmpipe as a software Vulkan
-device. CUDA is not coming to this platform (no CUDA hardware on Snapdragon,
-and the aarch64 CUDA toolchain targets NVIDIA Grace hosts only), so Vulkan
-is the only GPU path here — and it is also the path that covers Intel GPUs
-later (ANV/Intel ICD), while CUDA stays the NVIDIA-specific backend it
-already is. The workload is the one already GPU-shaped: the SGM stereo
-matcher in `src/decoder/Pop4StereoCuda.cu`, behind a backend seam that
-reports `CUDA` or `CPU` (`Pop4DepthDecoder.cpp:860`) and compiled with
-`--fmad=false` so GPU and CPU match bit for bit. That bit-equality contract
-is what makes a third backend testable rather than hopeful.
+device — so a Vulkan compute path runs here *and* validates in CI without a
+GPU. CUDA is not coming to this platform (no CUDA hardware on Snapdragon),
+but the same machine class covers Intel GPUs later through the same Vulkan
+path, and a CUDA slot stays in the backend chain for whatever x86 box has
+it. Not SYCL/oneAPI: it does not run here, and it would rewrite the vendor
+CUDA file anyway without retiring it.
 
-Not SYCL/oneAPI: it does not run on this platform, it would rewrite the CUDA
-file anyway, and it would not retire CUDA. Vulkan + CUDA + CPU, one oracle.
+This is the **Pika's** pipeline, not POP 4's: the Pika never runs the SGM
+matcher, and the machine has no POP 4 attached. The candidate workloads,
+in the order the offline pipeline says they cost (to be measured, not
+assumed — 11a):
+
+- **ridge detection** (`pika_tracer.rs`: Gaussian-derivative convolutions,
+  per-pixel Hessian eigen, thinning) — the hot part of live curve tracing,
+  separable convolutions and per-pixel math, the best GPU fit;
+- **pattern difference and mean** across an observation set — small but
+  trivially parallel;
+- **triangulation** (`pika_depth`/`pika_calibration::reconstruct`) — a few
+  thousand independent samples; probably *not* worth the dispatch overhead,
+  measure before porting;
+- **fusion** (TSDF integration per frame, `fusion_cpp`/`fusion.rs`) — the
+  live-scan hot path once milestone 7 runs; OpenMP today.
 
 Subtasks, in order — each one lands green on its own:
 
-- **11a Port the SGM pipeline to SPIR-V.** GLSL compute shaders mapping
-  kernel-for-kernel to `Pop4StereoCuda.cu` (prepare, blur rows/cols, census,
-  cost, 8-direction aggregation, right disparity, winner). Build stays
-  optional-toolchain-shaped like the nvcc gate: compile GLSL→SPIR-V when
-  `glslangValidator`/`shaderc` is found, otherwise use committed precompiled
-  `.spv` blobs with a `cargo:warning` and a no-Vulkan stub. FP contraction
-  must stay off so shader semantics match the `--fmad=false` contract.
-- **11b Vulkan layer.** Minimal loader use (instance, pick a device with a
-  compute queue — prefer the Adreno, allow llvmpipe explicitly for CI),
-  persistent device buffers and host staging mirroring the CUDA path's
-  persistent `cudaMalloc`.
-- **11c Backend chain CUDA → Vulkan → CPU.** Generalize
-  `isBuilt() && available()`; `activeBackend()` reports all three; a
-  `ALL3DSCAN_VULKAN=0`-style escape hatch mirrors `ALL3DSCAN_CUDA_ARCH`.
-- **11d Differential acceptance test — the milestone gate.** Disparity maps
-  from the Vulkan backend must be **bit-identical** to the CPU matcher on a
-  saved bench Y16 stereo pair, run under Turnip on the Adreno and under
-  llvmpipe in CI (deterministic, no GPU required). This test is also what
-  keeps the existing CUDA path honest: three backends, one oracle.
-- **11e Performance pass on the Adreno.** Wall-clock decode time per frame,
-  Vulkan vs CPU matcher, numbers recorded in `progress.md` before any tuning
-  claim. Tuning candidates after measurement: subgroup ops in aggregation,
-  workgroup shapes, 16×16 tiling in cost.
-- **11f CPU matcher SIMD (helps every platform, bench-free).** Census
-  transform first — it vectorizes unusually well (per-pixel compares packed
-  per word: NEON `vcgt` here, AVX2 on future Intel x86), runtime-dispatched
-  once at startup. While there, A/B the deliberate half-core OpenMP setting
-  at `Pop4DepthDecoder.cpp:871` on 12 Oryon cores.
+- **11a Cost profile first.** Per-stage wall-clock of the Pika pipeline on
+  this laptop (difference/mean, trace via `pika_tracer.rs`, reconstruct,
+  `Fusion.add`) against saved captures, numbers in `progress.md`. The
+  profile fixes the port order; nothing below is committed until it says
+  the stage is hot.
+- **11b Generic Vulkan compute layer in the engine.** Loader bootstrap
+  (compute queue; prefer the Adreno, allow llvmpipe explicitly for CI),
+  persistent device buffers, host staging, and the build seam: GLSL→SPIR-V
+  at build time when `glslangValidator`/`shaderc` is found, otherwise
+  committed `.spv` blobs with a `cargo:warning` and a no-Vulkan stub —
+  the same optional-toolchain shape as the existing nvcc/libturbojpeg
+  gates. No workload yet; this is the seam everything else plugs into.
+- **11c First workload: the ridge detector.** Port `pika_tracer.rs`'s
+  `ridge_points` stage to compute shaders. Parity is stated the way the
+  curve-tracer parity tests already state it — same tracks in the units
+  the consumers read (positions within a fraction of a pixel on saved
+  m4/curved captures), not bit-identity — and runs under Turnip and
+  llvmpipe. CPU stays the oracle and the fallback: a backend chain
+  Vulkan → CPU today, with the slot after CPU named CUDA for whoever
+  adds it on an x86+CUDA box.
+- **11d Fusion TSDF integration, if 11a says it is hot.** Same seam, same
+  parity discipline against the OpenMP path on saved sweeps.
+- **11e Numbers before tuning.** Vulkan vs CPU wall-clock per stage on
+  the Adreno recorded in `progress.md` before any tuning claim; tuning
+  candidates (workgroup shapes, shared-memory convolution tiling) only
+  after.
 
-Definition of done: this laptop decodes POP 4 depth on its GPU with
-disparity bit-equal to the CPU matcher, the CUDA path untouched and still
-pinned in `tests/test_pop4_protocol.cpp`-style tests, and the numbers
-measured on the Adreno are on the ledger.
+**Harmonization, deferred but not forgotten:** POP 4's SGM matcher is the
+most GPU-shaped workload in the tree (`Pop4StereoCuda.cu`, with a
+`--fmad=false` bit-equality contract to its CPU matcher — the best
+precedent in the repo for cross-backend testing). When POP 4 work
+resumes, it plugs into the 11b seam and its differential test writes
+itself (bit-identical disparity vs the CPU matcher). Nothing in the
+Pika milestones waits on that.
+
+Definition of done: the Pika's hot trace stage (and fusion, if profiled
+hot) runs on the Adreno with consumer-unit parity to the CPU path on
+saved captures, numbers on the ledger, and the backend seam documented
+so a CUDA or POP 4 backend can join without redesign.
 
 ## Test baselines to beat
 
