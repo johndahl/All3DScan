@@ -490,9 +490,9 @@ dropout back. Anything else is a finding to write up, not a fix.
 
 Rig: scanner facing the target at face-to-face 150 mm (tape measure,
 resolution not stated). The operator has since confirmed the target
-for this run is a **wall filling the view**, not the card the earlier
-sections assume - the cell C and cell D readings were taken as the
-operator moved whatever "the target" is on this rig, and the run log
+for this run is a **wall filling the view**, and that the changes in
+cells C and D were made by **moving the scanner itself** - C raised
+the scanner about 10 mm, D tilted it about 10 degrees. The run log
 records the answers as given. Room lamp on for A-D, off for E, back
 on for F; exposure 1000 everywhere but B; `line-mode-0`, 32 frames
 plus a 32-frame closed-gate control per cell. Opening and closing
@@ -503,8 +503,8 @@ Lines Scan).
 | --- | --- | --- |
 | A | baseline repeat | 7 of 7 |
 | B | exposure 2000 | 8 - all seven, plus a faint companion tracked at column 1006 |
-| C | card lifted ~10 mm | 7 of 7 |
-| D | card tilted ~10 deg backward | 7 of 7 |
+| C | scanner lifted ~10 mm (operator moved the unit, not the target) | 7 of 7 |
+| D | scanner tilted ~10 deg backward | 7 of 7 |
 | E | room lamp off | 7 of 7 |
 | F | 10 s settle before streaming | 7 of 7 |
 
@@ -526,10 +526,23 @@ tracker traced the first seven. The target today is a **wall that
 fills the view** (operator, at the bench, correcting an inference of
 this log that the fan ran past a card edge): the twelve are therefore
 the projected pattern itself - `line-mode-0` puts at least twelve
-full-strength lines on the wall. "Seven lines" was never the
-projector's line count; it is how many the *m4 card* intercepted.
-The m4 scenes, same raw measure, show exactly seven (+20 to +41)
-with nothing beyond column 708: a card narrower than the fan.
+full-strength lines on the wall. And the m4 target, the operator
+confirms, was **a wall as well** - so the seven-vs-twelve difference
+is not a card-vs-wall difference at all. The two sessions requested
+byte-identical illumination (`as_read_back` of `line-mode-0`, gate 3
+at 1, exposure 1000, every other gate 0), and a full-width raw scan
+of the m4 scenes finds **only seven lines** - nothing past column 709
+at 150 mm or 828 at 250 mm above 6/255 - where today's wall carries
+twelve at 3-4x the returned light. What changed between 2026-11-22
+and today is **unresolved** (a different wall position, partial
+obstruction of the projector window back then, a device state change
+- all candidates, none tested).
+
+What is *not* a casualty: the seven m4 lines sit at the same angular
+positions as the leftmost seven of today's twelve - mean spacing 86.2
+against 87.2 px, per-line offsets -10 to -4 px drifting with scanner
+pose. The calibration's seven identities still name the same physical
+lines; the five to their right have never had an identity.
 
 The faint inter-line features are **ghosts from the projector
 optics**, confirmed by the operator at the bench and quantified raw:
@@ -540,10 +553,11 @@ cell B and was tracked as the eighth line. They were first seen in
 plateau is zero - a visual "50 % companion" is not a 50 % companion,
 and the raw measure is what the numbers above are from.
 
-Two things today's scene does not resolve, stated as open: why the
-same preset and exposure returned ~120 raw from the wall and ~20-41
-from the m4 card (surface, distance, warm-up - unnamed); and what
-makes the tracker's choice of seven out of twelve principled rather
+Two things today's scene does not resolve, stated as open: why
+2026-11-22's wall showed seven lines at +20 to +41 raw where today's
+shows twelve at ~120 under a byte-identical request (line count and
+brightness changed together - one finding, not two); and what makes
+the tracker's choice of seven out of twelve principled rather
 than incidental. The `flat-150mm` line at column ~450 was that
 session's weak line raw as well (+20 against +24 to +41) - the
 column ~448 dropout visible in the numbers even in the run that

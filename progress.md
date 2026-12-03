@@ -4037,8 +4037,19 @@ control, rows 450-520) and found the thing that actually matters:
 reports seven. The target, the operator confirmed, is a **wall
 filling the view**, so those twelve are the projected pattern itself:
 `line-mode-0` puts at least twelve full-strength lines out, and
-"seven lines" was only ever what the m4 card intercepted (m4 scenes,
-same measure: seven, +20 to +41, nothing past 708). The few faint
+"seven lines" was never the projector's count. The m4 target, the
+operator also confirms, was a **wall**, not a card - so the two
+sessions differ in what the device threw, not in what stood in front
+of it: byte-identical illumination requests, m4's wall showing seven
+lines at +20 to +41 raw with nothing past column 709, today's wall
+showing twelve at ~120. Line count and brightness changed together,
+and what changed is unresolved (wall position, a partly obstructed
+projector window back then, a device state change - candidates, none
+tested). What survived the check: m4's seven sit at the same angular
+positions as the leftmost seven of today's twelve (mean spacing 86.2
+vs 87.2 px, offsets drifting -10 to -4 px with pose), so the
+calibration's seven identities still name the same physical lines;
+the five to their right have never had an identity. The few faint
 inter-line features (+5 to +25 at exposure 1000, +14 to +46 at 2000;
 the one at column 1005 crossed the tracker's floor in cell B and
 became the eighth track) are **ghosts from the projector optics** -
@@ -4053,8 +4064,8 @@ seven out of what may be twelve. "Six traced, everything renumbered"
 is the exact exposure increment G exists to survive, and whether the
 tracker's choice of seven is principled or incidental is unresolved
 and belongs next to step 5's captures. Also unresolved: why the same
-preset and exposure return ~120 raw from the wall and ~20-41 from the
-m4 card.
+request put seven lines at +20-41 on a wall in November and twelve at
+~120 on a wall today.
 
 Getting the matrix runnable took two tool fixes that say more than the
 measurements do: `bench03` crashed on its first line (`--min-lines` was
