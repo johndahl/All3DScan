@@ -1973,6 +1973,9 @@ def parse_args(argv=None):
                        metavar='CELL', help='which cells of the matrix to run')
     three.add_argument('--nominal-mm', type=float, default=150.0,
                        help='the distance the matrix starts from')
+    three.add_argument('--min-lines', type=int, default=MIN_LINES,
+                       help='lines that have to be traced for a cell to count '
+                            'as keeping them all (default %(default)s)')
 
     sub.add_parser('sheet', parents=[common],
                    help='re-render bench_results.md from a record on disk')

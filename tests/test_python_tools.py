@@ -8057,6 +8057,53 @@ class PikaBenchLineAxisTests(unittest.TestCase):
         self.assertEqual(saved["checks"], [])
         self.assertEqual(len(saved["warnings"]), 1)
 
+    def test_bench03_cli_wiring_survives_its_own_dry_run(self):
+        """The dropout matrix's own argument contract, end to end.
+
+        Nothing had ever driven `bench03` as a command: it read
+        `args.min_lines`, which only the `bench01` parser declared, and it
+        died on its first line (found by hand, 2026-12-04, the day the
+        matrix was due to run on the bench). A dry run with a full answer
+        file is the cheapest thing that exercises the CLI wiring - the
+        parsers, every cell prompt name, the verdict, the sheet - without
+        touching a unit, and the answers file pins the prompt ids the
+        protocol sheet promises.
+        """
+        answers = {
+            "operator": "dry bench",
+            "instrument_1_name": "steel rule",
+            "instrument_1_resolution": "0.5 mm",
+            "instrument_2_name": "",
+            "explained_by": "",
+        }
+        for cell in "ABCDEF":
+            answers["cell_%s_confirmed" % cell] = "y"
+            answers["cell_%s_distance_mm" % cell] = "150"
+            answers["cell_%s_observed" % cell] = ""
+        answers["cell_B_exposure"] = "2000"
+        answers["cell_F_settle"] = "10"
+        answers_path = os.path.join(self.tmp.name, "answers.json")
+        session = os.path.join(self.tmp.name, "b3")
+        with open(answers_path, "w") as handle:
+            json.dump(answers, handle)
+        stdout = io.StringIO()
+        code = self.bench.main(
+            ["bench03", "--session", session, "--dry-run", "--force",
+             "--answers", answers_path],
+            ask=lambda _prompt: "", log=stdout.write)
+        # 'finding', not a crash and not a pass: nothing was captured and
+        # no cell was named as the explanation.
+        self.assertEqual(code, 1)
+        with open(os.path.join(session, self.bench.RECORD_NAME)) as handle:
+            record = json.load(handle)
+        self.assertEqual([cell["cell"] for cell in record["cells"]],
+                         list("ABCDEF"))
+        self.assertEqual(record["tolerances"]["min_lines"], self.bench.MIN_LINES)
+        self.assertEqual(record["tolerances"]["distance_mm"], 150.0)
+        self.assertEqual(record["decision"]["status"], "finding")
+        self.assertTrue(os.path.exists(os.path.join(session,
+                                                    self.bench.SHEET_NAME)))
+
 
 class TestPikaStereo(unittest.TestCase):
     """Tests for tools/pika_stereo.py: rectification, disparity, triangulation."""
