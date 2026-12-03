@@ -511,20 +511,43 @@ reproduced or fixed it at this rig. BENCH-02's 150 mm placement is not
 blocked by anything this matrix found - but it inherits the finding
 below.
 
-**Observation the matrix did not ask for, and it matters.** The 150 mm
-scene carries a second, fainter line set: every bright line has a
-companion 30-50 px to its right, visible in the difference image
-across the whole frame. At exposure 1000 the companions sit below the
-tracker's strength floor; at exposure 2000 (cell B) one crossed it and
-was tracked as an eighth line 299 px beyond `line-6`. The companions
-are present in the original m4 `flat-150mm` capture too. This is a
-candidate mechanism for the original dropout - a bright line and its
-companion merging or trading rank at the strength threshold would
-trace six and renumber the rest - and it is consistent with BENCH-01's
-contradictory comb periods at 150-200 mm. **Unresolved**: whether the
-companions are a second fan from the projector optics or an internal
-reflection, and whether they exist at 250 mm as well (the m4 250 mm
-captures are not re-examined here). Nothing in this run closes that.
+**Observation the matrix did not ask for, and it matters more than
+the verdict.** Measured on raw frames - mean of 32 lit minus mean of
+the control, rows 450-520, no rendering stretch - today's 150 mm
+scene carries **twelve full-strength lines**, not seven: diffs of
+~120 at columns 181, 269, 356, 441, 527, 615, 704, 782, 867, 953,
+1038, 1126, a ~85 px grid running to the frame edge. The tracker
+traced the first seven. The other five are full brightness beyond
+roughly column 740, which is consistent with the card not covering
+the projector fan at this distance: the fan continues onto the
+background, and the scene's line count is a property of the rig, not
+of the projector. Why the tracker leaves the full-strength extras
+untracked is not established.
+
+The faint inter-line features first seen as a "companion set" were a
+rendering artifact: `difference.png` is min/max-stretched, and its
+mid-gray plateau is zero, so a visual "50 % companion" is not a
+50 % companion. Raw, the inter-line features are +5 to +25 at
+exposure 1000 (offsets +15 to +71 after some lines), strengthening to
++14 to +46 at exposure 2000; the one at column 1005 crossed the
+tracker's floor in cell B and was tracked as the eighth line.
+
+The same raw measure on the m4 captures says the m4 scene was
+different: exactly seven lines (diffs +20 to +41), nothing beyond
+column 708, no inter-line feature above ~10 - the card covered the
+fan. The same preset and exposure put today's lines at ~120 and
+m4's at ~20-41, a 3-4x difference in returned light whose cause
+(card? distance? warm-up?) is unresolved. The `flat-150mm` line at
+column ~450 was that session's weak line raw as well (+20 against
++24 to +41) - the column ~448 dropout visible in the numbers even in
+the run that traced it.
+
+What this does to the dropout question: with twelve full-strength
+line features on the sensor and a tracker that reports seven, "six
+traced, everything renumbered" is exactly the failure the identity
+logic is exposed to, and this session demonstrated the scene can put
+more lines on the sensor than the calibration expects. That is a
+rig-state and software-hardening finding, not a fix.
 
 Tool state this run exposed, fixed and tested before the matrix was
 run (`04e376d`, `c8f3e8a`): `bench03` crashed at start (`--min-lines`

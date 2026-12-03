@@ -4024,18 +4024,34 @@ drop a line, so by the rule fixed before the run the verdict is
 six changes tested reproduces or clears it at this rig. BENCH-02's
 150 mm placement is no longer blocked, with the caveat below.
 
-The matrix also surfaced something it did not ask about, visible in the
-difference images at 150 mm: **every bright line has a faint companion
-30-50 px to its right**, across the whole frame, present in the original
-m4 capture as well. They sit below the tracker's strength floor at
-exposure 1000; at exposure 2000 (cell B) one crossed the floor and was
-tracked as an eighth line 299 px beyond `line-6`. A bright line and a
-companion merging or trading rank at that floor is a concrete candidate
-mechanism for the original dropout (six traced, everything renumbered)
-and fits BENCH-01's contradictory comb periods. Whether the companions
-come from the projector optics or an internal reflection, and whether
-they exist at 250 mm, is **unresolved** - the 250 mm captures were not
-re-examined in this session.
+The matrix also surfaced something it did not ask about, and reading it
+honestly took three passes - which is the lesson, so the passes are
+recorded. Pass one read a "faint companion beside every line" off
+`cellA-traced.png`. Pass two noticed `difference.png` is min/max
+stretched (`stretch_array` maps min..max to 0..255), so the picture's
+mid-gray plateau **is zero** and a visually-50 % companion is not a
+50 % companion. Pass three measured raw means (32 lit minus 32
+control, rows 450-520) and found the thing that actually matters:
+**today's 150 mm scene has twelve full-strength lines** - diffs of
+~120 at columns 181 through 1126 on a ~85 px grid - and the tracker
+reports seven. The five beyond column ~740 are the projector fan
+continuing past the card's edge onto the background. The m4 scenes,
+same measure, had exactly seven (diffs +20 to +41, nothing past 708):
+the m4 card covered the fan, today's does not, and today returns 3-4x
+the light at the same preset and exposure for a reason nobody has
+named yet. The "companions" are only a few faint inter-line features
+(+5 to +25 at exposure 1000, +14 to +46 at 2000); the one at column
+1005 crossed the tracker's floor in cell B and became the eighth
+track. The `flat-150mm` weak line at column ~450 (+20 vs +24 to +41)
+was already there in m4's raw numbers.
+
+Consequence, stated carefully: with twelve full-strength line
+features on the sensor and a contract that says seven, "six traced,
+everything renumbered" is the exact exposure increment G exists to
+survive, and this bench demonstrated the scene can hand the tracker
+more lines than the calibration expects. Whether the tracker's
+ignoring of the five extras is principled or lucky is unresolved and
+belongs next to step 5's captures.
 
 Getting the matrix runnable took two tool fixes that say more than the
 measurements do: `bench03` crashed on its first line (`--min-lines` was

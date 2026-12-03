@@ -286,6 +286,12 @@ Six cells, each a lit capture plus its closed-gate control, driven by
 `bench_results.md` (the rendered sheet), and `cellX-traced.png/` holds
 the traced overlay for each cell. Verdict and mechanism notes live in
 the protocol's BENCH-03 run log; the headline for anyone re-reading
-raw frames: **7/7 lines in every cell**, and a faint companion line
-30-50 px right of every bright one (visible at exposure 1000, tracked
-at exposure 2000 in `cellB-lit`).
+raw frames: **7/7 lines in every cell**, but the 150 mm scene today
+carries **twelve full-strength lines** (raw diffs ~120 at columns 181
+through 1126; the tracker takes the first seven) - the fan continues
+past the card's edge from column ~740 on. A few faint inter-line
+features sit between lines (+5 to +25 at exposure 1000, +14 to +46 at
+2000; the one at column 1005 was tracked in `cellB-lit` as an eighth
+line). The m4 difference images from the same preset show exactly
+seven lines and no extras - see the protocol's BENCH-03 run log for
+what that does and does not establish.
