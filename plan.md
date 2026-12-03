@@ -111,7 +111,11 @@ is the first work item of the step.
    happened**: it needs two people and the unit. Milestone 2 keeps its
    asterisk until the run prints QUALIFIED. Also open: why an interior line
    drops out at 150 mm (column ≈448) and why a different one drops between
-   repeats — that one is BENCH-03 and its commands are already written out.
+   repeats — BENCH-03 **ran 2026-12-03 and did not reproduce it**: 7/7 lines
+   in all six cells, verdict *finding* (run log in the protocol). What the
+   matrix did surface: a faint companion line 30–50 px right of every bright
+   one at 150 mm, trackable at exposure 2000 — the leading candidate for the
+   dropout mechanism, and unresolved as optics-vs-reflection and as to 250 mm.
 4. **Increment G** — *done 2026-12-03, committed with this plan*: multi-hypothesis
    position decoding (`decode_line_identities`) replaced the trusted rank
    fallback; rank is now used only when the scene's identities are exactly the
