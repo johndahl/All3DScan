@@ -5355,3 +5355,45 @@ physics is BENCH-09.)
 **Suites.** Rust 193 passed (3 ignored) + 4 + 2; Python tools 438 OK
 (2 skipped); GUI 313 OK (15 skipped). Engine rebuilt with
 `maturin develop --release` before the cross-language runs.
+
+## 2026-12-05 (latest) — first shaped-scene live session: the tracer follows the folds; the NAMING breaks
+
+The operator scanned a new target (session `live-2026-12-04-182316`,
+77 s, 148 windows, m4 calibration validated). Result: **10 clouds**
+(741-2179 points, 7/7 lines matched) and **138 refusals - every one
+an identity refusal** naming line-7 upward, never a range refusal.
+
+**The scene** (replayed from the 6 surviving recordings): a large
+FACETED object filling the upper half of the frame in front of the
+wall. The fan lines kink sharply at horizontal surface edges (frame
+rows ~150 and ~370), the between-kink segments shifted up to ~60 px
+from the wall lines; below row ~490 the wall lines run straight and
+evenly spaced. No 9-13 px doubled clusters this time - unlike the
+phone session, there are no ghost companions. The extra tracks are
+the SAME seven physical lines SPLIT at creases and silhouettes: the
+six surviving windows trace 9-10 tracks for seven lines (histogram
+over all 138 refusals: 1-6 identities beyond line-6 per window, one
+window fragmenting into 18 extras).
+
+**What worked.** The step-8/9 detector and follower did their job:
+the traced image shows tracks running the zigzags - over the folds -
+coherently, with full-height wall tracks at 970-997 px arcs and
+peaks 157-238. The 10 clouds are the windows that happened to see
+only seven tracks.
+
+**What broke.** Rank identity. `reconstruct` refuses the whole
+window when any track's rank has no calibration fit, and on a shaped
+scene rank is not a name - a line that zigzags over three planes
+arrives at ranks the calibration never saw. This is the documented
+failure mode ("a traced identity is the line's rank across the
+frame, which names one physical line only while the same set of
+lines is visible") meeting its first real scene. Step 10 (per-track
+identity at the track's own depth) has its strongest exhibit: 138
+refused windows of a scene whose lines the tracer already follows.
+
+**Gauge note, stated honestly.** Those windows left the distance
+gauge blank, correctly: identity refusal happens before any
+inversion, so there is no `depth_estimates` to hand over. The
+gauge fix covers range refusals; a scene refused at identity has
+genuinely measured no distance. Whether it should show anything at
+all there is a design question, not a bug.
