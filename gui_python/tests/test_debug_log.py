@@ -229,21 +229,28 @@ class DebugLogReplayTests(unittest.TestCase):
 
 class ReconPairTests(unittest.TestCase):
     """Which half of a period the subtraction runs with, and which tags to
-    log. The panes follow the device's tags; the reconstruction follows the
-    light. This is the gate that decides whether live reconstruction sees
-    any frames at all: an app that can only order periods by tag used to
-    skip every labelled one, and a unit that labels its streams is exactly
-    the unit on the bench."""
+    log. A tagged period is ordered by its tags, by size - the rule
+    `pika_replay.observations` uses to label every recording the
+    calibrations are fitted from, and the rule every calibration was
+    therefore fitted under. Levels must never override it: measured on a
+    logged live run, both halves carry the projector's pattern (the slots
+    differ by exposure, not light) and the pattern delta flips sign 11
+    periods out of 16; ordering by levels or by a pooled darkness vote
+    fed the engine backwards periods and turned a coherent ~160 mm wall
+    into thousands of behind-asymptote samples. Only an unlabelled period
+    gets levels as evidence."""
 
     class Fake:
         """Just the state `_pika_recon_pair` reads."""
 
-        def __init__(self, dimmer=None, orientation=None):
-            self._dimmer = dimmer
-            self._pika_orientation = orientation
+        PIKA_LEVEL_MARGIN = app.MainWindow.PIKA_LEVEL_MARGIN
 
-        def _pika_dimmer_slot(self):
-            return self._dimmer
+        def __init__(self, orientation=None, delta=0.0):
+            self._pika_orientation = orientation
+            self._delta = delta
+
+        def _pika_level_delta(self, shot):
+            return self._delta
 
     def shot(self, slots=None, validated=False, flip=False):
         first = np.full((2, 2), 60 if flip else 10, np.uint8)
@@ -253,49 +260,46 @@ class ReconPairTests(unittest.TestCase):
             gap_us=3000, levels_differ=True, dropped=0,
             slots=slots, slots_validated=validated)
 
-    def test_a_tagged_period_orders_by_the_level_votes(self):
-        # The pooled votes say tag 3084 is the darker stream. The driver
-        # delivered 3084 second this period, so the helper must swap the
-        # arrival order, not trust it.
-        window = self.Fake(dimmer=3084)
-        shot = self.shot(slots=(3340, 3084), validated=True, flip=True)
+    def test_a_tagged_period_is_ordered_by_its_tags_not_its_levels(self):
+        # Tag 1 arrived second and the FIRST buffer carries the stronger
+        # pattern - the measured 11/16 situation. The tag still decides,
+        # and the tags logged follow the pair.
+        window = self.Fake()
+        shot = self.shot(slots=(1, 0), validated=True)
         pair, tags, why = app.MainWindow._pika_recon_pair(window, shot)
         self.assertIsNone(why)
-        self.assertEqual(tags, (3084, 3340))
-        self.assertLess(pair[0].mean(), pair[1].mean())
+        self.assertIs(pair[0], shot.second)
+        self.assertIs(pair[1], shot.first)
+        self.assertEqual(tags, (0, 1))
 
-    def test_a_tagged_period_waits_while_the_votes_are_split(self):
-        window = self.Fake(dimmer=None)
-        shot = self.shot(slots=(3084, 3340), validated=True)
+    def test_a_tagged_period_in_tag_order_is_left_alone(self):
+        window = self.Fake(delta=-9.0)  # levels shout the other way
+        shot = self.shot(slots=(0, 1), validated=True, flip=True)
         pair, tags, why = app.MainWindow._pika_recon_pair(window, shot)
-        self.assertIsNone(pair)
-        self.assertIsNone(tags)
-        self.assertEqual(why, "slot")
+        self.assertIsNone(why)
+        self.assertIs(pair[0], shot.first)
+        self.assertIs(pair[1], shot.second)
+        self.assertEqual(tags, (0, 1))
 
-    def test_an_unlabelled_period_uses_the_learned_orientation(self):
+    def test_an_unlabelled_period_uses_levels_then_orientation(self):
+        # Its own levels speak first, even against the learned
+        # orientation; only a flat period consults the orientation.
+        window = self.Fake(orientation=1, delta=-4.0)  # first buffer lit
         shot = self.shot()
-        for orientation, expect in ((1, "first"), (-1, "second"),
-                                    (None, None)):
-            window = self.Fake(orientation=orientation)
-            pair, tags, why = app.MainWindow._pika_recon_pair(window, shot)
-            if expect is None:
-                self.assertIsNone(pair)
-                self.assertEqual(why, "arrival")
-            else:
-                first_side = (pair[0] == shot.first).all()
-                self.assertEqual(expect == "first", first_side)
-                self.assertIsNone(tags)
-
-    def test_a_tagged_period_never_falls_back_to_arrival_order(self):
-        # A labelled period with no settled dimmer stays unpaired even
-        # though an orientation is learned from earlier unlabelled frames:
-        # the tags name buffers, not light, and mixing the two orders would
-        # subtract across cameras.
-        window = self.Fake(dimmer=None, orientation=1)
-        shot = self.shot(slots=(3084, 3340), validated=True)
+        pair, tags, why = app.MainWindow._pika_recon_pair(window, shot)
+        self.assertIsNone(why)
+        self.assertIs(pair[0], shot.second)
+        self.assertIsNone(tags)
+        window = self.Fake(orientation=1, delta=0.0)
+        pair, _tags, why = app.MainWindow._pika_recon_pair(window, shot)
+        self.assertIsNone(why)
+        # Identity, not values: which half is lit is exactly what the
+        # orientation is being asked to supply.
+        self.assertIs(pair[0], shot.first)
+        window = self.Fake(orientation=None, delta=0.0)
         pair, _tags, why = app.MainWindow._pika_recon_pair(window, shot)
         self.assertIsNone(pair)
-        self.assertEqual(why, "slot")
+        self.assertEqual(why, "arrival")
 
 
 if __name__ == "__main__":

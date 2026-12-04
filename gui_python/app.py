@@ -2012,30 +2012,46 @@ class MainWindow(QMainWindow):
         }
 
     def _pika_recon_pair(self, shot: PikaPreview):
-        """The period's two buffers ordered (darker, lit) for reconstruction,
+        """The period's two buffers ordered (ambient, lit) for reconstruction,
         the device's tags for those buffers when it gave any, and - when they
         cannot be ordered - why not.
 
-        The panes and the subtraction answer different questions. The panes
-        follow the device's tag, which names the same buffer every period.
-        The subtraction needs to know which half carries the projector's
-        light, and the tags do not say that: which tag's stream the light
-        lands on moves (measured over 210 periods, 108 times). So a tagged
-        period is ordered by the pooled level votes - the same evidence
-        `pika_replay.observations` clusters offline to label a recording's
-        lit frames - and an unlabelled one by the orientation the levels
-        learned. A period whose darker half is not settled comes back None:
-        reconstruct subtracts ambient from lit, and a guessed order is a
-        subtracted pattern.
+        A tagged period is ordered by its tags, by size, exactly as
+        `pika_replay.observations` labels every recording the calibrations
+        are fitted from: "the tag is a statement about the stream rather
+        than an inference from the scene", and the larger slot tag names
+        the lit buffer. Nothing about the scene's levels may override
+        that. Measured on a logged live run: both halves carry the
+        projector's pattern (the slots differ by exposure, not by light),
+        so the pattern's delta flips sign period to period - 11 of 16
+        periods disagreed with the tag - and ordering by levels or by a
+        pooled darkness vote feeds the engine backwards periods.
+        Backwards periods are not merely empty: the fan fit inverts into
+        thousands of behind-asymptote samples, which is exactly what the
+        logged run produced, while the same frames ordered by tag
+        reconstruct to a coherent (if out-of-range) ~160 mm. The
+        calibration was fitted under this rule; it belongs to the
+        calibration, and guessing against it is guessing against it.
+
+        An unlabelled period is the only one whose levels get a say: this
+        period's own pattern delta first, then the orientation the levels
+        learned, then refusal. A guessed order is a subtracted pattern.
         """
-        if shot.slots_validated and shot.slots is not None:
-            dim = self._pika_dimmer_slot()
-            if dim is None or dim not in shot.slots:
-                return None, None, "slot"
-            first, second = shot.slots
-            if dim == first:
-                return (shot.first, shot.second), (first, second), None
-            return (shot.second, shot.first), (second, first), None
+        tags = (shot.slots if (shot.slots_validated and shot.slots is not None)
+                else None)
+        if tags is not None and tags[0] != tags[1]:
+            # Larger tag is the lit buffer, whatever arrived first and
+            # whatever the levels say - the offline labeler's rule, and
+            # the one every calibration was fitted under.
+            if tags[1] > tags[0]:
+                return (shot.first, shot.second), tags, None
+            return (shot.second, shot.first), (tags[1], tags[0]), None
+        delta = self._pika_level_delta(shot)
+        if abs(delta) > self.PIKA_LEVEL_MARGIN:
+            # delta > 0 says the second buffer carries the pattern.
+            if delta > 0:
+                return (shot.first, shot.second), tags, None
+            return (shot.second, shot.first), None, None
         if self._pika_orientation == 1:
             return (shot.first, shot.second), None, None
         if self._pika_orientation == -1:
@@ -2046,14 +2062,13 @@ class MainWindow(QMainWindow):
         """Keeps a confidently-ordered period and, when enough have gathered
         and none is in flight, sends them to the worker.
 
-        Only a period whose darker half is known is kept, whichever way
-        that knowledge came: pooled level votes over the device's tags for
-        a labelled period, learned orientation for an unlabelled one (see
-        `_pika_recon_pair`). Ordering by tag alone - which pane holds which
-        camera - says nothing about which half is lit, and a period whose
-        halves are only ordered that way, or by arrival, is skipped, not
-        reversed. One job at a time: a period that arrives while one runs
-        is kept for the next, never queued behind it."""
+        Only a period that can be ordered at all is kept: a tagged period
+        by its tags (larger tag lit - the rule the calibrations were
+        fitted under, see `_pika_recon_pair`), an unlabelled one by its
+        own pattern levels or the orientation they learned. A period with
+        no order at all is skipped, not reversed. One job at a time: a
+        period that arrives while one runs is kept for the next, never
+        queued behind it."""
         if not self._live_recon_active or self._live_calibration is None:
             return
         self._live_seen += 1

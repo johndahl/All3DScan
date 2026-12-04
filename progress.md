@@ -75,6 +75,52 @@ written up under "Milestone 2 acceptance" below.
 | 5 Laser depth offline | **the tool exists and has been run on real captures** — `pika_depth.py` reconstructs a distance the fit never saw and validates it, and the window previews one recorded capture. **Not qualified**: no stepped or curved target has been reconstructed, no observation has been rejected on purpose to see what happens, the lateral scale has never been measured so XYZ is provisional where depth is right, and the float-millimetre audit has not been done |
 | 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
+## 2026-12-05 (latest) — second live run: pairing is a tag rule, not a level rule, and the wall sat at 160 mm
+
+**Run two produced evidence.** The naming fix worked: six recordings
+survived the second run, and replaying them through the engine settled
+what the live refusals were.
+
+**The pairing rule, finally settled (observed).** The live stream labels
+its periods with exposure slots 0/1, stable every period. Ordered by
+**tag size** — the rule `pika_replay.observations` uses and states ("the
+tag is a statement about the stream rather than an inference from the
+scene"; larger tag = lit) — five of six windows come back coherent:
+`traced 7, matched 7`, all samples finite. Ordered by levels, or by the
+app's pooled darkness vote, they come back as thousands of
+**behind-asymptote** samples — the exact signature the live log carried.
+Measured on the recordings: both halves carry the projector's pattern
+(the slots differ by exposure, not by light; the pattern-delta sign
+flipped 11 periods out of 16), so **no level evidence may order a tagged
+period's subtraction**. The level-vote ordering introduced in the
+previous session was itself the bug for tagged streams; it is replaced
+by the offline tag rule, and levels remain evidence only for unlabelled
+periods. The calibration was fitted under the tag rule — it belongs to
+the calibration.
+
+**And the calibration's range, not just the code, was working against
+the run.** Reading what the correctly-ordered scenes actually triangulate
+to (a scratch calibration with the range gate widened for measurement,
+not promoted): the wall sat at **~158-165 mm** — below the calibration's
+180 mm floor, which is why every finite sample counted `out-of-range`.
+The sixth window (last taken) sits inside the fan fit's asymptote:
+every sample behind-asymptote in any ordering, with both buffers
+bright — target too close to decode at all, a real physical limit of
+this model, not a pairing fault.
+
+**Verified end-to-end from the logged frames:** new rule simulated over
+all six recordings - lines tracer: five coherent (one line-7 refusal,
+one too-close window); curves tracer (what live runs): refusal families
+match the live log line for line. `tools`/GUI suites: GUI 312 OK (15
+skipped), pairing tests rewritten to pin the tag rule, including the
+measured case where levels shout 11/16 against it.
+
+**For the next run, on evidence:** target **200-300 mm** (m4 replay: the
+pipeline yields >1500 points/frame there), not held closer than ~180 mm.
+Refusals naming line-7 and beyond are the missing identities - the
+honest-distance walk remains the unlock, and it must also state the
+below-180 mm behaviour in the calibration's own range.
+
 ## 2026-12-05 (latest) — the debug log's first run indicts the calibration's range, and convicts the logger itself
 
 **Run.** The operator ran live reconstruction for 30-40 s on the bench
