@@ -702,6 +702,12 @@ pub struct FanAnswer {
 /// differ only in phase; in one scene pose that phase gap is ~12 px and
 /// they are two grids, in another it closes and they are one grid whose
 /// halves alternate - the phase histogram sees both without being told).
+/// Relabelled 2026-12-05 on the vendor manual plus the disparity-field
+/// fit (progress.md): pairs of grids are the two IR cameras' views of ONE
+/// DOE fan - each camera has its own distance and angle to the target,
+/// hence slightly different pitches, and the phase gap is stereo disparity
+/// folded mod pitch. The folding and voting are unchanged; only what the
+/// groups are called.
 ///
 /// Each line votes for the phase nearest it, not for every phase it is
 /// within tolerance of: the two BENCH-03 grids are only ~7 px apart in
@@ -1089,7 +1095,10 @@ pub fn summarize(
     // fan that is the mean over observations, as it has always been.
     // With alternating fans the mean over ALL observations is a
     // twelve-line pattern no frame ever showed, so the trace follows
-    // the mean of the dominant fan only.
+    // the mean of the dominant fan only. (Since 2026-12-05: "alternating
+    // fans" is the two IR cameras alternating frames, each showing its
+    // own view of one DOE fan; averaging across them would average two
+    // viewpoints of one pattern - still exactly as wrong.)
     let phase_patterns: Vec<Gray> = if selecting {
         keep.iter().map(|&index| patterns[index].clone()).collect()
     } else {

@@ -147,6 +147,14 @@ LINE_MATCH_ROWS = 6
 # means over both phases fake a twelve-line pattern no frame ever showed).
 # Selection therefore fits the grid per observation and groups observations by
 # which fan they show, instead of summarising across phases.
+# Relabelled 2026-12-05 on the vendor manual plus the disparity-field fit
+# (progress.md): the two "fans" are the two 3D (IR) cameras' views of ONE DOE
+# fan - each camera sits at its own distance and angle to the target, hence
+# the slightly different pitches, and the phase gap between the grids is the
+# stereo disparity folded mod pitch. Nothing about the maths changes; the
+# grids already were per-camera. What must not be assumed: which camera a
+# frame came from is safe to read from the slot tag only at short range
+# (tag-content coupling measured 16/0 at 150, 14/2 at 200, 12/4 at 400 mm).
 # How many lines must sit on a candidate grid for it to be a fan at all.
 FAN_MIN_LINES = 4
 # Residual, in pixels, for a center to count as sitting on the grid.
@@ -1804,7 +1812,10 @@ def classify_phases(measured):
     (BENCH-03: the two fans share a pitch to 0.3 px and differ only in
     phase; in one scene pose that phase gap is ~12 px and they are two
     grids, in another it closes and they are one grid whose halves
-    alternate - the phase histogram sees both without being told).
+    alternate - the phase histogram sees both without being told). As of
+    2026-12-05 the pairs of grids are read as the two IR cameras' views of
+    one DOE fan (see the note by FAN_MIN_LINES); the folding and voting are
+    unchanged, only what the groups are called.
 
     An observation belongs to the phase most of its lines vote for. The
     dominant group is the one with most observations, ties broken by total
