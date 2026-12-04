@@ -1141,6 +1141,7 @@ mod tests {
                             peak: 60.0,
                             arc: 10.0,
                             id: 0,
+                            breaks: Vec::new(),
                         },
                     )),
                     crate::pika_summary::Repeat { observations: 3, spread: 0.0, std: 0.0 },

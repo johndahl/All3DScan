@@ -4890,3 +4890,84 @@ tolerances), GUI 298 OK (15 skipped).
 
 **Prototype.** `scratchpad/ridge_scale.py` is the A/B harness the
 ladder was designed against (its numbers seeded the constants above).
+
+## 2026-12-05 (later) — Step 9 lands: tangent-stepped following with a breakpoint policy
+
+**What changed** (`engine_rust/src/pika_tracer.rs` record,
+`tools/pika_scene.py` mirror, same-order semantics):
+
+- **Gap tolerance**: `FOLLOW_MAX_GAP` 3 → 12 steps. Stated in line
+  widths, not frames: 12 steps of 2 px is ~24 px along the line,
+  about eight widths of a 3 px line. Speckle gaps get jumped;
+  silhouette occlusions (tens of px — ball, some BENCH-03 cells)
+  stay BEYOND the tolerance BY DESIGN: extrapolating that far wanders
+  onto neighbouring structure, so those breaks must be closed by
+  identity (step 10), not by blind following.
+- **Gate widening during extrapolation**: while the follower is
+  running on prediction, the across-search widens one pixel per two
+  missed steps, to at most +4. Constant gates refused re-acquisition
+  because prediction uncertainty grows with extrapolation distance.
+- **`min_length` in line widths**: the default floor is now
+  `max(8 × median line width, 8 px)` instead of a quarter of the
+  frame's along-extent. The old rule deleted every ball arc (100–180
+  px) while admitting 240 px of noise on a big frame (measured
+  2026-12-04, BENCH-07 correction). An explicit `min_length` argument
+  still pins an absolute bound.
+- **Breakpoints**: every curve track carries `breaks` —
+  `[row_a, col_a, row_b, col_b]` pairs marking where consecutive
+  along-curve samples are farther apart than one legitimate follow
+  step (`FOLLOW_STEP + FOLLOW_SEARCH`). A normal step can move at
+  most that far, so anything wider brackets a stretch that was
+  extrapolated, never measured. Read off the SAMPLE spacing, not a
+  per-point flag: curve merging reorders and joins points, and a flag
+  mislabels across joins (measured during development — a flag-based
+  first attempt put a break at the wrong end of the gap). The
+  follower emits NOTHING between the two ends of a break: the
+  prediction advances, but no point appears until the follower lands
+  on light again.
+
+**Replay outcomes on the existing fixtures** (all Python reference;
+engine agrees to parity tolerances):
+
+- Ball (`captures/step5-ball/`): 9 → 11 tracks. The two ball arcs
+  (ids 1,3: 315/331 px, width 5, peaks 43–44) unchanged; wall tracks
+  still END at the ball silhouette (the silhouette gap is beyond the
+  policy — those get closed by step 10's identity, not by the
+  follower); and short wall segments (134–195 px, left of the ball)
+  that the 240 px rule deleted now survive with honest peaks 16–23.
+- m4 wall (`captures/m4/flat-*`): 3210 points at 200 mm (step 8:
+  3206), 250 mm 3110, 300 mm 2824; all seven identities, ~450 points
+  each, positions unchanged within parity.
+- BENCH-03 cell E: the line at column ~610 that step 8 replayed as
+  three split tracks is now ONE track (rows 1–952) — the mid-frame
+  occlusion jumps are inside the widened tolerance and get jumped,
+  recorded as 93 small breaks (the follower lost and re-found the
+  line repeatedly in that dim cell; each jump is 1–2 steps of
+  extrapolation, honestly recorded). The fully occluded lines still
+  refuse to bridge.
+
+**Tests.** Rust: `follow_crosses_an_occlusion_break_and_records_it`
+(one track, one recorded break spanning the gap, no point inside it,
+both sides present) and `segment_minimum_length_is_measured_in_line_widths`
+(same short run: kept narrow, dropped wide). Python↔Rust parity:
+`test_an_occlusion_break_is_one_track_with_one_break_both_ways` —
+both implementations report the break at the same place within
+0.5 px. Parity comparator: `breaks` tiered at the 0.5 px tracer
+tolerance (its floats are tracer-produced sample positions, not
+phase-boundary state; the tiering is a loosening for that key only).
+
+**Suites** (after `maturin develop --release`): Rust 191 passed
+(3 ignored) + integration 6, Python tools 435 OK (2 skipped), GUI 298
+OK (15 skipped).
+
+**Known limits, stated.** (a) `breaks` counts re-acquisitions after
+even 1–2 missed steps (cell E: 93 on one line) — the number is a
+speckle-quality signal as much as an occlusion signal; the
+downstream consumer must care about WHERE breaks are, not HOW MANY.
+(b) arc length inflates with centroid jitter on very wide soft
+ridges (measured: a 28 px sigma-4 blob reports arc ~65), so the
+8-width rule is lenient toward wide blobs — the width itself is the
+honest discriminator if that ever matters. (c) Breaks are computed
+from samples sorted by (row, col); for a curve that turns back on
+itself (hook), consecutive sorted samples can sit at the turn —
+distance stays small there, no false break observed in the fixtures.

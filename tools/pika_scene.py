@@ -338,8 +338,16 @@ RIDGE_MIN_CHAIN = 6
 # because the direction is re-aimed at every detected point.
 FOLLOW_STEP = 2.0
 FOLLOW_SEARCH = 4
-# Consecutive steps with no ridge found before the line is given up as ended.
-FOLLOW_MAX_GAP = 3
+# Consecutive steps with no ridge found before the line is given up as
+# ended. Step 9 policy (2026-12-05, mirrors the Rust record): the
+# tolerated break is stated in line widths, not frames - 12 steps of
+# 2 px is ~24 px along the line, about eight widths of a 3 px line.
+# Speckle gaps are jumped; silhouette occlusions (tens of px) stay
+# beyond it BY DESIGN - those breaks must be closed by IDENTITY
+# (step 10), not by blind extrapolation. During a gap the gate widens
+# one pixel per two missed steps to at most +4: prediction
+# uncertainty grows with the extrapolation distance.
+FOLLOW_MAX_GAP = 12
 # A seed must be at least this strong to start a follow, so speckle flecks do
 # not each spawn a wandering curve. Stated in ridge strength at RIDGE_SIGMA
 # (the detector reports scale-normalized strength converted back to those
@@ -1529,8 +1537,13 @@ def follow_curves(work, min_signal=DEFAULT_MIN_SIGNAL, sigma=RIDGE_SIGMA,
             guard += 1
             ahead_row = row + dir_row * step
             ahead_col = col + dir_col * step
+            # During extrapolation the gate widens with the
+            # prediction's accumulated uncertainty (step 9); while
+            # tracking, it stays at its stated half-width.
+            widen = min(4, misses // 2)
             found = _ridge_across(work, ahead_row, ahead_col,
-                                  -dir_col, dir_row, search, min_signal)
+                                  -dir_col, dir_row, search + widen,
+                                  min_signal)
             if found is None:
                 misses += 1
                 row, col = ahead_row, ahead_col
@@ -1648,11 +1661,14 @@ def trace_curves(values, min_signal=DEFAULT_MIN_SIGNAL, axis=None,
     one interrupted by speckle, survive - both are where the band tracer loses
     lines on a curved object.
 
-    A curve is kept when its arc length reaches `min_length` (a quarter of the
-    frame's along-extent by default) - arc length, not the span along the frame,
-    because a curve that runs across the frame has little of the latter and is
-    still a line. `rows` are the followed points ordered along the curve, which
-    is the (along, across) sample list a triangulation consumes.
+    A curve is kept when its arc length reaches `min_length` - by
+    default eight of the curve's own median line widths with an 8 px
+    floor (step 9; an explicit `min_length` pins an absolute bound
+    instead) - arc length, not the span along the frame, because a
+    curve that runs across the frame has little of the latter and is
+    still a line. `rows` are the followed points ordered along the
+    curve, which is the (along, across) sample list a triangulation
+    consumes.
 
     `sigma` smooths before ridge detection and `follow_step` / `follow_search` /
     `follow_gap` / `seed_strength` tune the following. On clean synthetic curves
@@ -1673,8 +1689,6 @@ def trace_curves(values, min_signal=DEFAULT_MIN_SIGNAL, axis=None,
                            seeds=points, step=follow_step,
                            search=follow_search, max_gap=follow_gap,
                            seed_strength=seed_strength)
-    if min_length is None:
-        min_length = max(8.0, 0.25 * extent)
 
     tracks = []
     for curve in curves:
@@ -1682,10 +1696,34 @@ def trace_curves(values, min_signal=DEFAULT_MIN_SIGNAL, axis=None,
         for first, second in zip(curve, curve[1:]):
             arc += math.hypot(second['row'] - first['row'],
                               second['col'] - first['col'])
-        if arc < min_length:
+        width = float(np.median([_normal_width(work, point, min_signal)
+                                 for point in curve]))
+        # Step 9: a segment's minimum length is stated in ITS OWN line
+        # widths (>= 8) - "how long a run supports an honest centre"
+        # scales with the line, not the frame, and 8 px absolute keeps
+        # single-seed speckle out. The old quarter-of-the-frame rule
+        # deleted every ball arc (progress.md, 2026-12-04) while
+        # admitting 240 px of noise on a big frame. The width is
+        # computed before this filter because the filter uses it, and
+        # the Rust record (pika_tracer.rs) keeps the same order.
+        floor_length = max(8.0 * width, 8.0) if min_length is None else min_length
+        if arc < floor_length:
             continue
         samples = sorted((float(point['row']), float(point['col']))
                          for point in curve)
+        # Breakpoints (step 9 policy, record: pika_tracer.rs): a
+        # normal follow step can move at most `FOLLOW_STEP +
+        # FOLLOW_SEARCH` - the ahead position plus the across-search
+        # half-width - so consecutive samples further apart than that
+        # bracket a stretch nothing was measured on: the follower lost
+        # the line, extrapolated, and re-found it. Both ends are on
+        # the track; nothing between them was measured. Reading them
+        # off the SAMPLE spacing (not a point flag) survives curve
+        # merging, which reorders and joins points.
+        reach_bound = FOLLOW_STEP + FOLLOW_SEARCH + 0.01
+        breaks = [[a[0], a[1], b[0], b[1]]
+                  for a, b in zip(samples, samples[1:])
+                  if math.hypot(b[0] - a[0], b[1] - a[1]) > reach_bound]
         alongs = [sample[0] for sample in samples]
         acrosses = [sample[1] for sample in samples]
         mid_along = (min(alongs) + max(alongs)) / 2.0
@@ -1697,8 +1735,7 @@ def trace_curves(values, min_signal=DEFAULT_MIN_SIGNAL, axis=None,
             'rows': samples,
             'row_step': max(1, int(row_step)),
             'span': arc / float(extent),
-            'width': float(np.median([_normal_width(work, point, min_signal)
-                                      for point in curve])),
+            'width': width,
             'mid': _interpolate(samples, mid_along),
             'mid_along': mid_along,
             'drift': float(max(acrosses) - min(acrosses)),
@@ -1709,6 +1746,7 @@ def trace_curves(values, min_signal=DEFAULT_MIN_SIGNAL, axis=None,
             'ambiguous': 0,
             'clipped': 0,
             'arc': arc,
+            'breaks': breaks,
         })
     tracks.sort(key=lambda track: track['mid'])
     for number, track in enumerate(tracks):

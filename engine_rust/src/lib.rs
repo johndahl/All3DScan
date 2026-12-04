@@ -1201,6 +1201,8 @@ mod all3dscan_engine {
             dict.set_item("clipped", 0)?;
             dict.set_item("arc", track.arc)?;
             dict.set_item("id", track.id)?;
+            let breaks: Vec<[f64; 4]> = track.breaks.clone();
+            dict.set_item("breaks", PyList::new(py, breaks)?)?;
             out.append(dict)?;
         }
         Ok((out, axis))
@@ -1658,6 +1660,8 @@ mod all3dscan_engine {
                     entry.set_item("clipped", 0)?;
                     entry.set_item("arc", curve.arc)?;
                     entry.set_item("id", curve.id)?;
+                    let breaks: Vec<[f64; 4]> = curve.breaks.clone();
+                    entry.set_item("breaks", PyList::new(py, breaks)?)?;
                 }
             }
             let repeat_dict = PyDict::new(py);

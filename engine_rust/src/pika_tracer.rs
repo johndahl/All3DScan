@@ -65,7 +65,17 @@ pub const FOLLOW_STEP: f64 = 2.0;
 /// Half-width, in pixels, of the across-the-line search at each step.
 pub const FOLLOW_SEARCH: isize = 4;
 /// Consecutive steps with no ridge found before the line is given up.
-pub const FOLLOW_MAX_GAP: usize = 3;
+/// Step 9 policy (2026-12-05): the tolerated break is stated in line
+/// widths, not frames - 12 steps of 2 px is ~24 px along the line,
+/// roughly eight widths of a 3 px line. Speckle gaps are jumped;
+/// silhouette occlusions (tens of px, ball and BENCH-03 cells) stay
+/// beyond it BY DESIGN - extrapolating that far wanders onto
+/// neighbouring structure, so those breaks must be closed by IDENTITY
+/// (step 10), not by blind following. The gate widens during a gap by
+/// one pixel per two missed steps to at most +4: prediction
+/// uncertainty grows with the extrapolation distance, and the widened
+/// gate is what a constant one refused.
+pub const FOLLOW_MAX_GAP: usize = 12;
 /// A seed must be at least this strong to start a follow, in ridge
 /// strength at RIDGE_SIGMA (the detector reports scale-normalized
 /// strength converted back to those units, so the floor means the same
@@ -147,6 +157,13 @@ pub struct CurveTrack {
     pub peak: f64,
     pub arc: f64,
     pub id: usize,
+    /// Breakpoints inside this track: each entry is
+    /// [row_a, col_a, row_b, col_b], two consecutive along-curve
+    /// samples with MORE than a step-plus-search gap between them -
+    /// the follower lost the line there, extrapolated, and re-found
+    /// it (or the pieces were joined). Nothing between the two was
+    /// measured. Empty when the follow never lost the line.
+    pub breaks: Vec<[f64; 4]>,
 }
 
 /// A 1-D Gaussian and its first and second derivatives, area-normalized.
@@ -981,7 +998,11 @@ pub fn follow_curves(
             guard += 1;
             let ahead_row = row + dir_row * step;
             let ahead_col = col + dir_col * step;
-            let found = ridge_across(work, ahead_row, ahead_col, -dir_col, dir_row, search, min_signal);
+            // During extrapolation the gate widens with the
+            // prediction's accumulated uncertainty (step 9); while
+            // tracking, it stays at its stated half-width.
+            let widen = (misses / 2).min(4) as isize;
+            let found = ridge_across(work, ahead_row, ahead_col, -dir_col, dir_row, search + widen, min_signal);
             match found {
                 None => {
                     misses += 1;
@@ -1129,7 +1150,8 @@ pub fn line_axis(pattern: &Gray, min_signal: f64, margin: f64) -> String {
 
 /// The ridge-and-follow counterpart of the band tracer, returning tracks
 /// in `trace_lines`' form: a curve is kept when its arc length reaches
-/// `min_length` (a quarter of the frame's along-extent by default), and
+/// `min_length` (default: eight of the curve's own median line
+/// widths, floor 8 px - see the step 9 note in the body), and
 /// `points` are the followed samples ordered along the curve - the
 /// (along, across) sample list a triangulation consumes.
 ///
@@ -1140,6 +1162,7 @@ pub fn trace_curves(
     axis: Option<&str>,
     min_length: Option<f64>,
 ) -> (Vec<CurveTrack>, String) {
+    let min_length_param = min_length;
     let axis = axis
         .map(|a| a.to_string())
         .unwrap_or_else(|| line_axis(values, min_signal, 1.5));
@@ -1161,7 +1184,8 @@ pub fn trace_curves(
         FOLLOW_MAX_GAP,
         FOLLOW_SEED_STRENGTH,
     );
-    let min_length = min_length.unwrap_or_else(|| 8.0f64.max(0.25 * extent as f64));
+    let min_length = min_length.unwrap_or(0.0);
+    let use_width_rule = min_length_param.is_none();
 
     let mut tracks: Vec<CurveTrack> = Vec::new();
     for curve in curves {
@@ -1170,7 +1194,24 @@ pub fn trace_curves(
             .zip(curve.iter().skip(1))
             .map(|(a, b)| ((b.row - a.row).powi(2) + (b.col - a.col).powi(2)).sqrt())
             .sum();
-        if arc < min_length {
+        let width = median(
+            curve
+                .iter()
+                .map(|point| normal_width(&work, point, min_signal))
+                .collect(),
+        );
+        // Step 9: a segment's minimum length is stated in ITS OWN line
+        // widths (>= 8), because "how long a run supports an honest
+        // centre" scales with the line, not the frame; 8 px absolute
+        // keeps single-seed speckle out. The old quarter-of-the-frame
+        // rule deleted every ball arc (progress.md, 2026-12-04) while
+        // admitting 240 px of noise on a big frame.
+        let floor_length = if use_width_rule {
+            (8.0 * width).max(8.0)
+        } else {
+            min_length
+        };
+        if arc < floor_length {
             continue;
         }
         let mut samples: Vec<(f64, f64)> = curve.iter().map(|p| (p.row, p.col)).collect();
@@ -1186,12 +1227,18 @@ pub fn trace_curves(
             .iter()
             .map(|(along, across)| sample(&work, *along, *across))
             .fold(f64::NEG_INFINITY, f64::max);
-        let width = median(
-            curve
-                .iter()
-                .map(|point| normal_width(&work, point, min_signal))
-                .collect(),
-        );
+        // Breakpoints, read off the SAMPLE spacing rather than a flag
+        // on the points: a normal follow step can move at most
+        // `step + search` (the ahead position plus the across search
+        // half-width), so consecutive samples further apart than that
+        // bound bracket a stretch nothing was measured on. This
+        // survives curve merging, which reorders and joins points.
+        let reach_bound = FOLLOW_STEP + FOLLOW_SEARCH as f64 + 0.01;
+        let breaks: Vec<[f64; 4]> = samples
+            .windows(2)
+            .filter(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt() > reach_bound)
+            .map(|w| [w[0].0, w[0].1, w[1].0, w[1].1])
+            .collect();
         let (slope, residual) = straightness(&samples);
         let across_min = acrosses.iter().fold(f64::INFINITY, |a, &b| a.min(b));
         let across_max = acrosses.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
@@ -1208,6 +1255,7 @@ pub fn trace_curves(
             peak: if peak == f64::NEG_INFINITY { 0.0 } else { peak },
             arc,
             id: 0,
+            breaks,
         });
     }
     tracks.sort_by(|a, b| a.mid.total_cmp(&b.mid));
@@ -1274,6 +1322,76 @@ mod tests {
                 points.iter().map(|p| (p.col - (40.0 + slope * p.row)).abs()).sum::<f64>()
                     / points.len() as f64;
             assert!(error < 0.5, "slope {slope}: mean error {error}");
+        }
+    }
+
+    /// Step 9: a silhouette-sized break (12 rows, beyond the old
+    /// three-step tolerance but inside the width-scaled one) is CROSSED
+    /// by extrapolation, recorded as a break, and NOTHING is emitted
+    /// inside the gap. The two sides must come back as one track -
+    /// one identity - not two.
+    #[test]
+    fn follow_crosses_an_occlusion_break_and_records_it() {
+        let (height, width) = (60usize, 80usize);
+        let mut values = vec![0.0; height * width];
+        for row in 0..height {
+            if row >= 28 && row <= 39 {
+                continue; // the occlusion: 12 rows of nothing
+            }
+            for column in 36..45 {
+                values[row * width + column] +=
+                    40.0 * (-0.5 * ((column as f64 - 40.0) / 1.6).powi(2)).exp();
+            }
+        }
+        let (tracks, _axis) =
+            trace_curves(&Gray::new(height, width, values), 1.0, Some("vertical"), None);
+        assert_eq!(tracks.len(), 1, "{} tracks, expected one across the break",
+                   tracks.len());
+        let track = &tracks[0];
+        eprintln!("points: {:?}", track.points);
+        eprintln!("breaks: {:?}", track.breaks);
+        assert_eq!(track.breaks.len(), 1, "breaks: {:?}", track.breaks);
+        let [row_a, _ca, row_b, _cb] = track.breaks[0];
+        assert!(row_a < 28.0 && row_b > 39.0,
+                "break {:?} should span the occlusion", track.breaks[0]);
+        // No measured point sits inside the gap.
+        assert!(track.points.iter()
+              .all(|&(r, _)| r < 28.0 || r > 39.0));
+        // Both sides are on the track.
+        assert!(track.points.iter().any(|&(r, _)| r < 10.0));
+        assert!(track.points.iter().any(|&(r, _)| r > 50.0));
+    }
+
+    /// Step 9: a segment's survival is stated in its own line widths.
+    /// The same 40 px run survives as a narrow line and is dropped as
+    /// a wide soft smear - a wide blob at that length does not support
+    /// an honest centre, a narrow line does.
+    #[test]
+    fn segment_minimum_length_is_measured_in_line_widths() {
+        for (sigma, keep_expected) in [(1.0, true), (4.0, false)] {
+            let (height, width) = (60usize, 80usize);
+            let mut values = vec![0.0; height * width];
+            // The narrow line runs long enough to clear its (small)
+            // width floor; the wide blob is short against its (large)
+            // one. Same pixels, different honest reach.
+            let row_end = if keep_expected { 40 } else { 24 };
+            for row in 10..row_end {
+                for column in 30..51 {
+                    values[row * width + column] +=
+                        60.0 * (-0.5 * ((column as f64 - 40.0) / sigma).powi(2)).exp();
+                }
+            }
+            let (tracks, _axis) = trace_curves(
+                &Gray::new(height, width, values), 1.0, Some("vertical"), None);
+            if keep_expected {
+                assert_eq!(tracks.len(), 1, "sigma {} dropped", sigma);
+                assert!(tracks[0].width < 4.0);
+                assert!(tracks[0].arc >= 8.0 * tracks[0].width - 0.01);
+                assert!(tracks[0].breaks.is_empty());
+            } else {
+                assert!(tracks.is_empty(), "sigma {} kept at arc {:.1}, width {:.1}",
+                        sigma, tracks[0].arc, tracks[0].width);
+            }
         }
     }
 

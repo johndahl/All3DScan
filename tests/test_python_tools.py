@@ -8678,6 +8678,32 @@ class CurveTracerRustParityTests(unittest.TestCase):
             for key in ("slope", "residual", "peak", "width"):
                 self.assertLess(abs(rust[key] - py[key]), 0.2, key)
 
+    def test_an_occlusion_break_is_one_track_with_one_break_both_ways(self):
+        image = np.zeros((60, 80))
+        for row in range(60):
+            if 28 <= row <= 39:
+                continue                      # the occlusion
+            for column in range(36, 45):
+                image[row, column] += 40.0 * np.exp(
+                    -0.5 * ((column - 40.0) / 1.6) ** 2)
+        py_tracks, _py_axis = self.scene.trace_curves(image, min_signal=1.0,
+                                                      axis="vertical")
+        rust_tracks, _rust_axis = self.engine.pika_trace_curves(
+            image, min_signal=1.0, axis="vertical")
+        self.assertEqual(len(py_tracks), 1)
+        self.assertEqual(len(rust_tracks), 1)
+        for track in (py_tracks[0], rust_tracks[0]):
+            self.assertEqual(len(track["breaks"]), 1)
+            row_a, _ca, row_b, _cb = track["breaks"][0]
+            self.assertLess(row_a, 28.0)
+            self.assertGreater(row_b, 39.0)
+            self.assertTrue(all(r < 28.0 or r > 39.0
+                                for r, _c in track["points"]))
+        # The break lands at the same place in both implementations.
+        for a, b in zip(py_tracks[0]["breaks"], rust_tracks[0]["breaks"]):
+            for x, y in zip(a, b):
+                self.assertLess(abs(x - y), 0.5)
+
     def test_the_axis_decision_agrees_when_nobody_passes_one(self):
         # Seven lines running top to bottom: both implementations must call
         # the pattern vertical on their own, or a live caller gets one axis
@@ -9036,7 +9062,7 @@ class SummarizeRustParityTests(unittest.TestCase):
     #: in - because the engine's tracer hot path is f32 on purpose
     #: (ridge 41 ms to 24 ms) and f32 cannot follow the prototype's f64
     #: to a nanometre. Measured drift on this capture: ~1e-5 px.
-    TRACER_KEYS = ("along", "mid", "mid_along", "drift")
+    TRACER_KEYS = ("along", "mid", "mid_along", "drift", "breaks")
     TRACER_PX = 0.5
     # Slope is px per px: the f32 drift rides along scaled by the line's
     # own extent, and 1e-6 px/px is still far under anything a scene
@@ -9112,7 +9138,8 @@ class SummarizeRustParityTests(unittest.TestCase):
             delta = self.TRACER_PX
         elif leaf in self.SLOPE_KEYS:
             delta = self.SLOPE_PER_PX
-        elif "['points']" in path or "['rows']" in path:
+        elif ("['points']" in path or "['rows']" in path
+              or "['breaks']" in path):
             delta = self.TRACER_PX
         else:
             delta = self.ABS
@@ -9218,7 +9245,7 @@ class ReconstructRustParityTests(unittest.TestCase):
     # triangulates to a few millionths of a millimetre here; 1e-4 mm is
     # the same reading stated in millimetres, and still four orders
     # under anything the bench could resolve.
-    TRACER_KEYS = ("along", "mid", "mid_along", "row", "column")
+    TRACER_KEYS = ("along", "mid", "mid_along", "row", "column", "breaks")
     TRACER_PX = 0.5
     TRIANGULATED_KEYS = ("across", "x_mm", "y_mm", "z_mm", "depth_mm",
                          "distance_error_mm")

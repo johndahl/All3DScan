@@ -279,7 +279,35 @@ is the first work item of the step.
    cells A-F keep their fan/ghost behaviour (the ghost rejection lives
    downstream and must not move).
 9. **Step 5 prereq B — following curves: tangent stepping and a
-   breakpoint policy** - with seeds present, two further limits bite
+   breakpoint policy** — **DONE 2026-12-05** (Rust record + Python
+   mirror + parity; numbers in `progress.md` same date). Implemented:
+   `FOLLOW_MAX_GAP` 3 → 12 steps (~24 px along the line, about eight
+   widths of a 3 px line - speckle jumped, silhouette occlusions stay
+   beyond it BY DESIGN and are closed by step 10's identity, not by
+   blind extrapolation); the search gate widens one px per two missed
+   steps to at most +4 during extrapolation; `min_length` default is
+   now EIGHT OF THE SEGMENT'S OWN MEDIAN LINE WIDTHS (floor 8 px), not
+   a quarter of the frame; and every track carries `breaks` -
+   [row_a, col_a, row_b, col_b] pairs read off SAMPLE spacing (a
+   normal step can move at most step+search, so anything wider
+   brackets a stretch that was only extrapolated, never measured).
+   No interpolated points are ever emitted across a break - the
+   follower advances its prediction but emits nothing until it
+   re-lands on light. Replay outcomes on existing fixtures: ball scene
+   - arcs (ids 1,3: 315/331 px, width 5) unchanged, wall tracks still
+   END at the ball silhouette (gaps beyond the policy, left as step 10
+   will close them by identity), and short segments (134-195 px) that
+   the old 240 px rule deleted now survive; m4 wall - 3210 points at
+   200 mm vs 3206 at step 8, all 7 identities, positions unchanged;
+   BENCH-03 cell E - the line at column ~610 that step 8 replayed as
+   three split tracks is now ONE track (rows 1-952) with its occlusion
+   jumps recorded as breaks. Tests: two new Rust unit tests (occlusion
+   break → one track, one recorded break, nothing inside the gap;
+   short wide blob dropped and short narrow line kept by the width
+   rule), one new Python<->Rust parity test (breaks agree to 0.5 px),
+   parity comparator tiered to carry `breaks` at 0.5 px. Original text
+   follows.
+   With seeds present, two further limits bite
    (measured on the same fixture): `min_length = 0.25 x extent` deletes
    every ball arc (they run 100-180 px), and the follow window (+/-4 px
    per 2 rows) caps slope near 2 px/row, less than an arc's ends need.
