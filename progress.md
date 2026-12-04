@@ -4574,3 +4574,58 @@ Derived, with care:
 Still unassigned: which aperture (if any) the imager sits behind. The
 designed test stands: an active NIR blob (TV-remote LED) localizes it
 by cover.
+
+## 2026-12-04 (later that night): the vendor manual says TWO 3D cameras - the "one imaging path" inversion is WITHDRAWN
+
+The operator pointed to the product manual
+(https://wiki.creality.com/en/3d-scanner/pika-series/manual; read via
+curl, saved to /tmp/pika_manual.html). It is vendor documentation, so
+it is testimony - but it is the manufacturer's own component list, and
+it outranks my overnight reinterpretation. Observed from it:
+
+- Front components: **DOE Projector** (one), **3D Camera x 2**, RGB
+  Camera, 4x IR supplemental + 4x blue/white LEDs. NIR filters mount
+  on "the front 3D camera lenses" - two IR lenses on the front.
+- Two scanning modes: 7 parallel blue laser (working distance
+  160-400 mm; single capture 101x107 mm @ 160 mm) and NIR structured
+  light (140-1,000 mm, markerless). The bench range 150-400 mm sits
+  squarely in the blue-laser spec.
+
+Consequences, stated plainly:
+
+- **WITHDRAWN** (from commits 878c50c and 7faee8b, minutes old): "the
+  slot streams are one imaging path, multiplexed", "the two-imager
+  reading is dead on measurement", and the window map as an aperture
+  map (left=light B, right=light A). Their decisive "fact" - a mode
+  lighting one stream while the other sits at floor - fits the
+  manual's two-camera hardware at least as simply: two cameras with
+  partly distinct fields of view (toed-in, see below) can see a
+  diffuse beam one way and not the other, and the metadata fields of
+  probe-laser1 show comparable exposure-ish values in both streams
+  (7-52k), so the exposure-ratio escape is not even needed.
+- **Re-read with the manual, every measurement fits more simply:**
+  covering the left window blacks 3084 frames 16/16 = a hand over a
+  LENS; covering the middle kills every line, visible on the wall =
+  the projector aperture; the vendor app's two preview streams with a
+  finger in one and not the other = the two 3D cameras (operator
+  testimony, vindicated); A/B line sets with distance-dependent
+  offsets (426/287/29 px at 150/200/400 mm) = STEREO DISPARITY of one
+  DOE pattern between two toed-in cameras; the param store's
+  IR_L/IR_R intrinsics and 67.78 mm extrinsic = the 3D camera pair,
+  finally with a referent.
+- Derived, flagged as derived: the disparity trend's apparent "zero
+  near 425 mm" means toe-in. A purely parallel baseline does not fit
+  the three offsets (implied 42.7/38.3/7.7 mm); a converging pair
+  does qualitatively. Exact baseline/convergence is a calibration
+  fit, not established - the store's 67.78 mm is the best current
+  guess, unconfirmed.
+- **Two-channel triangulation is OPEN again** (the plan's "closed by
+  measurement" line is corrected below): an arc pixel has ray_L x
+  ray_R (stereo) AND ray x DOE-fan-plane (structured light), and the
+  two must agree - a built-in validity check. Detection at the ridge
+  detector remains the blocker.
+
+Process lesson, added to CLAUDE.md: check the vendor documentation
+BEFORE building hardware architecture out of inference. I inverted a
+correct model twice in one day from measurements under-determined for
+the question asked.
