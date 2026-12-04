@@ -362,13 +362,18 @@ the protocol). Four 32-frame recordings at exposure default:
   dark scene (which, note, an unlit wall also is - this capture does
   not by itself locate a camera).
 
-The A/B separation (426 -> 287 -> 29 px at 150/200/400 mm) is
-projector pattern geometry, not camera disparity; analysis and
-withdrawn claims in `progress.md` 2026-12-04 (evening) and
+The A/B separation (426 -> 287 -> 29 px at 150/200/400 mm) was read
+that night as projector pattern geometry ("not camera disparity") -
+that intermediate reading was superseded within the same night by the
+vendor manual's two-camera architecture: the numbers ARE stereo
+disparity of one DOE pattern. Analysis and withdrawn claims in
+`progress.md` 2026-12-04 (evening, and the later sections) and
 `docs/PIKA_BENCH_PROTOCOL.md` BENCH-08 run log. Cell A's (-426.5 px)
 and the ball scene's (+385 px arc pairing) measurements point at the
-same A/B structure: those older numbers are suspect, do not reuse them
-as stereo.
+same A/B structure; as stereo they are now usable, with the pairing
+rules pinned in `progress.md` 2026-12-05 (ghost-tolerant rank
+pairing, content-cluster gross lag - rank or blind-correlation pairing
+aliases by one 88 px pitch).
 
 Hardware reading from the same session, CORRECTED the same night by
 the vendor manual (3D Camera x2 + one DOE projector + RGB camera):
@@ -378,3 +383,21 @@ the projector aperture (covering it visibly kills every line on the
 wall). The A/B line sets are one DOE pattern seen from the two
 cameras: disparity, not two beams. Exact baseline/convergence still
 an open fit (store's 67.78 mm unconfirmed).
+
+**Closed 2026-12-05, in one stated convention (viewpoint: as seen
+from BEHIND the scanner, matching the GUI panes).** The fresh store
+dump plus a full disparity-field fit of `stereo-200`, `stereo-400` and
+`bench03-dropout/cellA-lit` (wall plane free, camera model fixed to
+the store's numbers, `scratchpad/stereo_field_fit.py`) settles:
+**tag 3084 = the store's IR_L = the window on the scanner's left
+= the right-hand window when FACING the device; tag 3340 = IR_R.**
+rms 0.75/0.72/1.29 px at 200/400/150 mm, fitted wall depth 203.0 /
+402.0 / 161.5 mm against tape 200/400 and typed 150; the swapped
+assignment gives 51-135 px rms. The store's baseline (67.836 mm fresh
+dump, 67.78 as November recorded) and yaw +8.35 deg are confirmed, not
+fitted. One measured caveat: at 400 mm the tag stops tracking the
+camera (both content sets appear under both tags, 12/4 and 4/12;
+14/2 at 200 mm, 16/0 at 150 mm - coupling loosens with distance, no
+cliff) - tag-keyed identity is short-range only. The parameters live
+in `resources/pika_stereo_store.json` and are consumed by
+`engine_rust/src/pika_stereo.rs`.

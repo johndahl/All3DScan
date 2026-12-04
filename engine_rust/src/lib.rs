@@ -12,6 +12,7 @@ pub mod pika_metadata;
 pub mod pika_reconstruct;
 pub mod pika_replay;
 pub mod pika_summary;
+pub mod pika_stereo;
 pub mod pika_tracer;
 pub mod compute;
 

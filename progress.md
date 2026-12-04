@@ -4719,3 +4719,109 @@ Unresolved: the tag->manual-name mapping (which tag is the manual's
 IR_L, stated facing the device) is Milestone 12 item 3 and gates the
 calibration artifacts; the panes' left/right is the behind-the-scanner
 convention and says so nowhere on screen except the tag numbers.
+
+## 2026-12-05 (later): Milestone 12 items 1, 3, 4 closed on data; the stereo model holds to sub-pixel; the engine gains a stereo calibration module
+
+**Item 1 - fresh store dump (gate passed).** The unit was back on the
+bus; `pika_param_store.py --device` read 150 pages to
+`scratchpad/paramstore-2026-12-05/` (manifest + per-page bins). The
+decode reproduces the November record within float32 rounding: IR_L
+fx 1498.555419921875 @0x04e8, IR_R cx 648.2989501953125 @0x0d6a,
+extrinsics @0x14104 t=(-67.662704, 0.242413, 4.83533), baseline
+67.836 mm (November recorded 67.78). The rotation read straight from
+the store gives yaw asin(-R[2][0]) = **+8.35 deg** - the November-night
+fit had fitted +8.2; the store carries it.
+
+**Items 3 and 4 - the full disparity field, one fit, zero free
+geometry.** `scratchpad/stereo_field_fit.py` measures per line x per
+row band sub-pixel centroid offsets between the two camera views
+(content-grouped, ghost-tolerant rank pairing, correlation lags
+seeded from the content-cluster offset), then fits ONLY the wall plane
+(z0 + two tilts per capture) against the fresh store's intrinsics +
+extrinsics used exactly as read. Observed (rms | fitted z0 - tape):
+
+| capture | tape | rms px | fitted z0 | fitted tilt |
+|---|---|---|---|---|
+| cellA-lit (BENCH-03) | 150 (typed) | 1.29 | 161.5 | +3.8/-1.2 deg |
+| bench08/stereo-200 | 200 (read) | **0.75** | **203.0** | +0.5/-0.1 deg |
+| bench08/stereo-400 | 400 (read) | **0.72** | **402.0** | +5.2/-0.5 deg |
+
+The alternative camera-to-model assignment leaves rms 135/51/5.4 px
+with absurd tilts. That decides the convention:
+
+**tag 3084 = store IR_L, tag 3340 = store IR_R.** The store names the
+cameras from the scanner's own point of view, so IR_L sits behind the
+window on the scanner's LEFT, which is the right-hand window when
+facing the device - which agrees with the November cover test
+("covering the left lens, facing the scanner, darkened 3340") and with
+the GUI's behind-view pane ordering. Item 3 closes on data already
+captured; the operator cover run stays as a one-minute formality.
+
+**Item 4 - the "model ~42 px vs measured ~9 px spread disagreement"
+is withdrawn: both numbers were my own measurement artifacts, not
+hardware.** The ~42 came from a single-median yaw fit evaluated over a
+column range the captures do not cover; the ~9 came from rank-pairing
+line lists through a ghost line, which shifts the pairing by one 88 px
+pitch. With the field measured properly, the model's own spread at
+200 mm is ~10-12 px and the measured per-band spreads are 6.3-10.9 px,
+rms 0.75 px. The extrinsic reading stands; nothing reopens.
+
+**Measured alongside, consequential: at 400 mm the slot tag stops
+tracking which camera an image came from.** Per-frame peaks in
+stereo-400 show both line sets under both tags (12/4 and 4/12) where
+the 150 mm capture is 16/0 and 200 mm is 14/2 - coupling loosens
+steadily with distance, no cliff. The tag-based camera identity is
+safe only at short range; content-based grouping (which the fit used)
+works at all three. Consequence for the GUI: pane titles keyed by tag
+can mislabel cameras at long range.
+
+Derived: the camera plane sits ~2-3 mm inside the housing face the
+tape touched (+3.0/+2.0 mm at the two honest reads; cellA's +11.5 mm
+is a typed placement, not a measurement). This corroborates the
+November best-fit z0=+2 and sharpens what the honest-distance walk
+(item 6) has to say: the ~7 mm reference ambiguity is ~2-3 mm on this
+geometry - it never was the depth scale's biggest error.
+
+Landed artifacts:
+- `resources/pika_stereo_store.json` - the store's two-camera
+  calibration as an engine-readable artifact: values as dumped,
+  pixel/extrinsic semantics, the tag-to-camera convention with its
+  evidence, the bench confirmation table, and its caveats.
+- `engine_rust/src/pika_stereo.rs` - `PikaStereo`/`PikaCamera`:
+  Brown project, fixed-point ray inversion, `project_point`, and
+  `triangulate` returning the two-ray closest meet PLUS a gap (mm)
+  as its own consistency signal. 6 unit tests: parses and carries the
+  store values; projection matches the reference model to 1e-4 px;
+  triangulation recovers points to 1e-3 mm with micron-level gaps;
+  the gap's meaning is pinned (row/off-epipolar mismatches show up -
+  10 rows ~ 1 mm; column/epipolar mismatches move depth instead and
+  keep the rays meeting - that is disparity working, not failure);
+  behind-camera meets refused; wrong-scale extrinsics refused at load.
+  Rust suite 189 passed (was 183).
+- `scratchpad/stereo_field_fit.py` (scratch; its numbers are quoted
+  in the artifact).
+
+Method ledger, same honesty as the inversions above: three "mysteries"
+in this session were my own measurement bugs, each fixed with the
+evidence visible - (a) rank-pairing line lists through a ghost line
+gave a pitch-aliased 198-vs-285 offset; (b) blind global
+cross-correlation re-aliased by one pitch on the dim 400 mm wall
+(119 vs 29) - the content-cluster offset is the principled gross lag;
+(c) rotating the right-frame ray with R instead of R^T pinned every
+ray meet near the zero-disparity plane (~455 mm) whatever the depth.
+The physics survived all three being fixed: rms under 1.3 px at three
+distances with NOTHING fitted but the wall.
+
+Honest bounds: confirmation, not proof - three captures, one rig, one
+operator, tape against a housing face whose datum is still not defined
+(item 6). Each fit had 3 free parameters against 38-49 measured
+offsets. No yaw, baseline or distortion was refit anywhere in this
+entry (unlike the November-night fit, which fitted yaw and z0). The
+store's SECOND model pair (0x2462/0x2ce4, fx 1486.8) is recorded as
+unused in the artifact; what it is for is unknown.
+
+Unresolved: per-camera intrinsics consumed by reconstruction (item 5
+- the store half is now in the engine, the use of it is not); the
+honest-distance walk (item 6); why tag-content coupling loosens at
+long range; whether it affects the live view there (GUI mislabeling
+at 400 mm not checked live); the reference face datum (item 6).

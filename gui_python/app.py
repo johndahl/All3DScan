@@ -761,8 +761,12 @@ class MainWindow(QMainWindow):
     #: The tags the device stamps on its buffers name its two 3D cameras, not
     #: two exposures: BENCH-08's steady covers blacked one stream each (the
     #: left window's lens - 3084 - and the right's - 3340, seen from behind
-    #: the scanner, the bench convention; the mapping to the manual's IR_L and
-    #: IR_R is still unrecorded, plan.md milestone 12). When a labelled
+    #: the scanner, the bench convention. The mapping to the manual's names is
+    #: recorded: tag 3084 is the store's IR_L, tag 3340 the IR_R - the store
+    #: names cameras from the scanner's own point of view, so IR_L is the
+    #: scanner's left window and the right-hand window when facing the device
+    #: (fit evidence, `resources/pika_stereo_store.json`, progress.md
+    #: 2026-12-05). When a labelled
     #: period carries exactly this pair, the panes are the two cameras: left
     #: window on top, right window below, whatever arrives in which order.
     PIKA_WINDOW_SLOTS = (3084, 3340)  # left window, right window

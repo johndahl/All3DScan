@@ -380,52 +380,84 @@ from this section):
 
 Drive-down list, dependencies at the foot:
 
-1. [ ] **Fresh param-store dump** once the unit is back on the bus (it
-   was off the bus when needed; the fit above used the November
-   decode). Read-only opcodes, no risk. Gate: decode reproduces the
-   recorded November values within rounding, so every use of the
-   store downstream rests on a current read.
+1. [x] **Fresh param-store dump** (2026-12-05, this session): the unit
+   was on the bus; `pika_param_store.py --device` read 150 pages to
+   `scratchpad/paramstore-2026-12-05/`. Decode reproduces the November
+   values within float32 rounding (IR_L fx 1498.5554, IR_R cx 648.2990,
+   baseline 67.836 mm where November recorded 67.78), so every use of
+   the store downstream rests on a current read.
 2. [x] **Preview panes named and ordered by camera, not by level**
    (this commit): with the device's tags present, the top pane is the
    left-window camera (tag 3084, behind-view convention) and the
    bottom the right (tag 3340); unlabelled periods fall back to the
    level/arrival logic unchanged. `test_app` pins it.
-3. [ ] **Cover confirmation + convention recording** (one operator
-   run): cover the RIGHT window, expect tag 3340's stream to black
-   (16/16 dark by per-frame max); record once, in one stated
-   convention, which manual name (IR_L/IR_R, as the manual faces the
-   device) attaches to which tag. The designed NIR-blob localisation
-   (TV-remote LED at a window) is the tie-breaker if conventions
-   clash again - they already did once. Gate: one row in
-   `progress.md` and `captures/README.md`, no "as seen from"
-   ambiguity.
-4. [ ] **The across-column spread disagreement** (no hardware): the
-   store model predicts ~42 px of disparity spread across columns at
-   200 mm; the captures show ~9 px. Fit the wall's pose from the
-   captures and check tilt accounts for the gap. If it does not, the
-   extrinsic reading is wrong and item 5's basis reopens. Gate:
-   residual of pose-fitted spread within measurement noise, stated.
+3. [x] **Tag-to-camera convention: established by fit, cover run
+   demoted to a formality** (2026-12-05): the disparity field of three
+   captures (150/200/400 mm, `scratchpad/stereo_field_fit.py`) was fit
+   with the fresh store's intrinsics+extrinsics and ZERO free geometry
+   - only each wall's plane free. Tag 3084 = store **IR_L**, tag 3340
+   = store **IR_R**: rms 1.29/0.75/0.72 px this way, 135/51/5.4 px the
+   other way. The store names cameras from the scanner's own point of
+   view, so IR_L sits behind the window on the scanner's left - the
+   right-hand window when facing the device - which agrees with the
+   November cover test ("covering the left lens, facing the scanner,
+   darkened 3340"). One row, one convention, recorded in
+   `resources/pika_stereo_store.json` and `engine_rust/src/pika_stereo.rs`.
+   The operator cover run (cover the RIGHT window from behind, expect
+   tag 3340 to black) remains worth one minute but no longer gates any
+   artifact - the fit decided it on data already captured.
+   **Measured alongside, and consequential: at 400 mm the slot tag
+   stops tracking which camera an image came from** (content under
+   tag 12/4 and 4/12 at 400 mm, 14/2 at 200 mm, 16/0 at 150 mm -
+   coupling loosens with distance). Tag-based camera identity is
+   safe only at short range; content-based grouping worked at all
+   three and is what the fit used.
+4. [x] **The across-column spread disagreement: CLOSED as a scratch
+   measurement artifact, not a hardware one** (2026-12-05). The "model
+   ~42 px vs measured ~9 px" pair was my own: the 42 came from a
+   single-median yaw fit evaluated over a column range the captures
+   don't cover, and an earlier ~9 px came from rank-pairing line lists
+   through a ghost line (rank-shifted by one 88 px pitch). Fitting the
+   full field - per line, per row band, ghost-tolerant pairing - the
+   same store numbers that win item 3 leave rms 0.72-1.29 px across
+   all three captures at the model-predicted spreads (~10-12 px at
+   200 mm, measured per band 6.3-10.9). The extrinsic reading stands.
 5. [ ] **Per-camera calibration in the pipeline**: reconstruction
    assumes ONE intrinsic set (cx 518, fx 1497.5 - fitted under the
    single-camera assumption) while the fan phases belong one to each
    camera. Move to per-tag intrinsics (store) plus per-camera fan
-   angles. Gate: m4 wall repeats still validate within the BENCH-02
-   tolerances per camera; parity tests updated per camera, not
-   blended.
+   angles. The store half now lives in the engine: `resources/
+   pika_stereo_store.json` + `engine_rust/src/pika_stereo.rs`
+   (`PikaStereo`: Brown project/undistort, `project_point`,
+   `triangulate` with the ray-gap validity signal; 6 unit tests pin
+   it to the reference model and to the gap behaviour). Still to do:
+   consume it per camera in reconstruction, and handle the item-3
+   finding that tags mislabel cameras at long range. Gate: m4 wall
+   repeats still validate within the BENCH-02 tolerances per camera;
+   parity tests updated per camera, not blended.
 6. [ ] **Honest-distance walk** (folds BENCH-02's tape caveat into
    BENCH-08 (c)): distances typed AS READ, per camera, several
    placements; derive each camera's housing-face-to-camera-plane z0
    (the ~7 mm reference ambiguity lives here), re-fit yaw and z0
    against measured, and only then write a per-camera
-   `depth_calibration`. Gate: z0 measured rather than scanned, rms
-   stated before the artifact exists, and the artifact names the
-   cameras by confirmed tags (item 3 first).
+   `depth_calibration`. Provisional from the item-4 fit already: the
+   camera plane sits ~2-3 mm inside the face the tape touched (fitted
+   z0 minus tape at 200/400 mm; the two reads agree with the tape to
+   3.0/2.0 mm without any fitted depth). Gate: z0 measured rather
+   than scanned, rms stated before the artifact exists, and the
+   artifact names the cameras by confirmed tags (item 3 first).
 7. [ ] **Two-channel triangulation gate** - after step 8 (ridge
    detection) yields arc seeds: triangulate arc pixels by stereo
    AND by fan-plane; agreement is the built-in validity check, with
    its tolerance fixed BEFORE the capture. The capture is the
    BENCH-07 re-run with the ball centred so arcs sit in both
-   cameras' bands.
+   cameras' bands. The stereo half of the primitive is now in the
+   engine (`pika_stereo::triangulate`): it returns the ray-gap as
+   its own consistency signal, and today's measurement pins what
+   the gap means - off-epipolar (row) mismatches show up in it
+   (10 rows ~ 1 mm, 100 rows ~ 10 mm), epipolar (column) mismatch
+   does not, it moves depth instead. That is exactly the shape a
+   two-channel agreement test needs.
 8. [ ] **Label corrections**: the fan-phase comments in `pika_scene.py`
    and `engine_rust/src/pika_summary.rs` say "pattern phase"; the
    phases are the two cameras' views. Labels only - behaviour pinned
@@ -433,9 +465,15 @@ Drive-down list, dependencies at the foot:
 9. [ ] **line-mode-3** (gate value 3) never ran: session exited 1.
    Parked unless mode semantics matter again.
 
-Dependencies: 3 before 6 (tag names before artifacts); 5 before 7
-(stereo needs per-camera K); 4 before trusting the extrinsic beyond
-the fitted points; 8 any time; 1 first chance the unit is powered.
+Dependencies: 3 before 6 (tag names before artifacts - 3 closed, the
+names are settled); 5 before 7 (stereo needs per-camera K - the store
+half of it exists, `pika_stereo.rs`, per-camera use in reconstruction
+does not); 4 closed for the fitted range, reopens only if a capture
+lands outside 150-400 mm; 8 any time.
+New consequence of item 3's measurement, for items 5 and 8: the fan
+phases belong one to each camera at 150-200 mm, but the tag-content
+decoupling at 400 mm means "which camera" must be argued from content
+(the phase itself), never from the slot tag, at long range.
 
 ## Milestone 11 — GPU compute for the Pika pipeline (Vulkan-first)
 

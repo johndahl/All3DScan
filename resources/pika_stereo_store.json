@@ -1,0 +1,55 @@
+{
+  "schema": "pika-stereo-store-1",
+  "provenance": "Read from the Pika's own parameter store, 2026-12-05, by tools/pika_param_store.py --device (150 pages). The values are the device's, not fitted by us. Cross-checked against the November decode within float32 rounding.",
+  "source": {
+    "dump": "paramstore-2026-12-05 (scratchpad; re-read with pika_param_store.py --device to regenerate)",
+    "ir_left_address": "0x04e8",
+    "ir_right_address": "0x0d6a",
+    "extrinsic_address": "0x14104",
+    "notes": "The store carries a second model pair (IR_L 0x2462 fx 1486.79, IR_R 0x2ce4 fx 1487.23) whose use is unknown; the pair here is the one that fits the bench measurements."
+  },
+  "semantics": {
+    "pixel_model": "Brown radial only, f = 1 + k1*r2 + k2*r2^2 + k3*r2^3 on the normalized coordinates; u = cx + fx*xn*f.",
+    "left_to_right": "A point P in the IR_L camera frame appears in the IR_R camera frame at rotation * P + translation, both in mm.",
+    "camera_tags": "IR_L is what the stream carries as slot tag 3084 and IR_R as 3340. Established 2026-12-05 by fitting the full disparity field of three captures (150, 200, 400 mm) with ZERO free geometry: rms 1.29/0.75/0.72 px this way, 135/51/5.4 px the other way. The store names the cameras from the scanner's own point of view: tag 3084 sits behind the window on the scanner's left, which is the right-hand window when facing the device - agreeing with the November cover test ('covering the left lens, facing the scanner, darkened 3340'). See scratchpad/stereo_field_fit.py."
+  },
+  "resolution": [1280, 960],
+  "ir_left": {
+    "fx": 1498.555419921875,
+    "fy": 1498.5506591796875,
+    "cx": 644.6588745117188,
+    "cy": 484.3614501953125,
+    "distortion": [0.09332302212715149, -0.7238500118255615, 0.8934426307678223]
+  },
+  "ir_right": {
+    "fx": 1498.9163818359375,
+    "fy": 1498.672119140625,
+    "cx": 648.2989501953125,
+    "cy": 491.4396057128906,
+    "distortion": [0.09823381900787354, -0.7506533861160278, 0.9330796599388123]
+  },
+  "left_to_right": {
+    "rotation": [
+      0.989402, -0.000831, 0.145197,
+      -0.000374, 0.999966, 0.008269,
+      -0.145199, -0.008236, 0.989368
+    ],
+    "translation": [-67.662704, 0.242413, 4.83533],
+    "baseline_mm": 67.836,
+    "yaw_about_y_deg": 8.35
+  },
+  "bench_confirmation": {
+    "date": "2026-12-05",
+    "captures": {
+      "captures/bench03-dropout/cellA-lit": {"tape_mm": 150, "rms_px": 1.29, "fitted_plane_z0_mm": 161.5, "tilt_deg": [3.8, -1.2]},
+      "captures/bench08/stereo-200": {"tape_mm": 200, "rms_px": 0.75, "fitted_plane_z0_mm": 203.0, "tilt_deg": [0.5, -0.1]},
+      "captures/bench08/stereo-400": {"tape_mm": 400, "rms_px": 0.72, "fitted_plane_z0_mm": 402.0, "tilt_deg": [5.2, -0.5]}
+    },
+    "free_parameters": "only the wall plane per capture (z0 and two tilts); intrinsics and extrinsics used exactly as stored",
+    "caveats": [
+      "Confirmation, not absolute validation: three captures, one rig, tape against the housing face.",
+      "The camera plane sits ~2-3 mm inside the face the tape touched (fitted z0 minus tape at 200/400 mm); cellA's 11.5 mm gap is a rig placement that was typed, not read (BENCH-03 hygiene).",
+      "At 400 mm the slot tag stops tracking which camera an image came from (measured 12/4 and 4/12 against 16/16 at 150-200 mm): tag-based camera identity is only safe at short range; content-based grouping works at all three distances."
+    ]
+  }
+}

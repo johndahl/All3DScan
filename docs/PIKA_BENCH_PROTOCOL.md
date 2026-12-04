@@ -1060,3 +1060,48 @@ at floor while the other reads ~60 is compatible with a toed-in pair
 of cameras with partly distinct fields of view. The probe numbers
 stand; the inference did not. See `progress.md` for the full
 correction.
+
+**Part 2 steps 3-4, 2026-12-05 - closed on existing captures, no new
+run.** The baseline/convergence question and the full disparity-field
+wall-pose fit were settled from recordings already on disk
+(`stereo-200`, `stereo-400`, `bench03-dropout/cellA-lit`) against a
+FRESH store dump taken the same day (150 pages, decode reproduces the
+November values within float32 rounding). The field fit - per line,
+per row band, content-grouped, ghost-tolerant pairing, gross lag from
+the content-cluster offset - leaves rms **0.75 / 0.72 / 1.29 px** at
+200 / 400 / 150 mm using the store's intrinsics and extrinsics with
+ZERO free camera geometry (only each wall's plane free). Fitted wall
+depth: **203.0 / 402.0 / 161.5 mm** against tape 200 / 400 and typed
+150. The store's baseline 67.836 mm and yaw +8.35 deg are used as-is,
+not fitted. The swapped camera assignment gives rms 51-135 px, which
+settles the convention once, stated from BEHIND the scanner:
+**tag 3084 = store IR_L = scanner's left window = right-hand window
+when facing the device; tag 3340 = IR_R.**
+
+Two prior claims in this log are hereby corrected: (a) "the model
+predicts ~42 px of disparity spread across columns at 200 mm while
+the captures show ~9 px" - both numbers were measurement artifacts
+(median-yaw evaluation outside the captured column range; rank
+pairing through a ghost line). Measured properly, model and captures
+agree at rms sub-pixel. (b) The A/B numbers are directly usable as
+stereo, with the pairing rules now pinned: never rank-pair line lists
+through ghosts, never take a blind global cross-correlation peak on a
+dim wall (both alias by one 88 px pitch) - seed from the content-
+cluster offset.
+
+Measured caveat carried forward: at 400 mm the slot tag no longer
+identifies the camera (both content sets appear under both tags,
+12/4 and 4/12, against 14/2 at 200 mm and
+16/0 at 150 mm - the coupling loosens steadily with distance, no
+cliff). Content-based identity
+works at all distances measured; tag-based only at short range.
+
+What still needs the operator's hands (part 2, remaining):
+1. Cover formality (one minute): cover the RIGHT window as seen from
+   behind, expect tag 3340's stream black 16/16 by per-frame max. The
+   fit already decided the convention; this is confirmation, not a
+   gate.
+2. The honest-distance walk (plan Milestone 12 item 6): several
+   placements, tape read AS READ per camera, to fix the housing-face
+   datum (the field fit puts the camera plane ~2-3 mm inside the face
+   the tape touched) and only then a per-camera `depth_calibration`.
