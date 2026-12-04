@@ -357,14 +357,14 @@ def predict_across(fit, distance, along):
     return fit['coefficients'][1] / float(distance) + shape_at(fit, along)
 
 
-def depth_at(fit, along, across, range_mm):
-    """The distance one traced position inverts to, or (None, reason).
+def depth_of(fit, along, across):
+    """The distance one traced position inverts to, with no range gate.
 
-    The reasons are the gaps in the output, and each is a statement about the
-    data rather than a fudge: `row-untraced` is the shape term being asked
-    outside the rows it was measured over, `at-asymptote` and
-    `behind-asymptote` are a position no laser plane could produce, and
-    `out-of-range` is a depth the calibration was never fitted near.
+    The same row-support and asymptote checks as `depth_at`, but a depth
+    the calibration was never fitted near still comes back. The
+    reconstruction keeps those as an estimate: a target 20 mm short of
+    the calibration's floor is still 20 mm short, and a gauge that
+    refuses to say so says nothing exactly when it is most needed.
     """
     if along < fit['along_min'] or along > fit['along_max']:
         return None, 'row-untraced'
@@ -374,10 +374,25 @@ def depth_at(fit, along, across, range_mm):
     depth = fit['coefficients'][1] / denominator
     if not math.isfinite(depth) or depth <= 0.0:
         return None, 'behind-asymptote'
+    return float(depth), None
+
+
+def depth_at(fit, along, across, range_mm):
+    """The distance one traced position inverts to, or (None, reason).
+
+    The reasons are the gaps in the output, and each is a statement about the
+    data rather than a fudge: `row-untraced` is the shape term being asked
+    outside the rows it was measured over, `at-asymptote` and
+    `behind-asymptote` are a position no laser plane could produce, and
+    `out-of-range` is a depth the calibration was never fitted near.
+    """
+    depth, reason = depth_of(fit, along, across)
+    if depth is None:
+        return None, reason
     low, high = range_mm
     if depth < low or depth > high:
         return None, 'out-of-range'
-    return float(depth), None
+    return depth, None
 
 
 def cross_validate(samples, orders=ROW_ORDERS):
@@ -1585,7 +1600,7 @@ def _reconstruct_single_camera(summary, calibration, distance_mm=None):
     problems = []
     if not lines:
         return {'status': 'not-fitted', 'points': [], 'rejected': [],
-                'counts': {},
+                'counts': {}, 'depth_estimates': [],
                 'problems': ['the calibration has no fitted line to put a '
                              'position through']}
     axis = summary.get('line_axis') or 'horizontal'
@@ -1641,9 +1656,9 @@ def _reconstruct_single_camera(summary, calibration, distance_mm=None):
         problems.extend(check_intrinsics(intrinsics, *size))
     if problems:
         return {'status': 'refused', 'points': [], 'rejected': [],
-                'counts': {}, 'problems': problems}
+                'counts': {}, 'problems': problems, 'depth_estimates': []}
     source = str(summary.get('recording') or summary.get('source') or '?')
-    points, rejected = [], []
+    points, rejected, depth_estimates = [], [], []
     for track, identity in assignment:
         fit = lines.get(identity)
         for along, across in track.get('rows') or []:
@@ -1654,8 +1669,14 @@ def _reconstruct_single_camera(summary, calibration, distance_mm=None):
                 rejected.append({'identity': identity, 'along': along,
                                  'across': across, 'reason': 'unknown-line'})
                 continue
-            depth, reason = depth_at(fit, along, across, limits)
-            if depth is None:
+            depth, reason = depth_of(fit, along, across)
+            if (reason is None and limits is not None
+                    and (depth < limits[0] or depth > limits[1])):
+                # Outside the fitted distances: not a point, but the
+                # depth was computed, and the gauge is owed the number.
+                depth_estimates.append(depth)
+                reason = 'out-of-range'
+            if reason is not None:
                 rejected.append({'identity': identity, 'along': along,
                                  'across': across, 'reason': reason})
                 continue
@@ -1684,21 +1705,31 @@ def _reconstruct_single_camera(summary, calibration, distance_mm=None):
     if not points and rejected:
         reasons = ', '.join('%d %s' % (n, reason)
                             for reason, n in sorted(counts.items()))
+        # The depths these refusals inverted to were computed before
+        # they were gated; the operator holding a wall under the
+        # calibration's floor is owed the number, not a shrug.
+        estimate = ''
+        if depth_estimates:
+            middle = sorted(depth_estimates)[len(depth_estimates) // 2]
+            estimate = ('; the middle of those positions inverts at '
+                        'about %.0f mm' % middle)
         if matched_by_position:
             detail = ('the traced lines were matched to the calibration by '
                       'position (%d of %d matched), so this is not a rank that '
                       'moved: every position inverted outside the supported '
                       'range, and the target is outside the %d-%d mm the '
-                      'calibration was fitted for'
-                      % (matched, len(tracks), int(limits[0]), int(limits[1])))
+                      'calibration was fitted for%s'
+                      % (matched, len(tracks), int(limits[0]), int(limits[1]),
+                         estimate))
         else:
             if rank_used:
                 detail = ('this scene traced the same ranks as the calibration '
                           '(%d lines), so the ranks name the fitted lines; every '
                           'position inverted outside the supported range, and '
                           'the target is outside the %d-%d mm the calibration '
-                          'was fitted for'
-                          % (len(tracks), int(limits[0]), int(limits[1])))
+                          'was fitted for%s'
+                          % (len(tracks), int(limits[0]), int(limits[1]),
+                             estimate))
             else:
                 detail = ('this scene traced %d laser line%s and the calibration '
                           'was fitted on %d; a line may have dropped out and '
@@ -1719,7 +1750,8 @@ def _reconstruct_single_camera(summary, calibration, distance_mm=None):
                         'at this exposure?')
     return {'status': 'reconstructed' if points else 'no-points',
             'points': points, 'rejected': rejected,
-            'counts': counts, 'problems': problems, 'matching': matching}
+            'counts': counts, 'problems': problems, 'matching': matching,
+            'depth_estimates': depth_estimates}
 
 
 

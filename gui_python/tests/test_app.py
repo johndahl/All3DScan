@@ -3448,6 +3448,31 @@ class PikaLiveReconstructionTests(WindowTestCase):
         self.assertEqual(len((session / "log.jsonl").read_text().splitlines()),
                          1)
 
+    def test_a_refusal_that_measured_a_distance_still_moves_the_gauge(self):
+        """A scene that inverts wholly outside the calibrated range has
+        no points but does have a distance. The gauge takes the
+        estimate - out of band, in the band's own colour - because a
+        blank gauge while the wall sits 20 mm under the calibration's
+        floor is a gauge that lies by silence. A refusal that inverted
+        nothing stays blank: an unmeasured estimate is not a
+        distance."""
+        window = self.open_window()
+        token = self.arm(window)
+        gauge = window.viewport.gauge
+        window._on_live_reconstructed(
+            token, {"cloud": None,
+                    "warning": "no traced position came back inside the "
+                               "calibration's supported range",
+                    "result": {"counts": {"out-of-range": 3},
+                               "depth_estimates": [158.0, 160.0, 162.0]}},
+            0.1)
+        self.assertIsNotNone(gauge.distance_mm)
+        self.assertAlmostEqual(gauge.distance_mm, 160.0, places=3)
+        window._on_live_reconstructed(
+            token, {"cloud": None, "warning": "no laser line was traced",
+                    "result": {"counts": {}, "depth_estimates": []}}, 0.1)
+        self.assertIsNone(gauge.distance_mm)
+
     def test_a_cloud_takes_down_the_warning_an_empty_result_left_up(self):
         window = self.open_window()
         token = self.arm(window)

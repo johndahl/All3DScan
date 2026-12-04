@@ -2145,7 +2145,20 @@ class MainWindow(QMainWindow):
             self._live_cloud = None
             self.viewport.clear_cloud("Nothing reconstructed")
             self.viewport.show_warning(warning)
-            self.viewport.gauge.set_distances(None)
+            # A refusal that inverted everywhere outside the calibrated
+            # range still measured a distance: the estimates are not
+            # points - the calibration promises nothing off the
+            # distances it was fitted at - but a gauge sitting blank
+            # while the scanner looks at a wall 20 mm short of its
+            # floor is the gauge lying by silence. Feed it the depths
+            # it has; the bands say in their own colour that the
+            # number sits outside them.
+            estimates = (preview.get("result") or {}).get("depth_estimates")
+            if estimates:
+                self.viewport.gauge.set_distances(
+                    np.asarray(estimates, dtype=float), None)
+            else:
+                self.viewport.gauge.set_distances(None)
             self._points.setText("Points: 0")
             self.camera_panel.show_pika_live(warning)
             return

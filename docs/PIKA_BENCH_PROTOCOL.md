@@ -1118,3 +1118,46 @@ What still needs the operator's hands (part 2, remaining):
    placements, tape read AS READ per camera, to fix the housing-face
    datum (the field fit puts the camera plane ~2-3 mm inside the face
    the tape touched) and only then a per-camera `depth_calibration`.
+
+## BENCH-09 - exposure sensitivity of the depth model (NOT RUN)
+
+**What it decides.** Whether the app may ever run the laser scene at an
+automatically-chosen exposure against a calibration fitted at a fixed
+one. On this unit every illumination gate (3, 6, 152, 153, 156, 157,
+158, 219, 221) is boolean and no luminance knob has ever been
+evidenced, so the only writable light control is IR exposure 2026
+(10..3000, step 10, default 1000). `reconstruct` today refuses a scene
+whose read-back settings differ from the calibration's, exposure
+included, so live auto-exposure and a fixed calibration fight; this
+sweep measures which one should win instead of guessing.
+
+**Driver.** `tools/pika_exposure_test.py` does not exist yet - writing
+it is the first work item of this step, per the standing rule. It
+drives `pika_state.py` (audit), `pika_capture.py --lit <preset>
+--exposure E` per cell, and `pika_depth.py` for the fit and scoring,
+and writes one results sheet in the template format.
+
+**Gate, fixed before any reading is taken.** Fit one calibration from
+the exposure-1000 captures only. Score every capture taken at another
+exposure against it (holdout-style, distances AS READ). The sweep
+passes iff every cross-exposure capture's worst error is no worse
+than the m4 holdout gate, **10 mm**. Pass: the settings gate may
+admit the exposure key and live auto-exposure is honest against
+existing calibrations (record this file and its numbers in the
+calibration's provenance). Fail: the live loop stays pinned to the
+calibration's exposure, and "auto light" means calibrate-per-exposure
+(which the tools already do).
+
+**Procedure.**
+1. Unit audit (`pika_state.py`): state clean, every emitter gate 0,
+   mode `Laser Lines Scan`, exposure at the device default 1000.
+2. Mount the flat target (the wall rig, as in BENCH-03) at N >= 3
+   taped placements spanning 150-300 mm. Type each distance AS READ,
+   never as requested (BENCH-02's rule).
+3. For each exposure E in {300, 1000, 2000} (fixed in advance, not
+   chosen from what looks good): write E, let the emitters settle,
+   capture one run per placement. `pika_capture.py` carries the
+   exposure in the illumination read-back; check it landed.
+4. Restore exposure 1000 and clear the gates. Confirm with the audit.
+5. Score as above; fill the sheet; the verdict line is one of
+   `auto-exposure-honest` or `exposure-pinned`.

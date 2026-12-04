@@ -88,6 +88,27 @@ pub fn depth_at(
     across: f64,
     range_mm: Option<(f64, f64)>,
 ) -> Result<f64, String> {
+    match depth_of(fit, along, across) {
+        Ok(depth) => {
+            if let Some((low, high)) = range_mm {
+                if depth < low || depth > high {
+                    return Err("out-of-range".to_string());
+                }
+            }
+            Ok(depth)
+        }
+        Err(reason) => Err(reason),
+    }
+}
+
+/// The distance one traced position inverts to, with no range gate:
+/// the same row-support and asymptote checks as `depth_at`, but a
+/// depth the calibration was not fitted near still comes back. The
+/// reconstruction keeps these as an estimate - a target 20 mm short
+/// of the calibration's floor is still 20 mm short, and a gauge that
+/// refuses to say so is a gauge that says nothing when it is most
+/// needed.
+pub fn depth_of(fit: &LineFit, along: f64, across: f64) -> Result<f64, String> {
     if along < fit.along_min || along > fit.along_max {
         return Err("row-untraced".to_string());
     }
@@ -98,11 +119,6 @@ pub fn depth_at(
     let depth = fit.coefficients.get(1).copied().unwrap_or(0.0) / denominator;
     if !depth.is_finite() || depth <= 0.0 {
         return Err("behind-asymptote".to_string());
-    }
-    if let Some((low, high)) = range_mm {
-        if depth < low || depth > high {
-            return Err("out-of-range".to_string());
-        }
     }
     Ok(depth)
 }
@@ -710,6 +726,14 @@ pub struct Reconstruction {
     /// between `distance_error_mm` meaning "not measured" and meaning
     /// "measured and exact".
     pub distance_given: bool,
+    /// The depths the inverter produced for samples whose only fault
+    /// was the range gate - finite, positive, in front of the camera,
+    /// just outside the fitted distances. These are not points (the
+    /// calibration makes no promise of accuracy away from where it
+    /// was fitted) but they are a distance estimate, and the operator
+    /// holding a wall at 160 mm under an 180 mm floor is owed the
+    /// number rather than a blank gauge.
+    pub depth_estimates: Vec<f64>,
     /// For a `cameras`-style calibration: which camera's half the
     /// scene was put through. None for a blended single-model
     /// calibration, and the key is absent from the report there.
@@ -832,6 +856,7 @@ pub fn reconstruct(
         problems,
         matching: None,
         distance_given: distance_mm.is_some(),
+        depth_estimates: Vec::new(),
         camera: None,
     };
     if calibration.lines.is_empty() {
@@ -845,6 +870,7 @@ pub fn reconstruct(
             ],
             matching: None,
             distance_given: distance_mm.is_some(),
+            depth_estimates: Vec::new(),
             camera: None,
         };
     }
@@ -941,6 +967,7 @@ pub fn reconstruct(
     }
     let mut points = Vec::new();
     let mut rejected = Vec::new();
+    let mut depth_estimates: Vec<f64> = Vec::new();
     for (track_index, identity) in pairs.iter() {
         let track = &tracks[*track_index];
         let fit = calibration
@@ -960,8 +987,22 @@ pub fn reconstruct(
                 });
                 continue;
             };
-            let depth = match depth_at(fit, along, across, limits) {
-                Ok(depth) => depth,
+            let depth = match depth_of(fit, along, across) {
+                Ok(depth) => {
+                    let outside = limits
+                        .is_some_and(|(low, high)| depth < low || depth > high);
+                    if outside {
+                        depth_estimates.push(depth);
+                        rejected.push(Rejection {
+                            identity: identity.clone(),
+                            along,
+                            across,
+                            reason: "out-of-range".to_string(),
+                        });
+                        continue;
+                    }
+                    depth
+                }
                 Err(reason) => {
                     rejected.push(Rejection {
                         identity: identity.clone(),
@@ -999,6 +1040,16 @@ pub fn reconstruct(
     for rejection in &rejected {
         *counts.entry(rejection.reason.clone()).or_default() += 1;
     }
+    let estimate_text = |limits: Option<(f64, f64)>| -> String {
+        if depth_estimates.is_empty() {
+            return String::new();
+        }
+        let mut sorted = depth_estimates.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let middle = sorted[sorted.len() / 2];
+        let _ = limits;
+        format!("; the middle of those positions inverts at about {middle:.0} mm")
+    };
     let matched = pairs.iter().filter(|(_index, id)| id.is_some()).count();
     let matching = Matching {
         traced: tracks.len(),
@@ -1018,10 +1069,11 @@ pub fn reconstruct(
                 "the traced lines were matched to the calibration by position \
                  ({matched} of {}) matched, so this is not a rank that moved: \
                  every position inverted outside the supported range, and the \
-                 target is outside the {}-{} mm the calibration was fitted for",
+                 target is outside the {}-{} mm the calibration was fitted for{}",
                 tracks.len(),
                 low as i64,
-                high as i64
+                high as i64,
+                estimate_text(limits)
             )
         } else if rank_used {
             let (low, high) = limits.unwrap_or((0.0, 0.0));
@@ -1029,10 +1081,11 @@ pub fn reconstruct(
                 "this scene traced the same ranks as the calibration ({} \
                  lines), so the ranks name the fitted lines; every position \
                  inverted outside the supported range, and the target is \
-                 outside the {}-{} mm the calibration was fitted for",
+                 outside the {}-{} mm the calibration was fitted for{}",
                 tracks.len(),
                 low as i64,
-                high as i64
+                high as i64,
+                estimate_text(limits)
             )
         } else {
             format!(
@@ -1065,6 +1118,7 @@ pub fn reconstruct(
         problems,
         matching: Some(matching),
         distance_given: distance_mm.is_some(),
+        depth_estimates,
         camera: None,
     }
 }
@@ -1315,6 +1369,38 @@ mod tests {
         let refused = reconstruct(&summary, &calibration, Some(250.0), Some((1280, 960)), "test", None);
         assert_eq!(refused.status, "refused");
         assert!(refused.problems[0].starts_with("this scene was taken at different"));
+    }
+
+    #[test]
+    fn out_of_range_positions_still_hand_the_gauge_a_distance() {
+        // The refusal of an out-of-range scene used to throw away the
+        // depths it had just computed. A wall held at 100 mm under a
+        // 180 mm floor is still a wall at 100 mm: the estimate is not
+        // a point (no accuracy promise off the fitted distances), but
+        // the gauge and the refusal text are both owed the number.
+        let calibration = Calibration::from_json(r#"{
+            "axis": "horizontal",
+            "lines": [{"identity": "line-0", "coefficients": [100.0, 5000.0, 0.0],
+                       "along_centre": 480.0, "along_scale": 240.0,
+                       "along_support": [0.0, 960.0]}],
+            "sources": [{"distance_mm": 200.0}, {"distance_mm": 300.0}]
+        }"#)
+        .expect("single-line calibration");
+        // Traced on line-0's grid at 100 mm (asymptote 100 + parallax
+        // 5000 / 100 = across 150), inside the line's row range and
+        // in front of the calibration's 180 mm floor.
+        let scene = camera_test_summary(150.0);
+        let result = reconstruct(&scene, &calibration, None, Some((1280, 960)),
+                                "test", None);
+        assert_eq!(result.status, "no-points");
+        assert_eq!(result.counts.get("out-of-range").copied(), Some(2));
+        assert_eq!(result.depth_estimates.len(), 2);
+        assert!(result.depth_estimates.iter()
+                .all(|d| (d - 100.0).abs() < 1e-6));
+        let text = result.problems.iter()
+            .find(|problem| problem.contains("inverts at about"))
+            .expect("the refusal names the estimated distance");
+        assert!(text.contains("100 mm"), "{text}");
     }
 
     #[test]

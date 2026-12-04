@@ -508,12 +508,43 @@ Drive-down list, dependencies at the foot:
    (10 rows ~ 1 mm, 100 rows ~ 10 mm), epipolar (column) mismatch
    does not, it moves depth instead. That is exactly the shape a
    two-channel agreement test needs.
+   Payoff of item 6 now measures itself: the refusal census of the
+   2026-12-05 live runs counted 23/55 out-of-range and 20/55
+   line-7+ refusals, and out-of-range scenes now speak their own
+   distance - the refusal names the middle of the inverted depths
+   ("inverts at about 161 mm") and the gauge marker moves from the
+   estimates with no cloud at all. The walk can be aimed by the
+   gauge.
 8. [x] **Label corrections** (commit `69cbd19`): fan-phase comments in
    `pika_scene.py` and `pika_summary.rs` relabelled "two alternating
    fans" -> "the two IR cameras' views of one DOE fan", with the
    tag-at-distance warning recorded. Labels only - parity unchanged.
 9. [ ] **line-mode-3** (gate value 3) never ran: session exited 1.
    Parked unless mode semantics matter again.
+10. [ ] **BENCH-09 - exposure sensitivity of the depth model**. Gates
+   whether live auto-exposure is ever honest. Observed on the unit:
+   every Pika illumination gate (3, 6, 152, 153, 156, 157, 158, 219,
+   221) is boolean and no luminance knob has ever been evidenced on
+   the Pika (POP 4's `laserLuminance` is a different device, and its
+   calibration-write paths are forbidden here), so the one writable
+   light control is IR exposure 2026 (10..3000, step 10, default
+   1000). What forbids switching auto-exposure on today: `reconstruct`
+   refuses a scene whose read-back settings differ from the
+   calibration's, exposure included - auto-exposure and a fixed
+   calibration fight, and which one wins is a measured quantity, not
+   a preference. Experiment (the driver script is the first work
+   item): a flat target at N >= 3 taped placements, one capture per
+   placement at each of E in {300, 1000, 2000} fixed BEFORE readings;
+   fit one calibration at the device default 1000, then score every
+   other-exposure capture against it cross-exposure. Tolerance fixed
+   in advance: cross-exposure scoring error no worse than the m4
+   holdout's own 10 mm gate. Pass -> live auto-exposure is honest
+   against existing calibrations and the settings gate can admit the
+   exposure key with this evidence recorded; fail -> the live loop
+   stays pinned to the calibration's exposure and "auto light"
+   becomes calibrate-per-exposure, which the tools already support.
+   Follows BENCH-02's tape rule: readings keyed AS READ, never as
+   requested.
 
 Dependencies: 3 before 6 (tag names before artifacts - 3 closed, the
 names are settled); 5 before 7 (stereo needs per-camera K - the store

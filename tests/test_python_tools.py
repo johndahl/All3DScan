@@ -9362,6 +9362,34 @@ class ReconstructRustParityTests(unittest.TestCase):
         self.compare(expected, got)
         return expected
 
+    def test_an_out_of_range_refusal_gives_both_sides_the_same_distance(self):
+        """Move the fitted distances away from the scene and every
+        position inverts outside the supported band. Both sides must
+        refuse identically: same counts, same problem strings, and the
+        same list of depth estimates within ABS. Those estimates drive
+        the distance gauge when there is no cloud - a gauge that
+        disagreed between languages would be indistinguishable from a
+        gauge that lied."""
+        calibration = json.loads(json.dumps(self.calibration))
+        calibration["sources"] = [{"distance_mm": 400.0},
+                                  {"distance_mm": 500.0}]
+        summary = self.python_summary("lines")
+        expected = self.depth.reconstruct(summary, calibration,
+                                          distance_mm=None)
+        self.assertEqual(expected["status"], "no-points",
+                         str(expected["problems"]))
+        self.assertGreater(expected["counts"].get("out-of-range", 0), 100)
+        self.assertTrue(expected["depth_estimates"])
+        self.assertTrue(any("inverts at about" in problem
+                            for problem in expected["problems"]),
+                        str(expected["problems"]))
+        got = self.engine.pika_reconstruct(
+            list(self.lit), list(self.ambient), calibration,
+            tracer="lines", source=str(self.CAPTURE),
+            settings_signature=self.scene._settings_signature(summary))
+        self.compare(expected, got)
+        self.assertGreater(len(got["depth_estimates"]), 100)
+
     def test_a_cameras_calibration_routes_both_sides_to_the_same_camera(self):
         """A `cameras`-style calibration must pick the SAME camera, and
         the SAME points, in both implementations. The per-camera

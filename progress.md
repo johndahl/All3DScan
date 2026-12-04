@@ -75,6 +75,69 @@ written up under "Milestone 2 acceptance" below.
 | 5 Laser depth offline | **the tool exists and has been run on real captures** — `pika_depth.py` reconstructs a distance the fit never saw and validates it, and the window previews one recorded capture. **Not qualified**: no stepped or curved target has been reconstructed, no observation has been rejected on purpose to see what happens, the lateral scale has never been measured so XYZ is provisional where depth is right, and the float-millimetre audit has not been done |
 | 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
+## 2026-12-05 (latest) — the distance gauge speaks when there is no cloud; the phone "specular" attribution is WITHDRAWN; light is not automatic and is not free
+
+**The gauge fix.** A scene that traces cleanly but sits outside the
+calibration's fitted distances used to invert every sample, throw the
+depths away at the range gate, and leave the gauge blank. That depth
+was measured - only its accuracy promise lapses off the fitted
+distances - so the engine now keeps it: `depth_estimates` holds the
+depths of samples whose only fault was the gate, the refusal text
+names the middle of them ("the middle of those positions inverts at
+about 161 mm"), and a refused live result feeds those depths to the
+gauge, which shows them in its own band colours - a marker below the
+180 mm floor, in the floor's colour, saying "you are 20 mm short"
+without a banner being read. Pinned three ways: a Rust unit test
+(`out_of_range_positions_still_hand_the_gauge_a_distance`), a
+cross-language parity test (the estimate list and the refusal strings
+must match between the engine and the prototype - a gauge that
+disagreed between languages would be indistinguishable from a gauge
+that lied), and a GUI test (refusal moves the marker; a refusal that
+inverted nothing leaves it blank).
+
+**Withdrawn: "specular ghosts off glossy glass".** The operator says
+the phone back is matte. The observation stands - the phone window's
+difference image really did show doubled clusters 9-13 px from the
+line grid, brightness reaching 255 where the diffuse scene sat at 16
+- but the cause attribution was inference dressed as fact. Open
+candidates: the phone's rounded edge shearing a line along a slope
+into a displaced shoulder that sums up as a companion cluster, glossy
+camera lenses or a metal ring inside the matte shell, or a real
+second reflection off something else in view. Unmeasured. What is not
+in question: extra traced tracks plus an identity-incomplete
+calibration equals a refused window, and that part is the standing
+step-10/identities gap.
+
+**"Auto intensity of the laser": what the knobs actually are.**
+Observed on this unit: every Pika illumination gate (3, 6, 152, 153,
+156, 157, 158, 219, 221) is boolean - on/off. No luminance knob has
+ever been evidenced on the Pika (the POP 4 has `laserLuminance`; that
+is a different device, and its calibration-write paths are forbidden
+here). The one writable light control is **IR exposure 2026**
+(10-3000, step 10, default 1000), and the app already writes
+exposures for bench runs.
+
+Why auto-exposure cannot simply be switched on: the calibration
+records the device settings it was fitted at, and `reconstruct`
+refuses any scene whose read-back settings differ - exposure included
+when a session wrote one. That gate exists because pooling settings is
+not a fit: m4 at one exposure and the BENCH-02 sweep at 300 are
+deliberately separate calibrations. So automatic exposure today would
+silently kill every reconstruction against a fixed calibration.
+
+**The gate that would open it is a bench experiment, not a code
+change** (written into plan.md as BENCH-09): same target, several
+placements, one per exposure across the useful range, one calibration
+fitted at a single exposure scored against scenes taken at the others.
+If depth error is exposure-insensitive within a fixed tolerance, live
+auto-exposure is honest against the existing calibration and can be
+switched on. If not, the exposure loop must be locked to the
+calibration's exposure and the auto part becomes "recalibrate per
+exposure" - which the calibration tools already support.
+
+Suites after this change: Rust 193+4+2, Python tools 437 (2 skipped),
+GUI 313 (15 skipped).
+
 ## 2026-12-05 (latest) — first live clouds on the bench unit; the phone back is the shaped-target problem again
 
 **Run three worked.** 109 logged results: 33 came back as clouds, up to
@@ -88,7 +151,11 @@ is itself the diagnosis.
 clothes.**
 
 - *Physical* (observed from the logged frames): a black glossy phone
-  back is a mirror at this wavelength. The difference image of a phone
+  back is a mirror at this wavelength. **[Attribution WITHDRAWN the
+  same day: the operator reports the back as matte. The doubled
+  clusters and the 255-where-16-sits brightness are the observation
+  and stand; the "mirror" explanation was inference, cause now
+  unknown - see the entry above.]** The difference image of a phone
   window shows the ~88 px fan grid **plus doubled lines 9-13 px apart**
   (clusters at 610/619, 697/707) - specular ghosts - with local
   brightness reaching 255 while the diffuse scene sits at 16. Diffuse

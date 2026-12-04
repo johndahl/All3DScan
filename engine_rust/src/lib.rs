@@ -1819,6 +1819,10 @@ mod all3dscan_engine {
             counts.set_item(reason, *n)?;
         }
         dict.set_item("counts", counts)?;
+        // Depths of samples whose only fault was the range gate: not
+        // points, a distance estimate - the gauge uses it when a whole
+        // scene inverts outside the calibrated range.
+        dict.set_item("depth_estimates", &reconstruction.depth_estimates)?;
         dict.set_item("problems", &reconstruction.problems)?;
         if let Some(camera) = reconstruction.camera.as_ref() {
             dict.set_item("camera", camera)?;
