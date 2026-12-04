@@ -215,6 +215,17 @@ def fit_sphere(P, diameter_mm, front_mm, tag):
         inliers = int((np.abs(dist - R) < 0.5).sum())
         if best is None or inliers > best[0]:
             best = (inliers, c, R, keep)
+    if best is None:
+        # No attractor seed could be built: the front band's pole is
+        # under-populated, so there is nothing to call a sphere. That
+        # is a reading, not a crash - usually the scene reconstructed
+        # as blend tails rather than a face.
+        print('  %s: no sphere seed could be built from %d band points '
+              '(pole patch and apex patch both under the minimum) - the '
+              'band holds no face'
+              % (tag, len(window)))
+        print('    VERDICT: no sphere cluster - sphere MISSING')
+        return False
     inliers, c, R, keep = best
     front = c[2] - R
     radius_ok = abs(R - diameter_mm / 2.0) <= max(1.5, 0.10 * diameter_mm / 2.0)
