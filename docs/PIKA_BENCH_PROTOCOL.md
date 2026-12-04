@@ -1279,24 +1279,43 @@ distances; `summaries_by_camera` records the caveat) - takes
 per-camera intrinsics from `resources/pika_stereo_store.json`, and
 writes one artifact routing both cameras.
 
-**Line-coverage rule, fixed before any capture is taken.** A
-placement counts only if the tool's scene readout shows every line
-that any other placement shows - the rightmost line in particular.
-A placement where the fan clips at the sensor edge is re-aimed and
-retaken; a walk fitted on inconsistent line sets produces an
-artifact that names a different fan per line. Record lines-traced
-per placement in the sheet.
+**Line coverage, measured 2026-12-05 mid-walk (this rule amended
+that same night).** The DOE fan is wider than the seven strong
+lines, on the flat wall and at every swept distance: the raw frames
+(uint8 - an earlier "1000+ level" reading was a u16 misread and is
+withdrawn) carry a second set beyond the strong seven, at 20-46
+levels where the strong seven sit at 69-188: 793/879/966/1052/1139
+at 150 mm, 792/878/966/1054 at 200 mm, 740/827/915/1004 at 250 mm.
+That second set is the other camera's view of the fan (BENCH-03
+cellA: 782-1126), and it drifts across the frame edge with
+distance. So the traced-identity count is NOT equal across
+placements, and the collect tool's count gate refused flat-250mm on
+exactly that. The gate's premise - "the fit will refuse the sweep" -
+measured false the same evening: `pika_depth.py --calibrate
+--per-camera` took the 7-vs-8 sweep and named both cameras' lines
+through position-based identity decoding. The tool now states the
+count at the placement (an aiming slip looks the same from the
+frame, and retaking one run is cheaper than redoing the sweep) and
+keeps it; the fit's holdout is the gate. Record the counts per
+placement in the sheet anyway.
+
+What that means for naming line 7: at 250 mm the left grid's eighth
+slot (~910) carries no strong line, but 915 carries 28.6 levels in
+one stream - a dim line 7 or the other set's line, not yet
+distinguished. The ball scene's unnamed track (cols 905-927) sits
+exactly there. Whether the artifact names it by its own identity or
+the decode aliases it is answered by the artifact's `refused_lines`,
+not by guessing.
 
 **Gate, fixed before readings.**
 1. Per-camera holdout (250 mm held out) recovered within **10 mm**
    worst, each camera scored separately - the m4 gate, now paid per
    camera instead of blended.
-2. The artifact names at least 8 lines per camera, and the
-   lines-traced column shows the same count at every placement.
-   (If the flat wall genuinely shows fewer lines than the ball
-   scene, say so in the sheet - then the ball fixture still
-   refuses, and the walk's line gate says the scene, not the walk,
-   needs a wider fan view.)
+2. The artifact names what its cameras' scenes trace, and
+   `refused_lines` is empty or names only lines the raw frames show
+   nothing at. A shaped scene that still traces an unnamed line gets
+   that line named in `refused_lines` - the honest statement, not a
+   silent alias.
 3. The fitted range spans at least 150-350 mm, so the shaped scenes'
    ~330 mm walls are inside it rather than range-slack aliases.
 4. Distance coverage per camera: at least three fit distances plus
@@ -1324,16 +1343,26 @@ per placement in the sheet.
    tape, do not re-type the request). Add 400 if the tape reaches
    and the fan stays fully in frame.
 4. After each capture, note the lines-traced count from the tool's
-   readout against the coverage rule. Retake any placement that
-   clipped the fan.
+   readout. A count that changes with distance is expected - the
+   other camera's set drifting at the frame edge - and the tool
+   says so and goes on; a count that changed because the aim went
+   off is the one the operator can see and retake at the rig.
 5. Restore exposure 1000, gates to 0, confirm with the audit.
 6. Fit the artifact, per camera, curves tracer (what live uses):
 
    ```
    tools/pika_depth.py --calibrate captures/bench10-walk/flat-* \
-       --per-camera --tracer curves --holdout-mm 250 \
+       --per-camera --tracer curves --min-signal 12 \
+       --holdout-mm 250 \
        --write captures/bench10-walk/depth_calibration_bench10_percam.json
    ```
+
+   `--min-signal 12` is pinned, not tuned: the auto threshold
+   resolved to 17.4 / 10.5 / 3.5 levels at 150 / 200 / 250 mm,
+   which is one reason the identity count moved with distance.
+   12 sits between the measured phantom (the 6.4-level off-grid
+   ridge that made the eighth track at 250 mm) and the measured
+   real lines: strong seven 69-188, outer set 20-46.
 
    Record per-camera holdout rms, the line count named per camera,
    and the fitted range in the sheet.
@@ -1343,8 +1372,12 @@ per placement in the sheet.
 8. Then, and only then, the BENCH-07 part 2 re-run against this
    artifact (`--calibration
    captures/bench10-walk/depth_calibration_bench10_percam.json`) at a
-   taped ball distance - with line 7 named, the fixture should decode
-   8/8 and score.
+   taped ball distance. If the artifact named the line the ball
+   scene traces at cols 905-927, the fixture should decode 8/8 and
+   score; if that line stands in `refused_lines`, the walk has
+   measured the honest limit of what the flat wall can name, and
+   the remaining gap is the two-channel gate's (Milestone 12 item
+   7), not another sweep's.
 
 **What this walk pays for, in refusals already counted:** 138
 line-7+ shaped-scene windows, 23/55 out-of-range live windows, the

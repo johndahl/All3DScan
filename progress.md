@@ -5603,3 +5603,53 @@ never traced more than 7 - if the walk's line gate fails, the scene
 needs a wider fan view, and line 7 stays unnamed either way); the
 walk itself; then the ball re-run at a taped distance, expected 8/8
 and scored.
+
+## 2026-12-05 (latest) — BENCH-10 mid-walk: the fan is wider than seven lines, and the sweep's count gate was stricter than the fit
+
+The walk is on the bench: 150/200 mm and their repeats captured,
+tape readings exact (0.0 mm deviation on every placement). flat-250mm
+traced 8 identities where 150/200 traced 7 and the collect tool
+refused it. What the frames actually say, measured that night:
+
+**The DOE fan is wider than the strong seven - on the flat wall, at
+every swept distance.** Raw frames (uint8; an intermediate reading
+of "1000+ level peaks" was me misreading the 8-bit stream as u16,
+withdrawn) carry a second set beyond the strong seven: 793/879/966/
+1052/1139 at 150 mm, 792/878/966/1054 at 200, 740/827/915/1004 at
+250 - at 20-46 levels where the strong seven sit at 69-188. That is
+the other camera's view of the fan (BENCH-03 cellA's 782-1126 set),
+drifting across the frame edge with distance. So equal identity
+counts across placements was not a property of this bench.
+
+**The gate's premise measured false.** The refusal message claimed
+"the fit will refuse the sweep". The fit that runs now decodes
+identity by position (increment G), and it took the 7-vs-8 sweep on
+the spot: per-camera artifact from the five bench10 captures, 7
+lines named per camera, intrinsics carried, and its only honest
+complaint was the 250 mm holdout sitting outside the 150-200 fitted
+range of an incomplete sweep - nothing about counts. The count gate
+was demoted to a stated note at the placement (an aiming slip looks
+the same from the frame; the operator keeps the choice to retake
+one run) and the sweep continues to the fit's holdout, which is the
+gate that was always real. Tool test rewritten to pin the new
+behaviour; the resume test's refusal switched to an axis misread,
+which stays fatal.
+
+**Why the auto threshold moved the count at all:** it resolved to
+17.4 / 10.5 / 3.5 levels at 150 / 200 / 250 mm. The fit command in
+the procedure now pins `--min-signal 12` - fixed from the measured
+spread (phantom ridge 6.4; outer set 20-46; strong seven 69-188),
+not tuned after the fact.
+
+Open, for the artifact to answer rather than guessing: whether the
+28.6-level line at 915 in one 250 mm stream is a dim line 7 (the
+left grid's eighth slot sits near 910) or the other set's member -
+the ball scene's unnamed 905-927 track is exactly there. The
+artifact's `refused_lines` will say which lines the walk could not
+name; that is the honest limit of flat-wall coverage, and anything
+past it belongs to the two-channel gate (Milestone 12 item 7), not
+to another sweep.
+
+Tests: full tools suite 421 OK (9 skipped). Bench resume: rerunning
+the walk re-measures flat-250mm from the frames on disk (no
+re-taping) and continues to 300/350.

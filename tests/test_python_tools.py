@@ -5207,12 +5207,18 @@ class PikaDistanceSweepTests(unittest.TestCase):
                              and cmd[cmd.index("--out") + 1].endswith("flat-250mm")
                              for cmd in state["commands"]))
 
-    def test_a_line_that_drops_out_between_placements_is_said_at_that_placement(
+    def test_a_line_set_that_drifts_between_placements_is_said_and_survives(
             self):
-        # A traced identity is a rank across the frame. When one line goes dark at
-        # one distance, every line after it moves up a number, and the fit refuses
-        # the whole sweep for it. Learning that from the verdict after five
-        # placements wastes four that were paid for in clamping and taping.
+        # A traced rank renumbers when a line set drifts across the frame
+        # edge - at bench10 the second camera's fan set did exactly that
+        # between 200 and 250 mm (8 tracks against 7). This used to refuse
+        # the placement on the claim that the fit refuses mixed counts;
+        # measured 2026-12-05, the position-based decode the fit runs now
+        # accepts a 7-vs-8 sweep and names both cameras' lines. The count
+        # is still said at the placement, because an aiming slip looks the
+        # same from the frame and the operator may want to retake one run
+        # while the rig is still set; it is a note now, not a veto - the
+        # fit's holdout is the gate.
         state, run_fn = self.bench(summaries={
             "flat-250mm": self.summary("flat-250mm", tracks=6)})
         ask_fn, _ = self.ask(["150", "200", "250"])
@@ -5221,12 +5227,14 @@ class PikaDistanceSweepTests(unittest.TestCase):
                                 "200", "250", "--holdout-mm", "250",
                                 "--repeats", "0", "--yes", "--skip-state-check"],
                                ask=ask_fn, log=log.append, run_fn=run_fn)
-        self.assertEqual(code, 1)
-        self.assertIn("rank across the frame", "\n".join(log))
+        self.assertEqual(code, 0)
+        transcript = "\n".join(log)
+        self.assertIn("6 lines traced here and 7 in", transcript)
+        self.assertIn("decodes identity by position", transcript)
         entry = [item for item in self.manifest()["placements"]
                  if item["label"] == "flat-250mm"][0]
-        self.assertEqual(entry["status"], "rejected")
-        self.assertFalse(any("--fit" in cmd for cmd in state["commands"]))
+        self.assertEqual(entry["status"], "done")
+        self.assertTrue(any("--fit" in cmd for cmd in state["commands"]))
 
     def test_settings_that_move_mid_sweep_are_said_at_the_placement(self):
         # A distance fit assumes the only thing that changed between runs is where
@@ -5625,12 +5633,12 @@ class PikaDistanceSweepTests(unittest.TestCase):
         # target stays clamped where it stood, the emitters stay off, and the
         # frames already in the can are measured by the code running now rather
         # than by the counts some earlier run wrote down. A sweep that failed on a
-        # line counted as missing is fixed by fixing the counting.
+        # misread axis is fixed by fixing the measurement, not by re-taping.
         base = ["--session", self.session, "--distances", "150", "200", "250",
                 "--holdout-mm", "250", "--repeats", "0", "--yes",
                 "--skip-state-check"]
         state, run_fn = self.bench(summaries={
-            "flat-250mm": self.summary("flat-250mm", tracks=6)})
+            "flat-250mm": self.summary("flat-250mm", axis="horizontal")})
         ask_fn, _ = self.ask(["150", "200", "250"])
         log = []
         self.assertEqual(1, self.sweep.main(base, ask=ask_fn, log=log.append,

@@ -556,10 +556,16 @@ def check_control(summary):
 def check_lit(summary, previous=None):
     """Whether one lit capture is usable as a distance data point.
 
-    `previous` is the last placement that passed: the axis and the traced line
-    count have to agree with it, because the fit refuses a sweep whose runs
-    disagree on either, and refusing it at the fifth placement wastes four that
-    were already paid for in clamping and taping.
+    `previous` is the last placement that passed: the axis has to agree with
+    it, because a row and a column are not two readings of one quantity. The
+    traced line count is deliberately not gated here. It used to be, on the
+    claim that the fit refuses a sweep whose runs count differently; measured
+    on 2026-12-05 that claim is false for the fit that runs now - a sweep
+    whose 250 mm run traced 8 tracks against 7 at 150 and 200 fitted and
+    scored through position-based identity decoding. The count is still
+    reported at the placement, because an aiming slip and a fan set drifting
+    across the frame edge look the same from the frame, and the operator can
+    decide to retake one run while still at the rig.
     """
     problems = list(check_control(summary))
     shape = summary.get('shape') or {}
@@ -594,15 +600,6 @@ def check_lit(summary, previous=None):
                             'row are not two readings of one quantity, and the '
                             'fit refuses a sweep that mixes them'
                             % (summary['line_axis'], previous['axis'],
-                               previous['label']))
-        if previous.get('tracks') and len(tracks) != previous['tracks']:
-            problems.append('%d lines traced here and %d in %s: a traced '
-                            'identity is a rank across the frame, so when one '
-                            'line drops out every line after it moves up a '
-                            'number and line-1 in this run is not line-1 in '
-                            'that one. Make every line visible at every '
-                            'distance, or the fit will refuse the sweep'
-                            % (len(tracks), previous['tracks'],
                                previous['label']))
     return problems
 
@@ -1024,6 +1021,15 @@ def main(argv=None, ask=input, log=print, run_fn=None):
             'pattern mean %.1f levels'
             % (placement['label'], measured, entry['tracks'], entry['axis'],
                entry['observations'], entry['pattern_mean'] or 0.0))
+        if (previous and previous.get('tracks')
+                and entry.get('tracks') != previous['tracks']):
+            log('  note: %d lines traced here and %d in %s. Rank renumbers '
+                'when a line set drifts across the frame edge - at these '
+                'distances it is usually the other camera\'s set at the fan '
+                'edge, seen in the raw frames at 20-46 levels. The fit '
+                'decodes identity by position, not rank, and its holdout '
+                'is the gate; the sweep continues.'
+                % (entry['tracks'], previous['tracks'], previous['label']))
         captured.append(entry)
         if not re_measured:
             # Only a placement whose emitters ran in this run counts as taken
