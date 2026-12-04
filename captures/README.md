@@ -417,3 +417,22 @@ camera (both content sets appear under both tags, 12/4 and 4/12;
 cliff) - tag-keyed identity is short-range only. The parameters live
 in `resources/pika_stereo_store.json` and are consumed by
 `engine_rust/src/pika_stereo.rs`.
+
+## `bench10-walk/` - BENCH-10 honest-distance walk (2026-12-05, validated)
+
+Ten flat-wall captures at tape-read distances 150/200/250/300/350 mm
+plus -r2 repeats, exposure 300, taken by
+`tools/pika_collect_distance.py`. Every typed reading equalled the
+requested placement (keyed-input caveat from BENCH-02 cannot be
+excluded from disk; between-capture numbers are immune).
+
+Artifact: `depth_calibration_bench10_percam.json`, sha256
+`e75a1ca3624068b17a269c2db205f5f088cf7af087ddd822bd2704f801cee751`,
+built with `tools/pika_depth.py --calibrate captures/bench10-walk/flat-* --per-camera --tracer curves --min-signal 12 --holdout-mm 250 --write captures/bench10-walk/depth_calibration_bench10_percam.json`.
+
+Both cameras scored: holdout rms 2.30-2.62 mm at 250 mm, fitted
+150-350 / answering 110-390, seven lines named per camera,
+`refused_lines` empty, consistent -2 to -3 mm short bias at the
+holdout (the reference-plane question, open). This is the artifact
+the shaped scenes need: the ball capture that refused on an unnamed
+line now reconstructs 8/8 by position.

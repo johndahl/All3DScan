@@ -5653,3 +5653,34 @@ to another sweep.
 Tests: full tools suite 421 OK (9 skipped). Bench resume: rerunning
 the walk re-measures flat-250mm from the frames on disk (no
 re-taping) and continues to 300/350.
+
+## 2026-12-05 (night) — BENCH-10 walk validated; the line-7 blocker is gone
+
+Ten tape-read flat captures 150-350 mm with repeats, exposure 300.
+Step 6's per-camera fit (`--per-camera --tracer curves --min-signal
+12 --holdout-mm 250`) scores: holdout rms 2.30-2.62 mm per camera,
+fitted range 150-350 (answering 110-390), seven lines per camera,
+`refused_lines` empty on both. All four gates pass; verdict
+recorded in the protocol: **walk validated**.
+
+Two findings the gates don't show: the flat wall names seven lines
+per camera at every distance - line 7 is a permanent absence, not a
+clipping accident (the outer-set ridges are the other camera's
+grid); and the old keyed-"180 mm" ball sits at ~275 mm in every
+calibration, so that placement number was never trustworthy.
+
+The payoff demo, run offline on the capture that motivated the
+walk: `captures/bench07-rerun` through the new artifact - traced 8,
+matched 8 by position, reconstructed, zero problems; the wall at
+~427 mm honestly rejected out-of-range instead of poisoning the
+scene. The refusal is resolved by multi-surface identity, not by
+naming an eighth line.
+
+The collect tool's own fit step (`pika_scene.py --fit`) still
+refuses on counts - it is the legacy single-camera consistency
+check, not the bench gate; the protocol now says so where the
+operator will hit it.
+
+Next: BENCH-07 part 2 fresh taped run against this artifact, then
+live shaped-scene qualification (the 138 refusals and the
+out-of-range 23/55 both ride on it).
