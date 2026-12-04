@@ -169,8 +169,9 @@ def pika_alternation_note(state: dict) -> str:
         note += f" Pairing splits buffers more than {threshold / 1000.0:.1f} ms apart."
     if state.get("slots_validated"):
         first, second = state.get("slots") or (0, 0)
+        naming = ("camera tag" if state.get("camera_tags") else "exposure")
         note += (f" The device says which is which: the first buffer is "
-                 f"exposure {first}, the second exposure {second}.")
+                 f"{naming} {first}, the second {naming} {second}.")
         shown = state.get("displayed_slots")
         if shown and tuple(shown) != (first, second):
             # The panes are not in the order that sentence describes, and a
@@ -178,8 +179,8 @@ def pika_alternation_note(state: dict) -> str:
             # follow. They follow the device's numbers, which is the part that
             # does not wander; the order above is the part that does.
             note += (f" The panes follow those numbers rather than the order "
-                     f"they arrived in: the left one holds exposure {shown[0]} "
-                     f"and the right exposure {shown[1]}.")
+                     f"they arrived in: the top one holds {naming} {shown[0]} "
+                     f"and the bottom {naming} {shown[1]}.")
     elif state.get("levels_differ"):
         # The feed is being read as a pattern, so the order of the two halves
         # matters, and saying so is the honest half of the note.
@@ -467,9 +468,13 @@ class CameraPanel(QWidget):
         self.pika_live_status.setText(text)
 
     def show_pika_feeds(self, left, right) -> None:
-        """The two buffers of what the depth camera is sending, in the order they
-        are being shown: the darker one when the run says which is which, and
-        either the brighter one or brighter minus darker."""
+        """The two buffers of what the depth camera is sending, in the order
+        they are being shown, which the app decides: on this unit the two
+        buffers are the two 3D cameras of a stereo pair, and the app puts the
+        left window's camera in the top pane and the right window's below;
+        for a stream it cannot label that way, it is the darker one when the
+        run says which is which, and either the brighter one or brighter minus
+        darker."""
         self.depth_view.show_image(left)
         self.rgb_view.show_image(right)
 
@@ -482,8 +487,15 @@ class CameraPanel(QWidget):
         been measured, and a title that says so is a claim the window cannot
         support.
 
-        Three things the window may actually know, in the order it prefers to
+        Four things the window may actually know, in the order it prefers to
         say them:
+
+        "cameras" — the device's tags for this period are exactly the pair
+        that bench cover runs tied to the two windows' lenses, so the panes
+        are the two 3D cameras: the left window's (seen from behind the
+        scanner, the bench convention) on top and the right window's below.
+        The tags are printed because the mapping to the manual's IR_L and
+        IR_R is not yet a recorded fact.
 
         "level" — the run has pooled enough of the device's own level readings
         onto its own exposure numbers to say which of them carries the light.
@@ -499,7 +511,13 @@ class CameraPanel(QWidget):
         "" — nothing says which is which, so the panes are in arrival order and
         are called buffer 1 and buffer 2, which is all the window can support.
         """
-        if ordering == "level":
+        if ordering == "cameras" and slots is not None:
+            left, right = slots
+            self.depth_view.set_title(f"Left camera (tag {left})")
+            self.rgb_view.set_title(
+                "Right camera minus left camera" if difference
+                else f"Right camera (tag {right})")
+        elif ordering == "level":
             self.depth_view.set_title("Depth camera (darker buffer)")
             self.rgb_view.set_title("Brighter minus darker" if difference
                                     else "Depth camera (brighter buffer)")

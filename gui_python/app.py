@@ -125,7 +125,7 @@ class PikaPreview:
     errored: int = 0  # buffers the driver said came through damaged
     missing: int = 0  # buffers the driver's numbering says are absent here
     pair_threshold_us: int = 0  # what the pairer is splitting on right now
-    slots: tuple[int, int] | None = None  # the exposure the device called each
+    slots: tuple[int, int] | None = None  # the tag the device called each
     slots_validated: bool = False  # ...and that it said so for this period
     metadata_error: str = ""  # why it has not, when it has not
     metadata_window_us: int = 0  # how late a record may be and still count
@@ -757,6 +757,15 @@ class MainWindow(QMainWindow):
     #: dimmer half before the preview calls it that. One period's difference is
     #: the scene moving; a run of them agreeing is the projector's doing.
     PIKA_SLOT_VOTE_MIN = 5
+
+    #: The tags the device stamps on its buffers name its two 3D cameras, not
+    #: two exposures: BENCH-08's steady covers blacked one stream each (the
+    #: left window's lens - 3084 - and the right's - 3340, seen from behind
+    #: the scanner, the bench convention; the mapping to the manual's IR_L and
+    #: IR_R is still unrecorded, plan.md milestone 12). When a labelled
+    #: period carries exactly this pair, the panes are the two cameras: left
+    #: window on top, right window below, whatever arrives in which order.
+    PIKA_WINDOW_SLOTS = (3084, 3340)  # left window, right window
 
     #: How far back that agreement is measured over. Long enough that a hand in
     #: front of the unit cannot flip the panes; short enough that when the light
@@ -1581,6 +1590,9 @@ class MainWindow(QMainWindow):
                       errored_buffers=shot.errored,
                       pair_threshold_us=shot.pair_threshold_us,
                       slots=shot.slots, slots_validated=shot.slots_validated,
+                      camera_tags=(shot.slots is not None
+                                   and set(shot.slots)
+                                   == set(self.PIKA_WINDOW_SLOTS)),
                       displayed_slots=self._pika_displayed_slots(),
                       metadata_error=shot.metadata_error,
                       metadata_window_us=shot.metadata_window_us)
@@ -1724,26 +1736,36 @@ class MainWindow(QMainWindow):
                 self._pika_orientation = expected
 
     def _pika_left_slot(self, shot: PikaPreview) -> tuple[int, str]:
-        """Which of a labelled period's two exposure slots goes in the left
-        pane, and what the panes may therefore be called.
+        """Which of a labelled period's two device tags goes in the top pane,
+        and what the panes may therefore be called.
 
-        The slot the device stamped a buffer with is the part of a period that
-        does not move; which arrival slot it turns up in is the part that does,
-        108 times in the 210 measured periods. So the left pane takes a slot
-        rather than the first buffer to arrive. Until the run has pooled enough
-        level evidence to say which slot the light lands on, the panes are named
-        by the device's own numbers and ordered by them, which is a convention
-        about which pane holds which exposure rather than a claim about the
-        scene."""
+        On this unit the tags name cameras, not exposures: each tag's stream
+        blacks when the window its lens sits behind is covered (BENCH-08,
+        measured). So a period labelled with that pair is a stereo pair, and
+        the top pane is the left-window camera every period - no level
+        evidence consulted, because "dimmer half" is not even a question when
+        the halves are two viewpoints.
+
+        Tags other than that pair (a different unit, or a future firmware)
+        keep the old reasoning. The slot the device stamped a buffer with is
+        the part of a period that does not move; which arrival slot it turns
+        up in is the part that does, 108 times in the 210 measured periods. So
+        the top pane takes a slot rather than the first buffer to arrive.
+        Until the run has pooled enough level evidence to say which slot the
+        light lands on, the panes are named by the device's own numbers and
+        ordered by them, which is a convention about which pane holds which
+        tag rather than a claim about the scene. """
         first, second = shot.slots
+        if {first, second} == set(self.PIKA_WINDOW_SLOTS):
+            return self.PIKA_WINDOW_SLOTS[0], "cameras"
         dimmer = self._pika_dimmer_slot()
         if dimmer is not None and dimmer in (first, second):
             return dimmer, "level"
         return min(first, second), "slot"
 
     def _pika_displayed_slots(self) -> tuple[int, int] | None:
-        """The device's exposure slot for each pane, left to right, or None for
-        a period the device did not label."""
+        """The device's tag for each pane, top to bottom, or None for a period
+        the device did not label."""
         shot = self._pika_shot
         if shot is None or not shot.slots_validated or shot.slots is None:
             return None
@@ -1753,9 +1775,10 @@ class MainWindow(QMainWindow):
 
     def _stable_pika_pair(self, shot: PikaPreview):
         """The period's two buffers and their difference, in the order the
-        preview shows them, and what those panes may be called: "level" when the
-        darker half is known, "slot" when only the device's own numbering is, and
-        "" when neither says anything.
+        preview shows them, and what those panes may be called: "cameras" when
+        the device's tags name its two cameras, "level" when the darker half is
+        known, "slot" when only the device's own numbering is, and "" when
+        neither says anything.
 
         The engine keeps arrival order because that is evidence about the
         stream. The preview does not need that evidence on screen, and leaving it
@@ -1787,10 +1810,11 @@ class MainWindow(QMainWindow):
         return left, other, ordering
 
     def _apply_pika_feed_titles(self) -> None:
-        """Titles the feeds for what is in them: the device's own exposure
-        numbers when it labelled this period and the light has not been pinned to
-        one of them, darker and brighter once it has, and plain arrival order
-        when neither says anything."""
+        """Titles the feeds for what is in them: the two cameras when the
+        device's tags name them, the device's own exposure numbers when it
+        labelled this period and the light has not been pinned to one of them,
+        darker and brighter once it has, and plain arrival order when neither
+        says anything."""
         ordering = "level" if self._pika_orientation is not None else ""
         slots = None
         shot = self._pika_shot

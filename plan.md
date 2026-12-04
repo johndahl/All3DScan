@@ -354,12 +354,88 @@ is the first work item of the step.
     exact baseline/convergence is an open calibration fit).
     Two-channel triangulation of arcs (stereo x fan-plane) is OPEN
     again, the two channels agreeing as a built-in validity check;
-    detection at the ridge detector remains the blocker.
+    detection at the ridge detector remains the blocker. The follow-
+    on work - and the store-parameter confirmation measured the same
+    night - is tracked as Milestone 12.
 
 Only after milestone 5 is qualified: milestone 6 (native sensor backend) and
 onward. With increment G (step 4) closed, the gate on advertising scanning is
 milestone 5's qualification — a rank mis-assignment is a wrong 3-D point, not a
 cosmetic miss, and step 4 removed the silent path to one.
+
+## Milestone 12 - two-camera stereo: driving down the 2026-12-04 consequences
+
+Closed the same night (full ledger in `progress.md`; do not re-litigate
+from this section):
+
+- the vendor manual's component list: 3D Camera x2 + DOE Projector x1
+  + RGB Camera x1; side windows are the cameras' lenses, the middle is
+  the projector aperture (cover runs agree);
+- the A/B line sets are ONE DOE pattern seen from both cameras - the
+  set offsets are disparity: 426/287/29 px at 150/200/400 mm;
+- the param store's IR_L/IR_R intrinsics and t=(-67.78, 0.23, 4.92)
+  mm, with yaw +8.2 deg fitted, predict all three offsets to rms
+  3.4 px; zero-disparity near 455 mm; the 150 mm 426-vs-601 pairing
+  ambiguity resolves toward 426 by prediction.
+
+Drive-down list, dependencies at the foot:
+
+1. [ ] **Fresh param-store dump** once the unit is back on the bus (it
+   was off the bus when needed; the fit above used the November
+   decode). Read-only opcodes, no risk. Gate: decode reproduces the
+   recorded November values within rounding, so every use of the
+   store downstream rests on a current read.
+2. [x] **Preview panes named and ordered by camera, not by level**
+   (this commit): with the device's tags present, the top pane is the
+   left-window camera (tag 3084, behind-view convention) and the
+   bottom the right (tag 3340); unlabelled periods fall back to the
+   level/arrival logic unchanged. `test_app` pins it.
+3. [ ] **Cover confirmation + convention recording** (one operator
+   run): cover the RIGHT window, expect tag 3340's stream to black
+   (16/16 dark by per-frame max); record once, in one stated
+   convention, which manual name (IR_L/IR_R, as the manual faces the
+   device) attaches to which tag. The designed NIR-blob localisation
+   (TV-remote LED at a window) is the tie-breaker if conventions
+   clash again - they already did once. Gate: one row in
+   `progress.md` and `captures/README.md`, no "as seen from"
+   ambiguity.
+4. [ ] **The across-column spread disagreement** (no hardware): the
+   store model predicts ~42 px of disparity spread across columns at
+   200 mm; the captures show ~9 px. Fit the wall's pose from the
+   captures and check tilt accounts for the gap. If it does not, the
+   extrinsic reading is wrong and item 5's basis reopens. Gate:
+   residual of pose-fitted spread within measurement noise, stated.
+5. [ ] **Per-camera calibration in the pipeline**: reconstruction
+   assumes ONE intrinsic set (cx 518, fx 1497.5 - fitted under the
+   single-camera assumption) while the fan phases belong one to each
+   camera. Move to per-tag intrinsics (store) plus per-camera fan
+   angles. Gate: m4 wall repeats still validate within the BENCH-02
+   tolerances per camera; parity tests updated per camera, not
+   blended.
+6. [ ] **Honest-distance walk** (folds BENCH-02's tape caveat into
+   BENCH-08 (c)): distances typed AS READ, per camera, several
+   placements; derive each camera's housing-face-to-camera-plane z0
+   (the ~7 mm reference ambiguity lives here), re-fit yaw and z0
+   against measured, and only then write a per-camera
+   `depth_calibration`. Gate: z0 measured rather than scanned, rms
+   stated before the artifact exists, and the artifact names the
+   cameras by confirmed tags (item 3 first).
+7. [ ] **Two-channel triangulation gate** - after step 8 (ridge
+   detection) yields arc seeds: triangulate arc pixels by stereo
+   AND by fan-plane; agreement is the built-in validity check, with
+   its tolerance fixed BEFORE the capture. The capture is the
+   BENCH-07 re-run with the ball centred so arcs sit in both
+   cameras' bands.
+8. [ ] **Label corrections**: the fan-phase comments in `pika_scene.py`
+   and `engine_rust/src/pika_summary.rs` say "pattern phase"; the
+   phases are the two cameras' views. Labels only - behaviour pinned
+   by unchanged parity tests.
+9. [ ] **line-mode-3** (gate value 3) never ran: session exited 1.
+   Parked unless mode semantics matter again.
+
+Dependencies: 3 before 6 (tag names before artifacts); 5 before 7
+(stereo needs per-camera K); 4 before trusting the extrinsic beyond
+the fitted points; 8 any time; 1 first chance the unit is powered.
 
 ## Milestone 11 — GPU compute for the Pika pipeline (Vulkan-first)
 

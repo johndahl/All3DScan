@@ -2664,6 +2664,50 @@ class PikaPreviewTests(unittest.TestCase):
         self.assertNotIn("darker",
                          window.camera_panel.depth_view.caption.text())
 
+    def test_camera_tags_put_the_left_window_camera_on_top(self):
+        """A period whose tags are the two window cameras is ordered by camera,
+        not by level.
+
+        The BENCH-08 cover runs tied tag 3084 to the left window's lens and
+        3340 to the right's (seen from behind the scanner): the two buffers of
+        a period are the two 3D cameras of a stereo pair. The top pane is the
+        left window's camera every period, whichever half arrived first - and
+        whichever is brighter, because "the darker half" is not even the
+        question when the halves are two viewpoints. Here the left camera is
+        made the brighter one on purpose: a level rule would put the right
+        camera on top, and it does not."""
+        window = self.open_window()
+        self.pick_pika(window)
+        wait_until(lambda: window._pika_shot is not None)
+        window._worker.pika_frame_ready.disconnect(window._on_pika_frame)
+
+        for slots in ((3084, 3340), (3340, 3084)) * 3:
+            # Tag 3084 is the brighter half of every period, in both arrival
+            # orders: enough agreeing periods for the level pooling to have
+            # a majority to say with, if the ordering consulted levels.
+            first, second = (200, 20) if slots == (3084, 3340) else (20, 200)
+            window._on_pika_frame(self._labelled_shot(first, second, slots))
+            self.assertEqual(window._pika_displayed_slots(), (3084, 3340),
+                             "the camera panes traded places on arrival order")
+            left, _, ordering = window._pika_display_images()
+            self.assertEqual(ordering, "cameras")
+            self.assertEqual(int(left.mean()), 200,
+                             "a level majority moved a camera out of its pane")
+        self.assertEqual(window.camera_panel.depth_view.caption.text(),
+                         "Left camera (tag 3084)")
+        self.assertEqual(window.camera_panel.rgb_view.caption.text(),
+                         "Right camera (tag 3340)")
+        self.assertIn("camera tag 3084",
+                      window.camera_panel.pika_alternation.text())
+
+        # The difference feed keeps the camera order too, and says so.
+        window.camera_panel.pika_difference.click()
+        window._on_pika_frame(self._labelled_shot(20, 200, (3340, 3084)))
+        self.assertEqual(window.camera_panel.depth_view.caption.text(),
+                         "Left camera (tag 3084)")
+        self.assertEqual(window.camera_panel.rgb_view.caption.text(),
+                         "Right camera minus left camera")
+
     def test_the_labels_stopping_mid_run_does_not_move_the_panes(self):
         """A period the device did not label is the old problem, not a new one.
 

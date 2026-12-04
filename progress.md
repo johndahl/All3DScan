@@ -4689,3 +4689,33 @@ Honest bounds:
 - The parameter store was re-read from the device for a fresh dump
   and the unit was OFF the bus; the numbers used are the November
   decode recorded in this file. Re-dump when the unit is back.
+
+## 2026-12-05 (early): Milestone 12 opened; preview panes are now the two cameras
+
+plan.md gained **Milestone 12 - two-camera stereo: driving down the
+2026-12-04 consequences**: fresh store dump when the unit returns, cover
+confirmation + convention recording (tag->IR_L/IR_R still unrecorded),
+the across-column spread disagreement (model ~42 px, measured ~9 px at
+200 mm - wall tilt is the suspect, unchecked), per-camera calibration
+in the pipeline (reconstruction still assumes ONE intrinsic set fitted
+under the single-camera assumption), the honest-distance walk that folds
+BENCH-02's tape caveat into BENCH-08(c), the two-channel triangulation
+gate on the BENCH-07 re-run, label corrections, line-mode-3 parked.
+
+GUI (operator instruction): the Pika preview's two panes are the two
+3D cameras - **left window's camera (tag 3084) top, right window's
+(tag 3340) bottom**, keyed by the device's own tags whenever a labelled
+period carries that pair, whatever order the buffers arrive in and
+whatever their levels say (a level majority no longer moves a camera
+out of its pane). Unlabelled periods and unknown tag pairs keep the old
+level/arrival ordering untouched. Titles say "Left camera (tag 3084)" /
+"Right camera (tag 3340)" (difference feed: "Right camera minus left
+camera"); the alternation note says "camera tag", not "exposure", for
+that pair. `test_camera_tags_put_the_left_window_camera_on_top` pins
+it, including the level-majority inversion. GUI suite 298 OK (15
+hardware skips); tool suite 434 OK.
+
+Unresolved: the tag->manual-name mapping (which tag is the manual's
+IR_L, stated facing the device) is Milestone 12 item 3 and gates the
+calibration artifacts; the panes' left/right is the behind-the-scanner
+convention and says so nowhere on screen except the tag numbers.
