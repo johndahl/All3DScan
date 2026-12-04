@@ -675,6 +675,12 @@ def run_fit(args, captured, log, run_fn):
         format_fit(fit, log=log)
     except ImportError:
         log(json.dumps(fit, indent=1))
+    if code:
+        log('  note: this is the legacy single-camera scene fit, a '
+            'consistency check over ranks. A per-camera sweep is gated '
+            'by its own fit instead: pika_depth.py --calibrate '
+            '<captures> --per-camera --tracer curves (see the bench '
+            'procedure for the pinned options).')
     return code, fit
 
 
