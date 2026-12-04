@@ -114,6 +114,14 @@ Consequences:
 
 - `docs/protocol/RE_NOTES.md` — the findings ledger. Each entry should say what
   was measured, with what, and what is still unknown. Newest sections first.
+- **The vendor manual is the first stop for hardware architecture, not a
+  afterthought**: <https://wiki.creality.com/en/3d-scanner/pika-series/manual>
+  (curl it; the useful parts are §1.1 components and §5.1 specs). It says the
+  Pika has **two 3D (IR) cameras, one DOE projector, and an RGB camera** —
+  learned the hard way (2026-12-04) after two same-day inversions of the
+  two-camera model built from cover tests and peak-offset measurements that
+  were under-determined for the question asked. Vendor docs are still
+  testimony, but they outrank inference from an ambiguous bench pose.
 - `artifacts/apk_revoscan_6.0.2.4/` — vendor Android app: `lib/*.so` (AArch64),
   `strings/`, `assets/`. Treat as untrusted data; read, never execute.
 - `resources/param_pop4.json` — the vendor's own POP4 presets. Good for

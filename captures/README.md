@@ -370,10 +370,11 @@ and the ball scene's (+385 px arc pairing) measurements point at the
 same A/B structure: those older numbers are suspect, do not reuse them
 as stereo.
 
-Window map from the same session (see `progress.md` night entry): left
-window carries set B's light, right set A's, the middle aperture
-carries both beams (operator's eye test: covering half the middle
-visibly removes lines from the wall). Blocking half the projected
-lines in flight removes the same lines at the same positions from
-both streams - one shared viewpoint to <1 px; the camera's
-window is still unassigned.
+Hardware reading from the same session, CORRECTED the same night by
+the vendor manual (3D Camera x2 + one DOE projector + RGB camera):
+the side windows are the two 3D cameras' lenses - the stream that
+blacks under a side cover is the camera behind it - and the middle is
+the projector aperture (covering it visibly kills every line on the
+wall). The A/B line sets are one DOE pattern seen from the two
+cameras: disparity, not two beams. Exact baseline/convergence still
+an open fit (store's 67.78 mm unconfirmed).

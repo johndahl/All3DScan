@@ -4471,6 +4471,10 @@ established.
 
 ## 2026-12-04 (night): window probe - left/right/centre are all light paths; no second viewpoint found
 
+**[SUPERSEDED the same night by the vendor-manual entry further down:
+the two-camera model stands; read "no second viewpoint" as "none
+resolved by these coarse covers", not as a refutation.]**
+
 Two more captures plus the operator's eyes, closing what part 1 opened.
 `captures/bench08/finger-front-left`, `finger-front-middle`; the
 half-middle test was run by the operator in our app's two preview panes
@@ -4528,6 +4532,12 @@ projector window dims exactly one phase's pane). No capture to date
 shows two viewpoints.
 
 ## 2026-12-04 (night): line-mode ladder - the two slot streams are one imaging path, multiplexed
+
+**[SUPERSEDED minutes later: the vendor manual (see the entry after
+this one) documents 3D Camera x2 + one DOE projector. The probe
+numbers below stand; the title's inference does not - one stream at
+floor while the other reads ~60 is compatible with two toed-in
+cameras whose fields of view differ, not proof of one path.]**
 
 Unit-only probe at the 400 mm wall pose, exposure 1000, 16 buffers
 each, all under `captures/bench08/probe-*`. Observed (per-frame max,

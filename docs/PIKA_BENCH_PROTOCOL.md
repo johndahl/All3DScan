@@ -1035,7 +1035,11 @@ Derived window map: left carries set B's light, right set A's, middle
 carries both beams. One shared viewpoint (columns agree <1 px at
 150-400 mm; lines blocked in flight are missing from both streams at
 the same positions). The camera's
-window stays unassigned. Next designed test: an active NIR source
+window stays unassigned. **[WITHDRAWN minutes later by the vendor
+manual entry below: the side windows are the two 3D cameras' lenses
+(the stream that blacks under a side cover IS that camera), the
+middle is the DOE projector's aperture, and the A/B sets are stereo
+disparity of one pattern, not two light sets.]** Next designed test: an active NIR source
 (TV-remote LED aimed at the front, button pressed during a capture);
 the blob appears in all phases, and whichever cover clips it carries
 the camera. Sub-mm imager baselines, if any, need a close-object
@@ -1046,9 +1050,13 @@ buffers, exposure 1000, `captures/bench08/probe-*`):** line-mode-1 /
 -2 light a diffuse glow in the 3084 / 3340 phase ONLY; line-mode-4/-5
 light nothing; line-mode-6 whites out whole frames (255) in the 3084
 phase only; line-mode-3 failed to session; laser1/2/3 (gates 3/152/
-153) each light only the 3340 phase, diffusely. Every mode lights
-exactly one phase and leaves the other at sensor floor - one imaging
-path, exposure-multiplexed in sync with the projector. The two-
-imager reading of the slot streams is dead on measurement; phase
-assignment is mode-relative (read the tag per capture, never
-hardcode). See `progress.md` for the table.
+153) each light only the 3340 phase, diffusely. The reading drawn
+from this - one imaging path, exposure-multiplexed, "the two-imager
+reading dead on measurement" - is **withdrawn**: the vendor manual
+(https://wiki.creality.com/en/3d-scanner/pika-series/manual, fetched
+the same night) lists **DOE Projector x1, 3D Camera x2, RGB Camera**
+and NIR filters that mount on the two front camera lenses. One stream
+at floor while the other reads ~60 is compatible with a toed-in pair
+of cameras with partly distinct fields of view. The probe numbers
+stand; the inference did not. See `progress.md` for the full
+correction.

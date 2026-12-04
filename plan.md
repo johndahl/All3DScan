@@ -332,26 +332,29 @@ is the first work item of the step.
     any absolute-depth or two-channel claim:
     (a) probe line-mode semantics - **run (2026-12-04, same evening):
     no line-mode lights one 7-line set alone. line-mode-1/-2 light a
-    diffuse glow in one phase each (mode-relative), line-mode-4/-5
+    diffuse glow in one stream each (mode-relative), line-mode-4/-5
     nothing, line-mode-6 a saturating whole-field flood; laser1/2/3
-    each light one phase diffusely. Every mode lights exactly one
-    phase and leaves the other at sensor floor - the slot streams are
-    exposure phases of ONE imaging path strobed with the projector,
-    and the two-imager reading of them is dead on measurement**;
-    (b) a cover test scored by *what* disappears (a whole slot's scene
-    -> imager window; one line-set from every frame -> projector
-    window) to map all three windows - **partly run: left=set B's
-    light, right=set A's, middle=both beams (operator half-cover: the
-    same lines die in both streams at the same positions). The
-    imager's aperture, if it has a distinct one, stays unassigned; the
-    designed test is an active NIR blob (TV-remote LED) localized by
-    cover**;
-    (c) then a per-phase known-distance run for the reference plane.
-    The stereo fusion path (two-channel triangulation of arcs) is
-    closed by measurement, not on hold: there is no second viewpoint
-    to fuse. The two fan phases of one view remain as a cross-check
-    channel (same surface, two pattern geometries), which is probably
-    how the vendor decodes identity.
+    each light one stream diffusely. The reading drawn from this
+    ("one imaging path, the two-imager model dead") was WITHDRAWN
+    the same night: the vendor manual documents 3D Camera x2 + one
+    DOE projector, and one stream at floor while the other reads
+    ~60 is compatible with toed-in cameras of partly distinct
+    fields of view**;
+    (b) cover tests - **run: covering a side window blacks that
+    stream outright (a hand over a LENS - that stream is the camera
+    behind that window); covering the middle kills every line of
+    both sets, visible on the wall with the operator's own eyes (the
+    projector aperture). The manual's component list agrees: DOE
+    Projector x1, 3D Camera x2, RGB Camera**;
+    (c) per-phase known-distance runs for the reference plane, now
+    also pinning the stereo pair: the A/B set offsets are disparity
+    of one DOE pattern between the two cameras (426/287/29 px at
+    150/200/400 mm; a parallel 67.78 mm baseline does not fit, a
+    toed-in pair converging near ~425 mm does qualitatively - the
+    exact baseline/convergence is an open calibration fit).
+    Two-channel triangulation of arcs (stereo x fan-plane) is OPEN
+    again, the two channels agreeing as a built-in validity check;
+    detection at the ridge detector remains the blocker.
 
 Only after milestone 5 is qualified: milestone 6 (native sensor backend) and
 onward. With increment G (step 4) closed, the gate on advertising scanning is

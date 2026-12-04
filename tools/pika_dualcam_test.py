@@ -2,19 +2,22 @@
 """BENCH-08: which frames carry which pattern phase, and what is real
 stereo.
 
-Decoded state (2026-12-04 part 1 run, `progress.md` + protocol run
-log): the stream alternates TWO PROJECTOR LINE-SETS (A/B, ~7 lines
-each), slot-tagged 3340/3084, not two camera views. The A/B
-separation shrinks with distance (426 px at 150 mm, 287 at 200, 29 at
-400 - converging near 425 mm), which projected pattern geometry does
-and camera disparity does not. Steady cover of one window makes one
-slot fully black and removes one set from every frame: each slot's
-exposure is gated to one pattern phase. One imager with two exposure
-phases vs two imagers gated per phase is still open, and the param
-store's IR_L/IR_R + 67.78 mm extrinsic is unexplained by measurement.
+Decoded state (2026-12-04, corrected the same night by the vendor
+manual - https://wiki.creality.com/en/3d-scanner/pika-series/manual):
+the Pika carries TWO 3D (IR) cameras, ONE DOE projector and an RGB
+camera. The stream alternates the two cameras' views (slot tags
+3340/3084), and the A/B line-sets are ONE projected pattern seen
+from the two of them. The A/B separation (426 px at 150 mm, 287 at
+200, 29 at 400) is therefore stereo disparity of that pattern, with
+an apparent convergence near 425 mm (toed-in pair); a parallel
+67.78 mm baseline does not reproduce those three numbers, so the
+store's extrinsic is a lead, not a measurement. Which side tag is
+which camera is settled per cover run, not assumed (a side cover
+blacking one stream = a hand over that camera's lens).
 
-So the "implied baseline" printout below measures pattern-phase
-separation until a real camera baseline is established on the bench.
+The "implied baseline" printout below is thus a candidate stereo
+estimate - provisional until the offsets are tied to honest tape
+distances and the toe-in is fitted.
 
 This driver decodes what it can with the cheapest decisive evidence:
 cover one window and see which frames go dark and which set survives.
@@ -29,10 +32,11 @@ Modes:
   analyze (no hardware, any recordings):
     tools/pika_dualcam_test.py --analyze REC [REC ...] [--distance-mm D]
       groups frames by slot tag, reports the stream period, the column
-      offset between view groups (pattern-phase separation, see above),
-      which group goes black per cover run (per-frame max, not group
-      means), and - labelled as such - what baseline the offsets would
-      imply IF they were camera disparity
+      offset between view groups (candidate stereo disparity, see
+      above), which group goes black per cover run (per-frame max,
+      not group means), and - labelled as such - what baseline the
+      offsets would imply if read as camera disparity at the typed
+      distance
 
 The distance is TYPED from the tape reading, not the requested placement
 (BENCH-02 lesson): an absolute claim keyed to a requested number is off
