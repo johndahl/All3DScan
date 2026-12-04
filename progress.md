@@ -75,6 +75,47 @@ written up under "Milestone 2 acceptance" below.
 | 5 Laser depth offline | **the tool exists and has been run on real captures** — `pika_depth.py` reconstructs a distance the fit never saw and validates it, and the window previews one recorded capture. **Not qualified**: no stepped or curved target has been reconstructed, no observation has been rejected on purpose to see what happens, the lateral scale has never been measured so XYZ is provisional where depth is right, and the float-millimetre audit has not been done |
 | 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
+## 2026-12-05 (latest) — first live clouds on the bench unit; the phone back is the shaped-target problem again
+
+**Run three worked.** 109 logged results: 33 came back as clouds, up to
+**3,223 points** per window, `Matched 7 of 7 lines by position`. On the
+flat surface near the phone, live reconstruction now works on the bench
+unit - the first clouds the operator has seen from a live session. The
+run interleaves refusal and success with where the unit points, which
+is itself the diagnosis.
+
+**The phone back: two causes, both already known problems wearing new
+clothes.**
+
+- *Physical* (observed from the logged frames): a black glossy phone
+  back is a mirror at this wavelength. The difference image of a phone
+  window shows the ~88 px fan grid **plus doubled lines 9-13 px apart**
+  (clusters at 610/619, 697/707) - specular ghosts - with local
+  brightness reaching 255 while the diffuse scene sits at 16. Diffuse
+  return from the glass is thin and angle-dependent; no calibration
+  fixes a surface that reflects like metal.
+- *Policy* (observed from the log): 68 of 109 results refused with
+  "this scene traced line-7 (…line-13), which the calibration has no fit
+  for". The ghost doubles and second-fan tracks become extra traced
+  tracks; the identity rule refuses the whole window rather than guess
+  over them. That is exactly the standing gap - five+ fan lines have no
+  identities (the calibration knows line-0..line-6), and per-track
+  identity (step 10) is what consumes extras instead of choking on
+  them.
+
+**What this run establishes.** The pairing fix holds on the bench (no
+behind-asymptote families in run three), the logger records refused
+windows for post-mortem, and the live pipeline reconstructs flat
+surfaces at bench distance with thousands of points per window. What
+stands between this and shaped-target scanning is unchanged: line
+identities beyond 6 in the calibration, and per-track identity.
+
+**Unresolved, stated:** whether an *identities-complete* calibration
+would reconstruct the phone back at all - the specular ghosts may
+survive as tracks even with every fan line named. The test is a
+matte-finished object of known shape at bench distance (a phone with a
+matte case), not more fitting.
+
 ## 2026-12-05 (latest) — second live run: pairing is a tag rule, not a level rule, and the wall sat at 160 mm
 
 **Run two produced evidence.** The naming fix worked: six recordings
