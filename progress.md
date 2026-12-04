@@ -75,6 +75,84 @@ written up under "Milestone 2 acceptance" below.
 | 5 Laser depth offline | **the tool exists and has been run on real captures** — `pika_depth.py` reconstructs a distance the fit never saw and validates it, and the window previews one recorded capture. **Not qualified**: no stepped or curved target has been reconstructed, no observation has been rejected on purpose to see what happens, the lateral scale has never been measured so XYZ is provisional where depth is right, and the float-millimetre audit has not been done |
 | 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
+## 2026-12-05 (latest) — live reconstruction gets a debug log, and labelled periods stop being silently discarded
+
+**Reported.** "In the app, when it reconstructs, almost always a warning
+comes up. Investigate, and add a log that collects frames and warnings so
+this is debuggable."
+
+**What the investigation found (derived from the code, pinned by tests
+after).** The banner vocabulary has three sources and they were easy to
+conflate:
+
+1. *"Experimental Pika preview — metric scale unverified."* shown under
+   every successful live result. That one is a standing honesty label, by
+   design (the lateral scale has never been audited) — not a fault.
+2. *"gathering periods… N/8 usable of M seen — cannot tell the lit half
+   from the ambient one".* On the bench unit this is where the real bug
+   lived. `_offer_live_reconstruct` kept only periods whose pane ordering
+   came from level evidence (ordering `"level"`). A period the device
+   labels with its camera tags (3084/3340 — what the bench unit does)
+   orders its panes by tag and reports ordering `"cameras"` — so **every
+   labelled period was rejected**, no matter how clear the level votes
+   were. A tagged stream could never gather a single period: the banner
+   sat on "gathering periods…", and any reconstruction the operator saw
+   alongside a warning came from elsewhere. The rejection reason shown
+   ("cannot tell the lit half") was also wrong for this case — the app
+   *can* tell, from the pooled slot votes it was already keeping for the
+   panes; it just never consulted them for reconstruction.
+3. *"Nothing reconstructed: <reason>"* refusals — the interesting ones,
+   which until now left nothing behind: the words vanished with the next
+   period and the frames that produced them were never on disk.
+
+**Fixed (2).** Reconstruction pairing is separated from pane ordering:
+`_pika_recon_pair` orders the two buffers by the evidence that actually
+means "lit" — the pooled level votes over the device's tags for a
+labelled period (the same `_pika_slot_votes` the display uses, the same
+semantics as `pika_replay.observations`' level clustering offline), and
+the learned orientation for an unlabelled one. Tags name buffers, not
+light: which tag carries the light moves (108/210 measurements), so a
+tagged period with undecided votes stays correctly refused rather than
+guessed. Pane ordering (`_stable_pika_pair`) is untouched.
+
+**Added.** `gui_python/pika_debug_log.py` — a standing `LiveDebugLog`:
+- `debug_logs/live-<stamp>/log.jsonl`, one JSON line per live
+  reconstruction: status, seconds, point/traced/fitted/matched counts,
+  rejection counts, the problems list verbatim, the exact warning, the
+  calibration path and its status; failures log too, and gathering
+  reasons log once per *change* (they repeat every frame). Warning
+  frequency is now countable without opening a frame.
+- For every warned or failed result, the exact periods that produced it
+  are written as a `pika_capture.py --out`-format recording (`frames.raw`
+  + `manifest.json`) — including the device's camera tag as a UVCH-shaped
+  metadata record when the period arrived labelled — so **the unchanged
+  offline tools replay them**: `pika_look.py`, `pika_depth.py
+  --calibration …`, or the app's File ▸ Open Pika capture. Clean results
+  log a line and keep no frames; at most 6 recordings per session (the
+  ~40 MB kind), oldest deleted; log lines never pruned.
+- File ▸ Open Pika live debug log… opens the folder; the session's
+  README.txt states the replay commands.
+
+**Gate.** "Any warning during live reconstruction leaves frames on disk
+replayable by the existing offline tools" is pinned by tests, at two
+levels: the logger's output round-trips through `pika_replay.load_
+recording` + `observations` with the lit frames landing lit and the
+camera tags surviving to `pika_depth.camera_tag_of` (5 tests + eviction,
+clean-skip, note dedup, session restart — 8), the pairing rule by 4
+`_pika_recon_pair` tests (swapped arrival order, split votes, unlabelled
+orientation, tagged-never-falls-back-to-arrival), and 2 window-level
+tests that the real `_on_live_reconstructed` handler logs and saves.
+
+**Suites.** GUI 312 OK (15 skipped, +14 new). No engine, tools or
+protocol change; Rust untouched.
+
+**Unresolved.** Whether the operator's app sessions were in case 2
+(tagged stream never gathering) or case 3 (real refusals) — the log now
+answers that on the next run; nothing on disk yet says which. And case 1
+stays: until the lateral audit exists, every clean live result carries
+the unverified-scale line, and that is correct behaviour, not a bug to
+fix.
+
 ## 2026-12-05 (later still) — per-camera reconstruction closes parity and ships its artifact
 
 **Observed.** The three long-red `SummarizeRustParityTests` errors

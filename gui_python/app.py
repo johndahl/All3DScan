@@ -77,6 +77,7 @@ from settings_dialog import SettingsDialog
 from theme_dialog import CustomThemeDialog
 from panels import CameraPanel, ModelPanel, ScanModel, ScanPanel, ScanState, Viewport, tint
 from pika_levels import pattern_level_delta
+import pika_debug_log
 from viewport3d import image_pixels
 from widgets import RibbonGroup
 
@@ -965,6 +966,21 @@ class MainWindow(QMainWindow):
         self._live_recon_active = False
         self._live_recon_busy = False
         self._live_periods: deque = deque(maxlen=self.LIVE_PERIOD_WINDOW)
+        #: The device's (darker_tag, lit_tag) for each kept period, when the
+        #: device tagged it - kept index-aligned with `_live_periods` so a
+        #: warned result's frames can be written out with their camera tags
+        #: intact and replayed per camera offline. None entries mean the
+        #: period came unlabelled.
+        self._live_period_slots: deque = deque(maxlen=self.LIVE_PERIOD_WINDOW)
+        #: What went into the newest sent job (periods, slots, calibration),
+        #: kept so the answer - or its failure - can be logged with the
+        #: exact frames that produced it.
+        self._live_sent: tuple | None = None
+        #: The standing debug log for live reconstruction: one line per
+        #: result in debug_logs/<session>/log.jsonl, plus the periods of
+        #: every warned result as a replayable recording. See
+        #: pika_debug_log.
+        self._debug_log = pika_debug_log.LiveDebugLog()
         self._live_seen = 0  # periods arrived since live started, usable or not
         self._last_live_recon = 0.0
         self._live_token = 0
@@ -1263,6 +1279,12 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.open_item)
         file_menu.addAction(self.save_item)
         file_menu.addAction(self.open_capture_item)
+        self.debug_log_item = item(
+            "Open Pika live &debug log\u2026", self._open_live_debug_log,
+            tip="The folder where live reconstruction logs its warnings, and "
+                "keeps the frames behind each warned result, for replay with "
+                "the offline tools.")
+        file_menu.addAction(self.debug_log_item)
         file_menu.addSeparator()
         file_menu.addAction(self.export_step_action)
         file_menu.addAction(self.export_action)
@@ -1931,6 +1953,9 @@ class MainWindow(QMainWindow):
                 return
             self._live_recon_active = True
             self._live_periods.clear()
+            self._live_period_slots.clear()
+            self._live_sent = None
+            self._debug_log.new_session()
             self._live_seen = 0
             self._live_recon_busy = False
             self._live_framed = False
@@ -1945,6 +1970,8 @@ class MainWindow(QMainWindow):
         kept as a model."""
         self._live_recon_active = False
         self._live_periods.clear()
+        self._live_period_slots.clear()
+        self._live_sent = None
         self._live_seen = 0
         self._live_token += 1
         if keep:
@@ -1984,24 +2011,59 @@ class MainWindow(QMainWindow):
             "as_read_back": {str(int(prop)): int(value) for prop, value in read_back},
         }
 
+    def _pika_recon_pair(self, shot: PikaPreview):
+        """The period's two buffers ordered (darker, lit) for reconstruction,
+        the device's tags for those buffers when it gave any, and - when they
+        cannot be ordered - why not.
+
+        The panes and the subtraction answer different questions. The panes
+        follow the device's tag, which names the same buffer every period.
+        The subtraction needs to know which half carries the projector's
+        light, and the tags do not say that: which tag's stream the light
+        lands on moves (measured over 210 periods, 108 times). So a tagged
+        period is ordered by the pooled level votes - the same evidence
+        `pika_replay.observations` clusters offline to label a recording's
+        lit frames - and an unlabelled one by the orientation the levels
+        learned. A period whose darker half is not settled comes back None:
+        reconstruct subtracts ambient from lit, and a guessed order is a
+        subtracted pattern.
+        """
+        if shot.slots_validated and shot.slots is not None:
+            dim = self._pika_dimmer_slot()
+            if dim is None or dim not in shot.slots:
+                return None, None, "slot"
+            first, second = shot.slots
+            if dim == first:
+                return (shot.first, shot.second), (first, second), None
+            return (shot.second, shot.first), (second, first), None
+        if self._pika_orientation == 1:
+            return (shot.first, shot.second), None, None
+        if self._pika_orientation == -1:
+            return (shot.second, shot.first), None, None
+        return None, None, "arrival"
+
     def _offer_live_reconstruct(self, shot) -> None:
-        """Keeps a confidently-labelled period and, when enough have gathered
+        """Keeps a confidently-ordered period and, when enough have gathered
         and none is in flight, sends them to the worker.
 
-        Only a period whose darker half is known — ordering "level" — is kept:
-        reconstruct subtracts ambient from lit, and a period whose halves are
-        only ordered by the device's slot numbers, or by arrival, would have
-        that subtraction guessed at. Such a period is skipped, not reversed.
-        One job at a time: a period that arrives while one runs is kept for the
-        next, never queued behind it."""
+        Only a period whose darker half is known is kept, whichever way
+        that knowledge came: pooled level votes over the device's tags for
+        a labelled period, learned orientation for an unlabelled one (see
+        `_pika_recon_pair`). Ordering by tag alone - which pane holds which
+        camera - says nothing about which half is lit, and a period whose
+        halves are only ordered that way, or by arrival, is skipped, not
+        reversed. One job at a time: a period that arrives while one runs
+        is kept for the next, never queued behind it."""
         if not self._live_recon_active or self._live_calibration is None:
             return
         self._live_seen += 1
-        left, right, _difference, ordering = self._stable_pika_pair(shot)
-        if ordering != "level":
-            self._note_live_rejected(shot, ordering)
+        pair, tags, why = self._pika_recon_pair(shot)
+        if pair is None:
+            self._note_live_rejected(shot, why)
             return
-        self._live_periods.append((left.copy(), right.copy()))
+        darker, lit = pair
+        self._live_periods.append((darker.copy(), lit.copy()))
+        self._live_period_slots.append(tags)
         if self._live_recon_busy or len(self._live_periods) < self.LIVE_RECON_MIN_PERIODS:
             return
         now = time.perf_counter()
@@ -2010,28 +2072,34 @@ class MainWindow(QMainWindow):
         self._last_live_recon = now
         self._live_recon_busy = True
         self._live_token += 1
+        self._live_sent = (list(self._live_periods),
+                           list(self._live_period_slots),
+                           str(self._live_calibration))
         self.live_reconstruct_requested.emit(
             self._live_token, list(self._live_periods), str(self._live_calibration),
             self._live_illumination(), None)
 
-    def _note_live_rejected(self, shot, ordering: str) -> None:
+    def _note_live_rejected(self, shot, why_not: str) -> None:
         """Says, while still gathering, why the arriving periods are not being
         used — so a stream that will never reconstruct says so instead of sitting
         on "gathering periods…". A period is only usable once the app has settled
-        which half carries the projected line pattern ("level"), which needs the
-        projector putting a real pattern on one half. Only spoken while there
-        is nothing to show yet, so it never overwrites a cloud or a real result.
+        which half carries the projected line pattern, which needs the projector
+        putting a real pattern on one half. Only spoken while there is nothing to
+        show yet, so it never overwrites a cloud or a real result. The reason is
+        logged whatever is shown: "almost always warns" is only debuggable if
+        the reasons are countable.
         """
         if self._live_periods:
             return
         if abs(self._pika_level_delta(shot)) <= self.PIKA_LEVEL_MARGIN:
             why = ("neither half of the frame carries a clear line pattern — is "
                    "the projector on, and bright enough at this exposure?")
-        elif ordering == "slot":
+        elif why_not == "slot":
             why = ("the lines are there but the app has not yet settled which "
                    "half is the lit one — give it a few more periods")
         else:
             why = "cannot tell the lit half from the ambient one"
+        self._debug_log.log_note(why, seen=self._live_seen)
         self.camera_panel.show_pika_live(
             f"gathering periods… {len(self._live_periods)}/"
             f"{self.LIVE_RECON_MIN_PERIODS} usable of {self._live_seen} seen — {why}")
@@ -2052,6 +2120,10 @@ class MainWindow(QMainWindow):
         self._live_recon_busy = False
         if token != self._live_token or not self._live_recon_active:
             return
+        if self._live_sent is not None:
+            sent_periods, sent_slots, sent_calibration = self._live_sent
+            self._debug_log.log_result(sent_periods, sent_calibration,
+                                       preview, seconds, slots=sent_slots)
         cloud = preview.get("cloud")
         if cloud is None:
             warning = preview.get("warning") or "Nothing reconstructed."
@@ -2104,7 +2176,30 @@ class MainWindow(QMainWindow):
         self._live_recon_busy = False
         if token != self._live_token or not self._live_recon_active:
             return
+        if self._live_sent is not None:
+            sent_periods, sent_slots, sent_calibration = self._live_sent
+            self._debug_log.log_failure(sent_periods, sent_calibration, reason,
+                                        slots=sent_slots)
         self.camera_panel.show_pika_live(f"reconstruction failed: {reason}")
+
+    def _open_live_debug_log(self) -> None:
+        """Opens the live reconstruction debug log folder.
+
+        The folder exists only once something has been logged - an app that
+        never reconstructed leaves no folder behind - so with nothing logged
+        this says so rather than opening an empty directory. The session's
+        README states what the files are and how to replay them."""
+        directory = self._debug_log.session_dir
+        if self._debug_log.last_error:
+            self.statusBar().showMessage(
+                f"debug log: {self._debug_log.last_error}", 8000)
+            return
+        if directory is None:
+            self.statusBar().showMessage(
+                "debug log: nothing logged yet - start a live "
+                "reconstruction", 5000)
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
 
     #: The most points offered to the colour overlay. It only has to cover
     #: the object on a preview-sized image; the rest is wasted work.

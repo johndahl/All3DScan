@@ -28,3 +28,6 @@ build-test/
 
 # Editor lock files, from opening a document in place
 .~lock.*#
+
+# Live reconstruction debug logs: local evidence, not repo content.
+debug_logs/

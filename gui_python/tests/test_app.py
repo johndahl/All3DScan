@@ -3389,6 +3389,65 @@ class PikaLiveReconstructionTests(WindowTestCase):
         normals = np.tile([0.0, 0.0, -1.0], (n, 1)).astype(np.float32)
         return (points, colors, normals, None)
 
+    def test_a_warned_result_leaves_a_log_line_and_replayable_frames(self):
+        """The standing debug log: the frames behind a warned live result
+        must survive the run in a form the offline tools replay unchanged.
+        The log is redirected at a temp folder - the test must not litter
+        the repo's debug_logs/."""
+        import pika_debug_log
+        window = self.open_window()
+        log_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, log_dir, True)
+        window._debug_log = pika_debug_log.LiveDebugLog(root=log_dir)
+        periods = [(np.full((6, 8), 10, np.uint8),
+                    np.full((6, 8), 60, np.uint8))] * 3
+        window._live_sent = (periods, [(3340, 3084)] * 3, "some/cal.json")
+        token = self.arm(window)
+        window._on_live_reconstructed(
+            token, {"cloud": None, "status": "refused",
+                    "problems": ["no calibration applies to this scene"],
+                    "warning": "Nothing reconstructed: no calibration applies",
+                    "result": {"points": [], "counts": {},
+                               "matching": {"traced": 7, "fitted": 7,
+                                            "matched": 0}}}, 0.2)
+        session = window._debug_log.session_dir
+        self.assertIsNotNone(session, window._debug_log.last_error)
+        line = json.loads((session / "log.jsonl").read_text().strip())
+        self.assertEqual(line["problems"], ["no calibration applies to this scene"])
+        self.assertEqual(line["traced"], 7)
+        recordings = sorted(session.glob("frames-*"))
+        self.assertEqual(len(recordings), 1)
+        # And the frames replay with the unchanged offline tools.
+        sys.path.insert(0, str(Path(app.__file__).resolve().parents[1]
+                               / "tools"))
+        import pika_replay
+        loaded = pika_replay.load_recording(str(recordings[0]))
+        found, rejects, _summary = pika_replay.observations(loaded)
+        self.assertEqual(rejects, [])
+        self.assertEqual(len(found), 3)
+
+    def test_a_clean_result_logs_no_frames(self):
+        import pika_debug_log
+        window = self.open_window()
+        log_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, log_dir, True)
+        window._debug_log = pika_debug_log.LiveDebugLog(root=log_dir)
+        periods = [(np.full((6, 8), 10, np.uint8),
+                    np.full((6, 8), 60, np.uint8))]
+        window._live_sent = (periods, None, "some/cal.json")
+        token = self.arm(window)
+        window._on_live_reconstructed(
+            token, {"cloud": self.cloud(), "status": "preview",
+                    "warning": "Experimental Pika preview - metric scale "
+                               "unverified.",
+                    "result": {"points": [{}] * 40, "counts": {},
+                               "matching": {"traced": 7, "fitted": 7,
+                                            "matched": 7}}}, 0.2)
+        session = window._debug_log.session_dir
+        self.assertEqual(list(session.glob("frames-*")), [])
+        self.assertEqual(len((session / "log.jsonl").read_text().splitlines()),
+                         1)
+
     def test_a_cloud_takes_down_the_warning_an_empty_result_left_up(self):
         window = self.open_window()
         token = self.arm(window)
