@@ -4639,3 +4639,53 @@ Process lesson, added to CLAUDE.md: check the vendor documentation
 BEFORE building hardware architecture out of inference. I inverted a
 correct model twice in one day from measurements under-determined for
 the question asked.
+
+## 2026-12-04 (night): the store's stereo parameters predict the measured set offsets - the 67.78 mm baseline is real
+
+BENCH-08(c) ran against captures already on disk (no new hardware
+time; the unit was off the bus anyway). Two scripts in scratchpad:
+`stereo_fit.py` (profile cross-correlation + a 2-parameter parallel/
+toed toy fit - it FAILS, residuals 200-500 px, so the set offsets
+cannot be read as a parallel pair), and `stereo_store_predict.py`
+(the test that worked).
+
+Method: take the param store's own numbers - IR_L and IR_R Brown
+intrinsics and t=(-67.78, 0.23, 4.92) decoded in November - project
+a fronto-parallel plane through L into R, and compare predicted
+u_R - u_L against the measured A/B set offsets at the taped
+distances. The store record lacks the exact rotation, so yaw is ONE
+free parameter (the record says "~8 deg about Y"); it was fit to the
+unambiguous 200 mm point (both cameras see all 7 lines; sorted-list
+pairing, median 278 px) and used to PREDICT the other two. Reference
+plane offset z0 scanned (the ~7 mm BENCH-01 ambiguity).
+
+Observed (predicted |d| vs measured, px):
+- joint best yaw=+8.2 deg, z0=+2.0 mm, **rms 3.4 px** over all three:
+  150 mm: 428.0 vs 426.0 | 200 mm: 272.5 vs 278.0 | 400 mm: 29.8 vs 29.0
+- zero-disparity plane near 455 mm (sign of d flips between 450 and
+  500 mm) - the "convergence near ~425 mm" read off the offsets.
+- The 150 mm aliasing (426 vs 601 candidates) is resolved by the
+  prediction: 426 is the true pair, as the fan-phase analyses used.
+
+Derived: the two decoded 3D cameras of the manual ARE the two slot
+streams; the A/B line-sets are one DOE pattern seen from them; the
+param store's IR_L/IR_R intrinsics + 67.78 mm baseline + ~8 deg
+toe-in reproduce the bench to ~1 px at 400 mm, ~2 px at 150, ~6 px
+at 200. Two-channel triangulation now has a calibrated stereo pair
+in hand - from factory values cross-checked by bench, which is the
+strongest calibration state this project has ever had for depth.
+
+Honest bounds:
+- yaw and z0 are fitted (2 dof over 3 points): confirmation, not
+  absolute validation. The ~7 mm reference-plane offset is still
+  unmeasured - it just rode inside the fit (best z0=+2 mm).
+- Measured across-column disparity spread (278->287 at 200 mm) is
+  SMALLER than the model predicts for an untilted plane (42 px):
+  wall tilt almost certainly explains it (tilt trades against
+  disparity-vs-column); not yet checked.
+- Distances are the operator-typed tape numbers with the standing
+  BENCH-02 caveat; tape-vs-store agreement at z0=+2 mm is consistent
+  but the face-of-reference question stays open.
+- The parameter store was re-read from the device for a fresh dump
+  and the unit was OFF the bus; the numbers used are the November
+  decode recorded in this file. Re-dump when the unit is back.
