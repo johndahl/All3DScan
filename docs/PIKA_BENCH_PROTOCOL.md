@@ -1231,3 +1231,123 @@ numbers go into the calibration's provenance.
 5. Score as above; fill the sheet; the verdict line is one of
    `exposure-honest-full-range`, `exposure-honest-banded` (say the
    band) or `exposure-pinned`.
+
+## BENCH-10 - the honest-distance walk: per-camera, full-fan, tape-read (NOT RUN)
+
+**What it decides.** Whether the calibration can name what the scenes
+actually trace. Three refusals, one cause:
+
+- Every shaped-scene live session since 2026-12-05 refused on
+  identity - 138 windows in `live-2026-12-04-182316` alone - because
+  the scenes trace physical lines 7 and up and the m4/m5 artifacts
+  name lines 0-6 only. The m5-sweep flat captures trace exactly 7
+  tracks at every distance 150-300 mm: the calibration never saw
+  line 7, so it can never name it.
+- The 2026-12-05 BENCH-07 re-run (ball at ~180 mm) decoded two
+  surfaces and matched 7 of 8 tracks; the eighth (cols ~905-927, arc
+  617) is a genuine line 7 brought into the field by the ball's
+  nearness. It refused correctly, and it is the last thing standing
+  between that fixture and a scored ball.
+- m4's per-camera fit left IR_L with two distances (no holdout
+  possible): a coverage gap, not a code gap.
+
+It also carries BENCH-02's unresolved caveat: distances typed AS READ,
+never as requested. That is what makes the written artifact honest,
+and it is why this walk - unlike BENCH-02 - does write a calibration.
+
+**Related finding (2026-12-05, no new bench time).** Re-running the
+old step5-ball capture's multi-surface decode showed round residuals
+of 66.6 and 42.9 px - far above the per-point 20 px tolerance, which
+a per-point check permits but no honest naming does. The track near
+mid 877 was named "line-6 at 350 mm"; by the line/depth alias formula
+that image position is where physical line 7 sits at ~350 mm. The
+old capture's "matched 11/11" is partly an alias naming. Fitting line
+7 is expected to make that track match by its real name and the
+round residuals collapse; if they do not, the walk failed its line
+coverage gate.
+
+**Driver.** Both halves exist:
+`tools/pika_collect_distance.py` walks the placements, asks for the
+tape reading per placement (stops and re-asks when it sits further
+than 15 mm from the requested placement - a misread guard, not a
+requested-value enforcement; the reading, not the request, is what
+the recording carries), captures lit + closed-gate control, and
+labels repeats `-r2`. `tools/pika_depth.py --calibrate <recordings>
+--per-camera` fits one model per IR camera - grouping by the
+metadata tag, never by fan grid (grids fold onto each other at some
+distances; `summaries_by_camera` records the caveat) - takes
+per-camera intrinsics from `resources/pika_stereo_store.json`, and
+writes one artifact routing both cameras.
+
+**Line-coverage rule, fixed before any capture is taken.** A
+placement counts only if the tool's scene readout shows every line
+that any other placement shows - the rightmost line in particular.
+A placement where the fan clips at the sensor edge is re-aimed and
+retaken; a walk fitted on inconsistent line sets produces an
+artifact that names a different fan per line. Record lines-traced
+per placement in the sheet.
+
+**Gate, fixed before readings.**
+1. Per-camera holdout (250 mm held out) recovered within **10 mm**
+   worst, each camera scored separately - the m4 gate, now paid per
+   camera instead of blended.
+2. The artifact names at least 8 lines per camera, and the
+   lines-traced column shows the same count at every placement.
+   (If the flat wall genuinely shows fewer lines than the ball
+   scene, say so in the sheet - then the ball fixture still
+   refuses, and the walk's line gate says the scene, not the walk,
+   needs a wider fan view.)
+3. The fitted range spans at least 150-350 mm, so the shaped scenes'
+   ~330 mm walls are inside it rather than range-slack aliases.
+4. Distance coverage per camera: at least three fit distances plus
+   the holdout. The walk needs >= 4 distinct tape distances;
+   150/200/250/300/350 with 250 held out leaves four.
+
+**Procedure.**
+1. Unit audit (`pika_state.py`): state clean, every emitter gate 0,
+   mode `Laser Lines Scan`, exposure at the device default 1000.
+2. Clear the scene: flat matte wall filling the view, the ball and
+   any object out of frame, scanner roughly square to the wall.
+   This is a calibration walk - no shaped target in any capture.
+3. Run the walk at the exposure the shaped test will use (300), so
+   tonight's fit and tonight's ball share one exposure and BENCH-09
+   measures nothing that rides into this verdict:
+
+   ```
+   tools/pika_collect_distance.py --session captures/bench10-walk \
+       --distances 150 200 250 300 350 --repeats 1 \
+       --holdout-mm 250 --exposure 300
+   ```
+
+   For each placement: place, clamp, read the tape, type what the
+   tape says (BENCH-02's rule - if the tool re-asks, re-read the
+   tape, do not re-type the request). Add 400 if the tape reaches
+   and the fan stays fully in frame.
+4. After each capture, note the lines-traced count from the tool's
+   readout against the coverage rule. Retake any placement that
+   clipped the fan.
+5. Restore exposure 1000, gates to 0, confirm with the audit.
+6. Fit the artifact, per camera, curves tracer (what live uses):
+
+   ```
+   tools/pika_depth.py --calibrate captures/bench10-walk/flat-* \
+       --per-camera --tracer curves --holdout-mm 250 \
+       --write captures/bench10-walk/depth_calibration_bench10_percam.json
+   ```
+
+   Record per-camera holdout rms, the line count named per camera,
+   and the fitted range in the sheet.
+7. Verdict line: `walk validated` (all four gates) or the failed
+   gate(s) named. A validated artifact goes to
+   `captures/README.md` with hashes.
+8. Then, and only then, the BENCH-07 part 2 re-run against this
+   artifact (`--calibration
+   captures/bench10-walk/depth_calibration_bench10_percam.json`) at a
+   taped ball distance - with line 7 named, the fixture should decode
+   8/8 and score.
+
+**What this walk pays for, in refusals already counted:** 138
+line-7+ shaped-scene windows, 23/55 out-of-range live windows, the
+BENCH-07-rerun eighth track, and IR_L's missing holdout. What it
+cannot pay for: aliases of lines the flat wall never shows (gated by
+rule 2), and the lateral scale, which remains unaudited.

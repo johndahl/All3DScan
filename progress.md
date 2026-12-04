@@ -5553,3 +5553,53 @@ Unresolved: the part 2 bench verdict (operator run); the 9.1 mm
 pole/tape gap needs the honest-distance walk to become a statement
 about millimetres rather than about keyed placements; BENCH-04/05-style
 tube and box targets are optional in the procedure but not captured.
+
+## 2026-12-05 (latest) — BENCH-07 re-run refused on a real line 7; the old ball decode carries an alias; BENCH-10 written
+
+The re-run at ~180 mm refused. Diagnosed from the capture on disk, no
+new bench time, and the answer is not a code fault.
+
+**The decode works; the naming runs out.** The multi-surface walk on
+`captures/bench07-rerun/ball-lit` separated the two surfaces cleanly -
+wall at median 238.6 mm (tracks 0,2,4,6 -> lines 1,2,3,6) and the
+ball face at median 283.9 mm (tracks 1,3,5 -> lines 1,2,3) - 7 of 8
+tracks matched by position. The eighth track (cols 905-927, arc 617)
+is a genuine **physical line 7**: at 180 mm the ball scatters the
+eighth DOE line into the sensor's field, and every m5-sweep flat
+capture at 150-300 mm traces exactly 7 tracks. The calibration never
+saw line 7, so it cannot name it, and the refusal is the identity
+rule doing its job. Same mechanism, same cause, as the 138
+shaped-scene live refusals.
+
+**Correction to the old step5-ball result.** Re-running that
+capture's decode showed round residuals of 66.6 and 42.9 px - inside
+the per-point 20 px tolerance, but not by any honest naming. The
+track near mid 877 was named "line-6 at 350 mm"; by the line/depth
+alias relation that image position is where line 7 sits at ~350 mm.
+The "matched 11/11" headline is partly an alias naming. The sphere
+score stands as a diagnostic (it lives in the front band, and the
+placement was keyed anyway), but the wall half of that cloud was
+mislabelled. Fitting line 7 should name it truly and collapse the
+residuals; that is now a falsifiable expectation of the walk.
+
+**BENCH-10 written** (`docs/PIKA_BENCH_PROTOCOL.md`): the
+honest-distance walk - flat wall, no ball, >= 4 distinct tape
+placements (150/200/250/300/350 at exposure 300), distances typed AS
+READ (BENCH-02's rule; this time the artifact gets written, because
+the distances are honest), fitted **per camera by tag** with
+store intrinsics, curves tracer. Gates fixed before readings:
+per-camera holdout <= 10 mm; the artifact names >= 8 lines per
+camera AND the lines-traced count is equal at every placement (a
+placement that clips the fan is retaken - this gate also decides
+whether the ball scene's line 7 is reachable from flat-wall
+captures at all); fitted range spans 150-350 mm; >= 3 fit distances
+plus holdout per camera. Both drivers already exist
+(`pika_collect_distance.py`, `pika_depth.py --per-camera`). The
+BENCH-07 part 2 verdict runs against the walk's artifact.
+
+Unresolved: whether the flat wall at any pose shows 8+ lines (the
+ball scene showed 14 observed lines per observation, the flat walls
+never traced more than 7 - if the walk's line gate fails, the scene
+needs a wider fan view, and line 7 stays unnamed either way); the
+walk itself; then the ball re-run at a taped distance, expected 8/8
+and scored.

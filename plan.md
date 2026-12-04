@@ -525,7 +525,14 @@ Drive-down list, dependencies at the foot:
    (item 3's consequence); live routing argues from content, and
    the per-camera FITS group by tag with that caveat recorded in
    `summaries_by_camera`.
-6. [ ] **Honest-distance walk** (folds BENCH-02's tape caveat into
+6. [ ] **Honest-distance walk** - now written as **BENCH-10** in
+   `docs/PIKA_BENCH_PROTOCOL.md` (drivers exist:
+   `pika_collect_distance.py` + `pika_depth.py --per-camera`). The
+   2026-12-05 BENCH-07 re-run refused on its 8th track - a genuine
+   physical line 7 the flat-card calibration never saw (m5-sweep
+   captures trace exactly 7 lines at every distance) - so this walk
+   also names lines 7+ and gates on line coverage at every
+   placement. (folds BENCH-02's tape caveat into
    BENCH-08 (c)): distances typed AS READ, per camera, several
    placements; derive each camera's housing-face-to-camera-plane z0
    (the ~7 mm reference ambiguity lives here), re-fit yaw and z0
