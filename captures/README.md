@@ -344,8 +344,11 @@ tracers stop at the silhouette.
 the curves-tracer calibration over `m5-sweep` flat-150/200/300mm and
 their -r2 repeats (exposure 300, no holdout, fitted 150-300 mm,
 supported 120-330 mm), rebuilt reproducibly with
-`pika_depth.py --calibrate <six captures> --tracer curves --write
-...`. With it, `ball-lit` reconstructs in both implementations:
+`pika_depth.py --calibrate <six captures> --tracer curves --intrinsics
+resources/pika_stereo_store.json --write ...` (the store's ir_left
+node gives the reconstruction its XYZ; store vs 4027 cx differs by
+128 px and neither is laterally audited - recorded in
+`load_intrinsics`). With it, `ball-lit` reconstructs in both implementations:
 11/11 tracks, ~1000 points, wall at 328-330 and nearer surfaces at
 165-207 mm sharing line identities (`scratchpad/step10_replay.py`,
 pinned by `MultiSurfaceReconstructParityTests`). The distances are

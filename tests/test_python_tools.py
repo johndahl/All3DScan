@@ -9670,5 +9670,90 @@ class PikaDualcamDecodeTests(unittest.TestCase):
             self.dual.analyze([rec], distance_mm=100.0, fpx=100.0)
 
 
+class ShapeScoringTests(unittest.TestCase):
+    """Step 11's scorer, on clouds with the shape AND a wall in them.
+
+    The tolerances under test are the ones fixed in the tool's
+    docstring before any bench reading: cluster >= 30 inliers at
+    0.5 mm, radius within max(1.5 mm, 10%), pole within 10 mm, step
+    separation within max(5 mm, 3%) with <= 2% of the cloud strictly
+    between the planes.
+    """
+
+    def setUp(self):
+        import importlib
+        import os
+        import sys
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..',
+                                        'tools'))
+        self.shape = importlib.import_module('pika_shape_test')
+        self.assumeTrue = self.failureException  # noqa: keep flake quiet
+
+    def _wall(self, n=200, z=330.0, tilt=0.05):
+        import numpy as np
+        rng = np.random.default_rng(7)
+        x = rng.uniform(-60, 60, n)
+        y = rng.uniform(-40, 40, n)
+        return np.column_stack([x, y, z + tilt * x
+                                + rng.normal(0, 0.2, n)])
+
+    def _ball(self, center, r, n=80):
+        import numpy as np
+        rng = np.random.default_rng(11)
+        v = rng.normal(size=(n, 3))
+        v /= np.linalg.norm(v, axis=1)[:, None]
+        v[:, 2] = -np.abs(v[:, 2])  # front-facing cap (toward the camera)
+        v /= np.linalg.norm(v, axis=1)[:, None]
+        return np.array(center) + r * v
+
+    def test_sphere_inside_a_wall_cloud_scores_ok(self):
+        import numpy as np
+        ball = self._ball((0.0, 0.0, 195.0), 20.0)
+        cloud = np.vstack([ball, self._wall()])
+        self.assertTrue(self.shape.fit_sphere(cloud, 40.0, 175.0, 'syn'))
+
+    def test_a_wall_alone_scores_no_cluster(self):
+        self.assertFalse(self.shape.fit_sphere(self._wall(), 40.0, 175.0,
+                                               'syn'))
+
+    def test_cylinder_circle_fit_beats_the_mixed_cloud(self):
+        import numpy as np
+        rng = np.random.default_rng(3)
+        n = 90
+        th = rng.uniform(-1.2, 1.2, n)  # front-facing half shell
+        x = 25.0 * np.sin(th)
+        z = 200.0 - 25.0 * np.cos(th)  # axis at 200, front pole at 175
+        y = rng.uniform(-30, 30, n)
+        cloud = np.vstack([np.column_stack([x, y, z]), self._wall()])
+        self.assertTrue(self.shape.fit_cylinder(cloud, 50.0, 175.0, 'syn'))
+
+    def test_step_edge_separates_and_stays_clean(self):
+        import numpy as np
+        rng = np.random.default_rng(5)
+        near = np.column_stack([rng.uniform(-40, 40, 90),
+                                rng.uniform(-40, 40, 90),
+                                rng.normal(200.0, 0.3, 90)])
+        far = np.column_stack([rng.uniform(-40, 40, 90),
+                               rng.uniform(-40, 40, 90),
+                               rng.normal(230.0, 0.3, 90)])
+        self.assertTrue(self.shape.fit_step(np.vstack([near, far]),
+                                            30.0, 'syn'))
+
+    def test_interpolated_points_between_the_planes_fail_the_gate(self):
+        import numpy as np
+        rng = np.random.default_rng(5)
+        near = np.column_stack([rng.uniform(-40, 40, 90),
+                                rng.uniform(-40, 40, 90),
+                                rng.normal(200.0, 0.3, 90)])
+        far = np.column_stack([rng.uniform(-40, 40, 90),
+                               rng.uniform(-40, 40, 90),
+                               rng.normal(230.0, 0.3, 90)])
+        filler = np.column_stack([rng.uniform(-5, 5, 30),
+                                  rng.uniform(-40, 40, 30),
+                                  rng.uniform(205.0, 225.0, 30)])
+        self.assertFalse(self.shape.fit_step(np.vstack([near, far, filler]),
+                                             30.0, 'syn'))
+
+
 if __name__ == '__main__':
     unittest.main()

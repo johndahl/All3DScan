@@ -5494,3 +5494,62 @@ inversion, so there is no `depth_estimates` to hand over. The
 gauge fix covers range refusals; a scene refused at identity has
 genuinely measured no distance. Whether it should show anything at
 all there is a design question, not a bug.
+
+## 2026-12-05 (latest) — Step 11 scorer built; re-scoring the old ball capture, curves returns a 40 mm sphere and lines returns nothing
+
+Step 10 closed identity, so BENCH-07's capture can now be *scored*
+against the ball's known shape instead of just chased through the kill
+chain. What changed, and what it said.
+
+**The scorer (`tools/pika_shape_test.py`), tolerances fixed in its
+docstring before any reading.** Three shapes: sphere (cluster >= 30
+inliers within 0.5 mm; radius within max(1.5 mm, 10%) - a shape check,
+not a metrology check, because the lateral scale is unaudited; front
+pole within 10 mm of tape), cylinder (circle fit in the horizontal
+(x,z) plane, axis from the y extent - the tube is stood vertical on
+purpose), and step (two clusters >= 50 points, medians apart by the
+known step within max(5 mm, 3%), and <= 2% of the cloud strictly
+between the planes, each plane's own tilt measured as its p95 thickness
+plus 2 mm). The step gate scores the step 9 breakpoint policy AS
+OUTPUT: samples in the gap band can only come from an interpolating
+tracer. Five synthetic tests pin all three, including a negative that
+catches fabricated in-between points.
+
+**XYZ plumbing.** The fixture calibration now carries intrinsics, so
+reconstructions emit x_mm/y_mm instead of empty columns: `--intrinsics
+resources/pika_stereo_store.json` is accepted by `load_intrinsics`
+(store schema, takes the ir_left node, camera named in the artifact).
+Recorded in the code: the store's cx (645-648) and the 4027
+depth-intrinsic cx (518) disagree by 128 px; neither is audited
+laterally, and a mixed-stream fan fit is one image geometry anyway.
+
+**The first score (diagnostic: the 2026-12-04 capture, keyed
+placement, no new bench time).**
+- lines tracer: 158 points, ZERO in the taped front band - the band
+  tracer still produces no ball at all.
+- curves tracer: 787 of 1,018 points in the band; sphere **R = 19.63 mm
+  against the known 20 mm**, **204 inliers within 0.5 mm**, front pole
+  165.9 mm against the keyed 175 (inside the 10 mm gate; the m5-sweep
+  distances are keyed, not tape-read).
+That is the first time this pipeline has returned the shape of a
+non-flat object, and it says curves pass / lines fail on the same
+frames - exactly the evidence the step 7 tracer decision waits on,
+modulo the operator run (BENCH-07 part 2, numbered procedure added to
+the protocol: fresh taped capture in 200-280 mm, optional tube and box
+for the cylinder/step gates).
+
+**Method finding: a free sphere fit is not a shape search.** Kasa
+re-seeded on its own inliers converged on a R = 50 mm attractor built
+from the silhouette-blend tail (pixels where the arc grazes into the
+wall behind carry intermediate depths - a smooth contamination, not
+random noise). The scorer now seeds from the reconstruction's own
+nearest apex (pole-median and paraboloid seeds, best attractor by
+inlier count) - legitimate only because the procedure claims the ball
+is the nearest thing in frame, and that claim is written in the
+procedure.
+
+Tests: ShapeScoringTests x5; full tools suite green (see below).
+Unresolved: the part 2 bench verdict (operator run); the 9.1 mm
+pole/tape gap needs the honest-distance walk to become a statement
+about millimetres rather than about keyed placements; BENCH-04/05-style
+tube and box targets are optional in the procedure but not captured.

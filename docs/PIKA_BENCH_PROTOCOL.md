@@ -867,7 +867,71 @@ lines into the calibration's line list at the wall's single claimed
 distance, and `pika_depth` correctly refuses line identities it has no
 fit for. That refusal is step 10's job (per-track identity at each
 track's own depth); the detector blocker that closed this experiment
-is open no longer. Band mode's numbers are unchanged.
+is open no longer.
+
+### BENCH-07 part 2 - re-run with shape scoring (step 11)
+
+Step 10 closed the identity blocker, so the ball can now be *scored*
+against its known shape, not just chased through the kill chain. The
+scorer is `tools/pika_shape_test.py --analyze`; tolerances were fixed
+in the tool's docstring on 2026-12-05, before any reading.
+
+**Instruments.** The same matte 40 mm ball; tape. Optional (for the
+tracer decision's full strength): a straight tube with its diameter
+measured on a steel rule, stood vertical; and a box pressed against
+the wall with its depth (step height) measured. All targets MATTE -
+the 2026-12-05 phone-back lesson.
+
+1. Unit audit first (BENCH-08 step 0's `--audit` line); leave it clean.
+2. Put the ball at a taped distance in the 200-280 mm band (the m4
+   calibration covers 180-320 mm; the m5-sweep artifact used here
+   covers 120-330 mm but its distances are keyed, not tape-read).
+   Tape reading is the ball's nearest point, typed as read.
+3. Capture: `tools/pika_shape_test.py --capture captures/bench07-rerun
+   --calibration captures/step5-ball/depth_calibration_m5curves.json
+   --shape sphere --sphere-diameter-mm 40 --front-mm <TAPE>`. The
+   driver takes control then lit frames itself, runs BOTH tracers over
+   the same frames, reconstructs both, and prints per-tracer lines:
+   points in the taped front band, fitted sphere radius vs diameter,
+   inliers, front pole vs tape.
+4. Gate (fixed before readings): each shape verdict needs a cluster
+   (>= 30 inliers within 0.5 mm), radius within max(1.5 mm, 10% -
+   lateral scale is unaudited, so this is a shape check not a
+   metrology check), and pole within 10 mm of tape.
+5. Tube: stand it vertical, measure its diameter on the rule, tape its
+   front, `--shape cylinder --cylinder-diameter-mm <RULE> --front-mm
+   <TAPE>`. Box against wall: `--shape step --step-height-mm <RULE>` -
+   that gate scores the step 9 breakpoint policy AS OUTPUT: <= 2% of
+   the cloud strictly between the two planes, because an interpolating
+   tracer would have to fabricate points there.
+6. Record the run in this section, including which tracer passed.
+   That is the evidence the step 7 tracer decision (band vs curves as
+   production default) waits on: a flat wall cannot make it because
+   both tracers agree there.
+
+**Diagnostic, 2026-12-05 (no new bench time; the 2026-12-04 capture,
+step 10 code, m5curves artifact with intrinsics).**
+
+- Band (`lines`) tracer: 158 points, none in the taped front band -
+  the ball is still never reconstructed. Unchanged from part 1.
+- Curves tracer: 787 of 1,018 points in the front band; sphere
+  **R = 19.63 mm against the known 40 mm diameter** (off 0.37 mm),
+  **204 inliers within 0.5 mm**, front pole 165.9 mm against the
+  175 mm keyed placement (off 9.1 mm - inside the 10 mm gate, but
+  remember the m5-sweep distances are keyed, not tape-read, and the
+  ball sits near the artifact's range floor). Verdict on this old
+  capture: **sphere ok for curves, absent for lines**.
+- Method note fixed on the way: a free Kasa over the band locks onto
+  a R = 50 mm attractor in the silhouette-blend tail (the pixels
+  where the arc grazes into the wall behind carry intermediate
+  depths). The scorer seeds on the reconstruction's own nearest apex
+  - two seeds, paraboloid and pole-median, best attractor by inliers -
+  which is legitimate only because the procedure claims the ball is
+  the nearest thing in frame.
+
+This diagnostic is not the part 2 verdict: it re-scores an old
+capture whose placement was keyed. The verdict needs the operator
+run above. Band mode's numbers are unchanged.
 
 ---
 

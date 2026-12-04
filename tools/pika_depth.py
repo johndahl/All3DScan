@@ -181,6 +181,11 @@ INTRINSIC_CAVEAT = ('the tape constrains the distance along the viewing '
                     'lateral span is measured across the lines on the target '
                     'and scored with --lateral-span-mm')
 
+# The schema string resources/pika_stereo_store.json declares; a
+# `--intrinsics` path holding that schema is read as the store, not
+# as a 4027 manifest.
+STEREO_STORE_SCHEMA = 'pika-stereo-store-1'
+
 # At least this many laser planes before the fan's non-concurrency means
 # anything. Three planes meet in a point by construction, so the residual of
 # their intersection is zero whatever the fit did; the first plane past three
@@ -468,6 +473,39 @@ def load_intrinsics(path):
     """
     with open(path) as handle:
         manifest = json.load(handle)
+    if manifest.get('schema') == STEREO_STORE_SCHEMA:
+        # The stereo store carries per-camera Brown intrinsics read
+        # off the parameter pages and confirmed to sub-pixel against
+        # the disparity field (Milestone 12 item 3). A `--intrinsics`
+        # pointing here takes ONE camera's node - the store's left
+        # camera, whose tag convention is the confirmed one - because
+        # a single-camera fan calibration has one image geometry, and
+        # it says so through the `camera` note below. The store's
+        # cx (645-648) is 128 px away from the 4027 depth-intrinsic
+        # cx (518); on a mixed-stream fan fit neither is audited
+        # laterally, and the difference is stated here rather than
+        # buried.
+        camera = (manifest.get('ir_left') or {})
+        needed = ('fx', 'fy', 'cx', 'cy')
+        if not all(_finite(camera.get(key)) for key in needed):
+            raise ValueError('%s: a %s schema without complete ir_left '
+                             'intrinsics' % (path, STEREO_STORE_SCHEMA))
+        width, height = (manifest.get('resolution') or [None, None])
+        if not (width and height):
+            raise ValueError('%s: no resolution to state the intrinsics '
+                             'against' % path)
+        return {
+            key: float(camera[key]) for key in needed
+        } | {
+            'width': int(width), 'height': int(height),
+            'source': path,
+            'camera': 'ir_left',
+            'taken_utc': (manifest.get('provenance') or {}).get('dumped_utc')
+            if isinstance(manifest.get('provenance'), dict) else None,
+            'caveat': INTRINSIC_CAVEAT + (' and taken from the stereo '
+                                          'store\'s ir_left node, not a '
+                                          '4027 depth-intrinsic read'),
+        }
     for prop in manifest.get('properties') or []:
         if prop.get('property') != 4027:
             continue

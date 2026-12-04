@@ -389,6 +389,22 @@ is the first work item of the step.
     phase per fit is exactly what the fan calibration needs); only its
     label was wrong, first "fans", briefly "cameras", now measured as
     pattern phases.
+    *Status 2026-12-05: scorer built, first (diagnostic) score in.*
+    `tools/pika_shape_test.py` now scores sphere/cylinder/step with
+    tolerances fixed in its docstring before any reading, and handles
+    the mixed cloud step 10 created (apex-seeded attractor search: a
+    free Kasa lands on a silhouette-blend attractor - measured).
+    Re-scoring the 2026-12-04 capture (no new bench time): curves
+    gives a sphere R = 19.63 mm against the known 20 mm, 204 inliers
+    within 0.5 mm, pole 9.1 mm from the keyed placement; lines gives
+    no material in the front band at all. The bench verdict needs the
+    operator run: BENCH-07 part 2 in `docs/PIKA_BENCH_PROTOCOL.md`
+    (numbered, tape-read distances, optional tube and box for the
+    cylinder/step gates). The fixture artifact also carries intrinsics
+    now (stereo store ir_left, via `--intrinsics
+    resources/pika_stereo_store.json`) so reconstructions emit XYZ;
+    the store-vs-4027 cx disagreement (645 vs 518) is recorded in
+    `pika_depth.load_intrinsics`.
 
 12. **BENCH-08 - reference plane and depth scale** - *part 1 run and
     closed falsified (2026-12-04): the procedure's premise (slot-to-slot
