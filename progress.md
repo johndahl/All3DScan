@@ -75,6 +75,103 @@ written up under "Milestone 2 acceptance" below.
 | 5 Laser depth offline | **the tool exists and has been run on real captures** — `pika_depth.py` reconstructs a distance the fit never saw and validates it, and the window previews one recorded capture. **Not qualified**: no stepped or curved target has been reconstructed, no observation has been rejected on purpose to see what happens, the lateral scale has never been measured so XYZ is provisional where depth is right, and the float-millimetre audit has not been done |
 | 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
+## 2026-12-05 (latest) — step 10 lands: the shaped scene the tracer already followed now decodes, in both languages
+
+**What was built.** `match_tracks_multi_surface` (Rust
+`engine_rust/src/pika_reconstruct.rs`, Python mirror
+`tools/pika_depth.py`): the order-preserving anchor walk runs
+repeatedly, one surface per round. A round seeds an offset from a
+remaining track, matches the other remaining tracks against the
+calibration grids shifted by that offset (tolerance
+`SURFACE_MATCH_TOLERANCE_PX = 20`, min'd with half-spacing), gates
+the round's median implied depth against the calibration's supported
+range, and commits. The range gate is **one-sided**: slack of
+`SURFACE_RANGE_SLACK = 1.25` ABOVE the range only. That is not
+fudge — the line/depth alias (line j at depth d sits exactly where
+line j+1 sits at 1/d' = 1/d + spacing/|c1|) always lands NEARER than
+what it aliases, so widening below the floor is widening exactly the
+hole the range gate exists to plug, and a synthetic three-line
+fixture (`test_a_scene_that_traced_an_unfitted_line_is_refused`)
+measured that a two-sided 1.25× lets a line-2-with-no-fit decode as
+a line-1 at 160 mm against a 180 mm floor. When a nearer surface's
+round sits within `SURFACE_RESIDUAL_TIE_PX = 5` of an alias of an
+already-decoded surface, the nearer-to-decoded wins — the alias is
+geometrically near-exact and residual cannot break it; only the
+two-channel stereo gate (Milestone 12 item 7) can do better. A
+single-surface scene takes the strict walk bit-for-bit; the rounds
+run only when it fails.
+
+**Gate 1 — the ball fixture (`captures/step5-ball/ball-lit`).**
+Before: refused, "this scene traced line-7, line-8, which the
+calibration has no fit for" (11 tracks, 7 fitted lines). After,
+replayed through both implementations (`scratchpad/step10_replay.py`):
+11/11 matched, 1021 points, wall at 328–330 and nearer surfaces at
+165–207 mm, six of the seven identities carrying points on BOTH
+surfaces. Python and engine counts identical. The calibration sits
+with the fixture (bench data is not in git; only `captures/README.md`
+is) and is reproducible:
+`captures/step5-ball/depth_calibration_m5curves.json`, built by
+`pika_depth.py --calibrate captures/m5-sweep/flat-{150,200,300}mm{,-r2}
+--tracer curves` — the `--tracer` option is new, and re-measured
+summaries now carry the tape distance over from the capture's own
+scene.json instead of silently losing it (a calibration built with
+any analyze option used to refuse for lack of tape while the numbers
+sat on disk).
+
+**Gate 2 — the user's layer.** The six logged refused windows of the
+faceted-object session (`debug_logs/live-2026-12-04-182316`, the
+"traced line-7, line-8" refusals reported that night) replay through
+the engine and ALL SIX reconstruct: 9–10 tracks matched, 1,917–2,386
+points each (`scratchpad/step10_live_replay.py`). Window 133: the
+object face at 180–230 mm (median 198) named across all seven
+identities, plus 285 out-of-range depth estimates — the wall named
+(it is what let the object round decode; its ~332 mm sits past the
+calibration's 320 mm ceiling, so its own points are honestly refused
+while its identity is used). This does not yet prove the live view
+will scan the operator's objects — the logged recordings are six of
+148 windows and the replay passes the settings gate by standing in
+the session's own agreement (recordings store no illumination) — but
+the 138 refusals that night are now the same six, and they decode.
+
+**Gate 3 — m4 unchanged.** Every m4 reconstruct parity and bench
+number stands (1578 points at 250 mm lines mode, the cameras-routing
+test, the axis-mismatch strings), the strict-walk unit test
+(`a_single_surface_scene_never_sees_the_rounds`) pins that the rounds
+never run there, and the tools suite's per-distance holdout numbers
+are unchanged.
+
+**Parity note.** `depth_estimates` is a list of bare floats, so the
+comparator's per-key tiering fell through to ABS 1e-6 mm and failed
+on 2.8e-5 mm — f32 hot-path pixel drift amplified into millimetres,
+the same currency as `depth_mm`. The comparator now classifies that
+list at the triangulated tier (1e-4 mm), stated in units, not
+loosened to make a failure go away: 1e-4 mm remains four orders
+under anything the bench resolves.
+
+**Tool hygiene found on the way.** `maturin develop --release -m
+engine_rust/Cargo.toml` run from the repo root installed a package
+named `all3dscan` (a stray pyproject at the root), shadowing the
+`all3dscan_engine` install path. Uninstalled; rebuilt from
+`engine_rust/`. Stale-install mimicry is already a known trap; this
+is its sibling, a mis-named install.
+
+**Suites.** Rust 195 passed (3 ignored) + 4 integration + 2
+hw; Python tools 424 OK (2 skipped) including the new
+`MultiSurfaceReconstructParityTests` (the ball fixture against the
+parent's exact comparator, m4-only tests skipped by name); GUI 313
+OK (15 skipped).
+
+**Open.** (a) Step 11 (BENCH-07 re-run scored against the 40 mm
+sphere's known radius) is now unblocked and unrun — reconstruction
+exists, shape *scoring* does not yet. (b) The wall's points at 332 mm
+against a 320 mm ceiling is Milestone 12 item 6's distance walk, not
+step 10's. (c) A foreground surface sitting exactly at an alias depth
+of an already-decoded surface is unresolvable by one view; the prior
+decides, and only the stereo gate can do better. (d) Live-view
+replay used six logged windows; the session's other 132 refused
+windows were never recorded, so their exact frames are gone — the
+next live run is the measurement.
+
 ## 2026-12-05 (latest) — the distance gauge speaks when there is no cloud; the phone "specular" attribution is WITHDRAWN; light is not automatic and is not free
 
 **The gauge fix.** A scene that traces cleanly but sits outside the

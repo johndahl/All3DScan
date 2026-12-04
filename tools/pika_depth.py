@@ -1196,6 +1196,145 @@ def match_tracks_to_lines(tracks, lines, range_mm, distance_mm=None):
     return best[2] if best else None
 
 
+# Step 10: per-track identity at the track's own depth. One frame can
+# hold two surfaces - a wall at 332 mm and the desk a ball sits on at
+# 270 mm - both carrying legal instances of the SAME fan lines, and a
+# point's own inversion cannot name its line: with depth free, every
+# line hypothesis fits equally well, and line j at depth d sits
+# exactly where line j+1 sits at the alias depth 1/d' = 1/d +
+# spacing/|c1|. What separates surfaces is that the points of ONE
+# surface share ONE parallax offset from their lines' grids, so the
+# decode runs the order-preserving walk repeatedly, one surface per
+# round, at a tolerance tighter than the half-spacing the
+# single-surface walk uses. The round gate widens only ABOVE the
+# supported range: the alias always lands nearer than the surface it
+# aliases, so a below-the-floor median is the aliasing the range gate
+# exists to stop. See match_tracks_multi_surface in
+# engine_rust/src/pika_reconstruct.rs, the record.
+
+SURFACE_MATCH_TOLERANCE_PX = 20.0
+SURFACE_RANGE_SLACK = 1.25
+SURFACE_RESIDUAL_TIE_PX = 5.0
+MAX_SURFACE_ROUNDS = 5
+
+
+def _walk_one_surface(tracks, ordered, tolerance, gate, prior):
+    """One order-preserving walk over the still-undecoded tracks at one
+    shared offset, gated to `gate` depths. `prior` is the depth
+    interval already decoded in this scene; it only separates
+    candidate surfaces whose residuals tie."""
+    representatives = []
+    for index, track in enumerate(tracks):
+        point = _track_representative(track)
+        if point is not None:
+            representatives.append((point[1], point[0], index))
+    if not representatives or len(ordered) < 2:
+        return None
+    representatives.sort(key=lambda item: item[0])
+    best = None
+    for anchor in range(len(ordered)):
+        first_across, first_along, _index = representatives[0]
+        offset = first_across - shape_at(ordered[anchor], first_along)
+        if not math.isfinite(offset) or offset == 0.0:
+            continue
+        index = anchor
+        matched = {}
+        residual = 0.0
+        implied = []
+        for across, along, track_index in representatives:
+            while (index < len(ordered)
+                   and shape_at(ordered[index], along) + offset < across - tolerance):
+                index += 1
+            if (index < len(ordered)
+                    and abs(shape_at(ordered[index], along) + offset - across)
+                    <= tolerance):
+                residual += abs(shape_at(ordered[index], along) + offset - across)
+                implied.append(ordered[index]['coefficients'][1] / offset)
+                matched[track_index] = ordered[index]['identity']
+                index += 1
+        if not implied:
+            continue
+        implied.sort()
+        median = implied[len(implied) // 2]
+        if not gate[0] <= median <= gate[1]:
+            continue
+
+        def gap(candidate_median):
+            if prior is None:
+                return 0.0
+            low, high = prior
+            if candidate_median < low:
+                return low - candidate_median
+            if candidate_median > high:
+                return candidate_median - high
+            return 0.0
+
+        candidate = (len(matched), residual, median, matched)
+        if best is None:
+            best = candidate
+            continue
+        if candidate[0] != best[0]:
+            if candidate[0] > best[0]:
+                best = candidate
+            continue
+        if abs(candidate[1] - best[1]) > SURFACE_RESIDUAL_TIE_PX:
+            if candidate[1] < best[1]:
+                best = candidate
+            continue
+        if gap(candidate[2]) < gap(best[2]):
+            best = candidate
+    return best
+
+
+def match_tracks_multi_surface(tracks, lines, range_mm, distance_mm=None):
+    """Match every track that can be matched, surfaces one round at a
+    time. Returns a full [(track, identity)] assignment only when
+    every track with a representative got one identity, so a
+    single-surface scene takes exactly the historical path
+    (match_tracks_to_lines, unchanged) and every refusal and
+    rank-fallback path is what it was before. Returns None when some
+    track could not be placed by any surface."""
+    strict = match_tracks_to_lines(tracks, lines, range_mm, distance_mm)
+    if (strict is not None
+            and all(identity is not None for _track, identity in strict)):
+        return strict
+    if range_mm is None:
+        # No depth window to gate a surface by: nothing separates one
+        # offset from another, and the rounds would invent surfaces.
+        return None
+    ordered = sorted(lines.values(), key=lambda line: (
+        _identity_index(line['identity'])
+        if _identity_index(line['identity']) is not None else 0,
+        line['identity']))
+    narrowest = _min_line_spacing(ordered)
+    if not narrowest:
+        return None
+    tolerance = min(SURFACE_MATCH_TOLERANCE_PX, narrowest * 0.5)
+    gate = (range_mm[0], range_mm[1] * SURFACE_RANGE_SLACK)
+    remaining = [track for track in tracks if _track_representative(track) is not None]
+    decoded = {}
+    surfaces = []
+    for _round in range(MAX_SURFACE_ROUNDS):
+        if not remaining:
+            break
+        prior = None
+        if surfaces:
+            prior = (min(surfaces), max(surfaces))
+        round_result = _walk_one_surface(remaining, ordered, tolerance, gate, prior)
+        if round_result is None:
+            return None
+        matched, _residual, median, assignment = round_result
+        for track_index, identity in assignment.items():
+            decoded[id(remaining[track_index])] = identity
+        surfaces.append(median)
+        remaining = [track for track in remaining
+                     if id(track) not in decoded]
+    if remaining:
+        return None
+    return [(track, decoded.get(id(track)))
+            for track in tracks if _track_representative(track) is not None]
+
+
 def decode_line_identities(summaries):
     """Rewrite each capture's track ids onto one physical line numbering.
 
@@ -1352,7 +1491,7 @@ def load_store_intrinsics(path):
 
 
 def summaries_by_camera(paths, control=None, min_signal=None,
-                        min_prominence=None):
+                        min_prominence=None, tracer=None):
     """Per-camera scene summaries out of recording directories.
 
     Grouping is by the frames' metadata camera tag (3084 = the store's
@@ -1380,6 +1519,8 @@ def summaries_by_camera(paths, control=None, min_signal=None,
         options['min_signal'] = min_signal
     if min_prominence is not None:
         options['min_prominence'] = min_prominence
+    if tracer is not None:
+        options['tracer'] = tracer
     for path in paths:
         if not os.path.isdir(path):
             raise ValueError('%s is not a recording directory: a per-camera '
@@ -1624,7 +1765,11 @@ def _reconstruct_single_camera(summary, calibration, distance_mm=None):
     # decoding - and never as a blanket fallback for a shifted rank.
     tracks = list(summary.get('tracks') or [])
     limits = supported_range(calibration)
-    assignment = match_tracks_to_lines(tracks, lines, limits, distance_mm)
+    assignment = match_tracks_multi_surface(tracks, lines, limits, distance_mm)
+    if assignment is None:
+        # Partial credit for the refusal text: the single-surface
+        # walk's partial assignment is what the old message named.
+        assignment = match_tracks_to_lines(tracks, lines, limits, distance_mm)
     matched_by_position = (assignment is not None
                            and all(identity is not None
                                    for _track, identity in assignment))
@@ -2430,7 +2575,8 @@ def format_reconstruction(result, calibration, log=print):
     return 0
 
 
-def summaries_for(paths, control=None, min_signal=None, min_prominence=None):
+def summaries_for(paths, control=None, min_signal=None, min_prominence=None,
+                  tracer=None):
     """Scene summaries out of scene.json files, recording directories, or both.
 
     A recording directory with a `scene.json` in it is read, not re-measured:
@@ -2450,6 +2596,15 @@ def summaries_for(paths, control=None, min_signal=None, min_prominence=None):
         options['min_signal'] = min_signal
     if min_prominence is not None:
         options['min_prominence'] = min_prominence
+    if tracer is not None:
+        # Which tracer measured the scene is part of what a calibration
+        # means: the curves tracer follows folds the band-max one
+        # truncates, so a calibration fitted on one is a different
+        # claim than a calibration fitted on the other. A scene.json
+        # on disk already carries the decision of whichever tracer
+        # measured it; this option only says what to do when the
+        # frames are measured here.
+        options['tracer'] = tracer
     summaries = []
     for path in paths:
         if not os.path.isdir(path):
@@ -2457,8 +2612,21 @@ def summaries_for(paths, control=None, min_signal=None, min_prominence=None):
             continue
         measured = os.path.join(path, 'scene.json')
         if options or control or not os.path.exists(measured):
-            summaries.append(analyze(load_recording(path), control=control,
-                                     **options))
+            summary = analyze(load_recording(path), control=control,
+                              **options)
+            # The tape distance lives in the capture's own scene.json
+            # (the collect tool typed it there); a re-measurement -
+            # a tracer choice, a control recording, a threshold -
+            # does not invent it, it carries it over. Without this
+            # the calibration refuses for lack of tape while the
+            # positions sit right there on disk.
+            if os.path.exists(measured) and summary.get('distance_mm') is None:
+                with open(measured) as handle:
+                    recorded = json.load(handle)
+                for key in ('distance_mm', 'label'):
+                    if recorded.get(key) is not None:
+                        summary[key] = recorded[key]
+            summaries.append(summary)
         else:
             summaries.append(load_summary(measured))
     return summaries
@@ -2515,6 +2683,12 @@ def main(argv=None):
                          'used with --per-camera')
     ap.add_argument('--min-signal', type=float)
     ap.add_argument('--min-prominence', type=float)
+    ap.add_argument('--tracer', choices=('lines', 'curves'), default=None,
+                    help='which tracer measures recording directories here; '
+                         'a scene.json on disk already carries its own '
+                         'decision. The curves tracer follows folds the '
+                         'band-max one truncates, so which one fitted is '
+                         'part of what the calibration means.')
     ap.add_argument('--json', action='store_true',
                     help='print the whole result as JSON instead of a report')
     args = ap.parse_args(argv)
@@ -2534,7 +2708,8 @@ def calibrate_main(args):
                       if args.intrinsics else None)
         summaries = summaries_for(args.calibrate, control=args.control,
                                   min_signal=args.min_signal,
-                                  min_prominence=args.min_prominence)
+                                  min_prominence=args.min_prominence,
+                                  tracer=args.tracer)
     except (OSError, ValueError) as error:
         sys.stderr.write('pika_depth.py: %s\n' % error)
         return 1
@@ -2568,7 +2743,7 @@ def calibrate_per_camera_main(args):
     try:
         by_camera, notes = summaries_by_camera(
             args.calibrate, control=args.control, min_signal=args.min_signal,
-            min_prominence=args.min_prominence)
+            min_prominence=args.min_prominence, tracer=args.tracer)
         if args.intrinsics:
             single = load_intrinsics(args.intrinsics)
             intrinsics_by_camera = dict((name, single)
@@ -2597,7 +2772,8 @@ def reconstruct_main(args):
         calibration = load_calibration(args.calibration)
         summaries = summaries_for([args.target], control=args.control,
                                   min_signal=args.min_signal,
-                                  min_prominence=args.min_prominence)
+                                  min_prominence=args.min_prominence,
+                                  tracer=args.tracer)
     except (OSError, ValueError) as error:
         sys.stderr.write('pika_depth.py: %s\n' % error)
         return 1

@@ -689,6 +689,237 @@ pub fn match_tracks_to_lines(
     Some(assignment)
 }
 
+/// Step 10: per-track identity at the track's own depth.
+///
+/// One frame can hold two surfaces - a wall at 332 mm and the desk a
+/// ball sits on at 270 mm - and both carry legal instances of the
+/// SAME fan lines. A point's own depth cannot say which line it is:
+/// with depth free every line hypothesis fits the points equally
+/// well, and a track on line j at depth d sits at exactly the image
+/// position of line j+1 at the alias depth 1/d' = 1/d +
+/// spacing/|c1|. What separates the surfaces is that the points of
+/// ONE surface share ONE parallax offset from their lines' grids, so
+/// the decode runs the order-preserving walk repeatedly, one surface
+/// per round, at a tolerance tighter than the half-spacing the
+/// single-surface walk uses: the wall's tracks leave the desk's arcs
+/// outside a tight gate and vice versa.
+
+/// Residual a multi-surface round tolerates, in px. Smaller than the
+/// half-spacing the single-surface walk uses, larger than the drift
+/// measured on real bench surfaces (a desk arc drifted 17 px over
+/// 290 rows; a tilted wall spread 16 px of c1/d across seven lines).
+/// Surfaces closer in depth than this round together, which is the
+/// honest limit of the separation.
+pub const SURFACE_MATCH_TOLERANCE_PX: f64 = 20.0;
+
+/// How far ABOVE the supported range a round's median implied depth
+/// may sit and still be matched. Matching-only, and one-sided on
+/// purpose: a wall at 332 mm against a range ending at 330 must
+/// still be NAMED (naming it is what lets the surfaces after it
+/// decode), while its points stay honestly out-of-range at the point
+/// gate. The floor is NOT relaxed: the line/depth alias
+/// (line j at d sits exactly where line j+1 sits at 1/d' = 1/d +
+/// spacing/|c1|) always lands CLOSER than the surface it aliases, so
+/// a below-the-floor median is exactly the aliasing the range gate
+/// exists to stop. A nearer surface still decodes when its median
+/// is inside the range proper - a ball at 165 mm against a floor of
+/// 120 decodes fine - it just gets no invented slack of its own.
+pub const SURFACE_RANGE_SLACK: f64 = 1.25;
+
+/// Two candidate surfaces whose total residual differs by less than
+/// this are not separated by residual - the line/depth alias is
+/// geometrically near-exact - and the candidate nearer the surfaces
+/// already decoded wins. Documented bias: a foreground object at
+/// exactly its alias depth relative to a decoded surface cannot be
+/// told from that alias by one view at all; only the two-channel
+/// stereo gate (Milestone 12 item 7) can.
+pub const SURFACE_RESIDUAL_TIE_PX: f64 = 5.0;
+
+/// Surfaces one scene may be built from before the decode gives up.
+/// Bench scenes so far: wall + desk + ball = 3.
+pub const MAX_SURFACE_ROUNDS: usize = 5;
+
+/// One round of the multi-surface walk: an order-preserving assignment
+/// of the remaining tracks at one shared offset, and the median depth
+/// that offset implies.
+struct SurfaceRound {
+    matched: usize,
+    residual: f64,
+    median: f64,
+    assignment: BTreeMap<usize, String>,
+}
+
+fn surface_prior_gap(median: f64, prior: Option<(f64, f64)>) -> f64 {
+    match prior {
+        None => 0.0,
+        Some((low, high)) => {
+            if median < low {
+                low - median
+            } else if median > high {
+                median - high
+            } else {
+                0.0
+            }
+        },
+    }
+}
+
+/// One order-preserving walk over `tracks` (already restricted to the
+/// still-undecoded ones) at one shared offset, gated to `gate`.
+/// `prior` is the depth interval already decoded in this scene; it
+/// only separates candidates whose residuals tie.
+fn walk_one_surface(
+    tracks: &[(usize, &TrackedLine)],
+    ordered: &[&LineFit],
+    tolerance: f64,
+    gate: (f64, f64),
+    prior: Option<(f64, f64)>,
+) -> Option<SurfaceRound> {
+    let mut representatives: Vec<(f64, f64, usize)> = Vec::new();
+    for (index, track) in tracks {
+        let point = track_representative(track)?;
+        representatives.push((point.1, point.0, *index));
+    }
+    if representatives.is_empty() || ordered.len() < 2 {
+        return None;
+    }
+    representatives.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut best: Option<SurfaceRound> = None;
+    for anchor in 0..ordered.len() {
+        let (first_across, first_along, _) = representatives[0];
+        let offset = first_across - shape_at(ordered[anchor], first_along);
+        if !offset.is_finite() || offset == 0.0 {
+            continue;
+        }
+        let mut index = anchor;
+        let mut assignment: BTreeMap<usize, String> = BTreeMap::new();
+        let mut residual = 0.0f64;
+        let mut implied: Vec<f64> = Vec::new();
+        for (across, along, track_index) in &representatives {
+            while index < ordered.len()
+                && shape_at(ordered[index], *along) + offset < *across - tolerance
+            {
+                index += 1;
+            }
+            if index < ordered.len()
+                && (shape_at(ordered[index], *along) + offset - *across).abs() <= tolerance
+            {
+                residual += (shape_at(ordered[index], *along) + offset - *across).abs();
+                implied.push(ordered[index].coefficients[1] / offset);
+                assignment.insert(*track_index, ordered[index].identity.clone());
+                index += 1;
+            }
+        }
+        if implied.is_empty() {
+            continue;
+        }
+        implied.sort_by(|a, b| a.total_cmp(b));
+        let median = implied[implied.len() / 2];
+        if !(gate.0 <= median && median <= gate.1) {
+            continue;
+        }
+        let candidate = SurfaceRound {
+            matched: assignment.len(),
+            residual,
+            median,
+            assignment,
+        };
+        let take = match &best {
+            None => true,
+            Some(current) => {
+                if candidate.matched != current.matched {
+                    candidate.matched > current.matched
+                } else if (candidate.residual - current.residual).abs() > SURFACE_RESIDUAL_TIE_PX {
+                    candidate.residual < current.residual
+                } else {
+                    surface_prior_gap(candidate.median, prior)
+                        < surface_prior_gap(current.median, prior)
+                }
+            },
+        };
+        if take {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+/// Match every track that can be matched, surfaces one round at a
+/// time. Returns a full assignment (one identity per track) only when
+/// every track got one, so a single-surface scene takes exactly the
+/// historical path and every refusal and rank-fallback path is what
+/// it was before.
+pub fn match_tracks_multi_surface(
+    tracks: &[TrackedLine],
+    lines: &[LineFit],
+    range_mm: (f64, f64),
+    distance_mm: Option<f64>,
+) -> Option<Vec<(usize, Option<String>)>> {
+    // One surface at the depth the scene already claims (or the plain
+    // anchor walk): the whole historical path, unchanged, for every
+    // scene it can place.
+    if let Some(strict) = match_tracks_to_lines(tracks, lines, range_mm, distance_mm) {
+        if strict.iter().all(|(_index, identity)| identity.is_some()) {
+            return Some(strict);
+        }
+    }
+    // It could not place every track: the scene holds more than one
+    // surface, or something that is not a line at all. Start over
+    // from no assignment and decode one surface per round. Partial
+    // credit from the strict walk is deliberately not committed:
+    // its half-spacing tolerance lets a nearer surface's tracks join
+    // the wall's offset 30 px away and misname them.
+    let ordered = ordered_lines(lines);
+    let narrowest = min_line_spacing(lines)?;
+    let tolerance = SURFACE_MATCH_TOLERANCE_PX.min(narrowest * 0.5);
+    let gate = (range_mm.0, range_mm.1 * SURFACE_RANGE_SLACK);
+    let mut remaining: Vec<(usize, &TrackedLine)> = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_index, track)| {
+            !track.rows.is_empty() && track_representative(track).is_some()
+        })
+        .collect();
+    let mut decoded: BTreeMap<usize, String> = BTreeMap::new();
+    let mut surfaces: Vec<f64> = Vec::new();
+    for _ in 0..MAX_SURFACE_ROUNDS {
+        if remaining.is_empty() {
+            break;
+        }
+        let prior = if surfaces.is_empty() {
+            None
+        } else {
+            Some((
+                surfaces.iter().cloned().fold(f64::INFINITY, f64::min),
+                surfaces.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+            ))
+        };
+        let round = walk_one_surface(&remaining, &ordered, tolerance, gate, prior)?;
+        for (index, identity) in &round.assignment {
+            decoded.insert(*index, identity.clone());
+        }
+        surfaces.push(round.median);
+        remaining.retain(|(index, _track)| !decoded.contains_key(index));
+    }
+    if !remaining.is_empty() {
+        return None;
+    }
+    Some(
+        (0..tracks.len())
+            .map(|index| {
+                (
+                    index,
+                    if tracks[index].rows.is_empty() {
+                        None
+                    } else {
+                        decoded.get(&index).cloned()
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
 /// One reconstructed position, in the form the depth fit and the
 /// tools read.
 #[derive(Clone, Debug)]
@@ -913,7 +1144,11 @@ pub fn reconstruct(
     // problem instead of crashing, which is the better failure for a
     // file the tools did not write.
     let matcher = limits.and_then(|limits| {
-        match_tracks_to_lines(&tracks, &calibration.lines, limits, distance_mm)
+        match_tracks_multi_surface(&tracks, &calibration.lines, limits, distance_mm).or_else(|| {
+            // Partial credit for the refusal text: the single-surface
+            // walk's partial assignment is what the old message named.
+            match_tracks_to_lines(&tracks, &calibration.lines, limits, distance_mm)
+        })
     });
     // `by_position` reports what the matcher achieved, before any rank
     // fallback replaced a partial answer; the prototype discards a
@@ -1277,6 +1512,161 @@ mod tests {
                 (1, Some("line-2".to_string()))
             ]
         );
+    }
+
+    #[test]
+    fn a_wall_a_desk_and_a_ball_decode_to_shared_identities() {
+        // Step 10's gate, in miniature. Three fan lines; a wall at
+        // 300 mm showing all three, a desk at 220 mm showing two, and
+        // a ball at 210 mm showing one. The surfaces interleave by
+        // column (a nearer surface's line sits LEFT of the wall line
+        // it belongs to), so no single-offset assignment places them
+        // all - and a point's own inversion cannot name its line at
+        // all, because line j at one depth sits exactly where line
+        // j+1 sits at its alias depth. Each surface shares one
+        // parallax offset, and the rounds must find them.
+        let calibration = Calibration {
+            axis: Some("horizontal".to_string()),
+            settings_signature: None,
+            lines: vec![
+                line("line-0", 400.0, -45000.0, (0.0, 999.0)),
+                line("line-1", 600.0, -45000.0, (0.0, 999.0)),
+                line("line-2", 800.0, -45000.0, (0.0, 999.0)),
+            ],
+            intrinsics: None,
+            distances: vec![220.0, 300.0],
+            cameras: Vec::new(),
+        };
+        // across = asymptote + c1/depth: wall 150 px of offset,
+        // desk 204.5, ball 214.3. Column order: ball-0, desk-0, then
+        // the wall lines with desk-1 between wall-0 and wall-1.
+        let mut tracks = vec![
+            track(0, 400.0, 250.0), // wall line-0
+            track(1, 400.0, 450.0), // wall line-1
+            track(2, 400.0, 650.0), // wall line-2
+            track(3, 400.0, 195.4545), // desk line-0
+            track(4, 400.0, 395.4545), // desk line-1
+            track(5, 400.0, 185.7143), // ball line-0
+        ];
+        let limits = range_from_distances(&calibration.distances).unwrap();
+        let assignment =
+            match_tracks_multi_surface(&tracks, &calibration.lines, limits, None)
+                .expect("three surfaces");
+        let named: BTreeMap<usize, String> = assignment
+            .iter()
+            .filter_map(|(index, identity)| identity.clone().map(|i| (*index, i)))
+            .collect();
+        assert_eq!(named[&0], "line-0");
+        assert_eq!(named[&1], "line-1");
+        assert_eq!(named[&2], "line-2");
+        assert_eq!(named[&3], "line-0", "the desk shows line-0 again");
+        assert_eq!(named[&4], "line-1", "and line-1 again");
+        assert_eq!(named[&5], "line-0", "and the ball shows line-0 a third time");
+
+        // And through reconstruct: all six tracks decode, and each
+        // surface's points come out at its own depth - the wall at
+        // 300, the desk at 220, the ball at 210 - not one blended
+        // plane.
+        let summary = SceneSummary {
+            min_signal: 1.0,
+            min_signal_given: false,
+            saturated_at: 250.0,
+            min_prominence: 8.0,
+            min_separation: 4,
+            pattern_mean: 0.0,
+            signal_level: None,
+            pattern_max: 0,
+            clipped_pixels: 0,
+            lit_clipped_pixels: 0,
+            shape: crate::pika_summary::Shape { blobs: 0, fields: None, note: None },
+            line_axis: "horizontal".to_string(),
+            line_axis_note: String::new(),
+            rows_with_signal: 0,
+            profile_median: 0.0,
+            profile_widest: 0.0,
+            threshold_sweep: Vec::new(),
+            lines_per_observation: Vec::new(),
+            fan_phases: Vec::new(),
+            fan_dominant: None,
+            fan_selected: None,
+            fan_unclassified: Vec::new(),
+            control: crate::pika_summary::ControlNote::default(),
+            lines: Vec::new(),
+            tracks: tracks
+                .drain(..)
+                .map(|t| {
+                    (
+                        crate::pika_summary::SummaryTrack::Curve(Box::new(
+                            crate::pika_tracer::CurveTrack {
+                                points: t.rows.clone(),
+                                row_step: 4,
+                                span: 0.5,
+                                width: 3.0,
+                                mid: t.mid,
+                                mid_along: t.mid_along,
+                                drift: 0.0,
+                                slope: 0.0,
+                                residual: 0.0,
+                                peak: 60.0,
+                                arc: 10.0,
+                                id: t.id,
+                                breaks: Vec::new(),
+                            },
+                        )),
+                        crate::pika_summary::Repeat { observations: 3, spread: 0.0, std: 0.0 },
+                    )
+                })
+                .collect(),
+        };
+        let got = reconstruct(&summary, &calibration, None, Some((1280, 960)), "test", None);
+        assert_eq!(got.status, "reconstructed");
+        assert_eq!(got.matching.as_ref().unwrap().matched, 6);
+        assert!(got.matching.as_ref().unwrap().by_position);
+        let depth_of = |want: &str| -> Vec<f64> {
+            let mut depths: Vec<f64> = got
+                .points
+                .iter()
+                .filter(|point| point.identity == want)
+                .map(|point| point.depth_mm)
+                .collect();
+            depths.sort_by(|a, b| a.total_cmp(b));
+            depths
+        };
+        // line-0 appears three times, once per surface (each track
+        // carries two points).
+        let line0 = depth_of("line-0");
+        assert_eq!(line0.len(), 6, "three surfaces x two points");
+        assert!((line0[0] - 210.0).abs() < 0.01, "ball: {}", line0[0]);
+        assert!((line0[2] - 220.0).abs() < 0.01, "desk: {}", line0[2]);
+        assert!((line0[4] - 300.0).abs() < 0.01, "wall: {}", line0[4]);
+        let near = got.points.iter().filter(|p| (p.depth_mm - 210.0).abs() < 0.5).count();
+        let desk = got.points.iter().filter(|p| (p.depth_mm - 220.0).abs() < 0.5).count();
+        let wall = got.points.iter().filter(|p| (p.depth_mm - 300.0).abs() < 0.5).count();
+        assert_eq!(wall, 3 * 2, "three wall tracks");
+        assert_eq!(desk, 2 * 2, "two desk tracks");
+        assert_eq!(near, 1 * 2, "one ball track");
+    }
+
+    #[test]
+    fn a_single_surface_scene_never_sees_the_rounds() {
+        // The rounds only run when the strict walk cannot place every
+        // track. A scene it places must come back through the strict
+        // path exactly - same assignment, same order - because every
+        // calibration and every gate to date was fitted on it.
+        let lines = vec![
+            line("line-0", 400.0, -45000.0, (0.0, 999.0)),
+            line("line-1", 600.0, -45000.0, (0.0, 999.0)),
+            line("line-2", 800.0, -45000.0, (0.0, 999.0)),
+        ];
+        let tracks = vec![
+            track(0, 400.0, 250.0),
+            track(1, 400.0, 450.0),
+            track(2, 400.0, 650.0),
+        ];
+        let limits = (180.0, 320.0);
+        let strict = match_tracks_to_lines(&tracks, &lines, limits, None).unwrap();
+        let multi = match_tracks_multi_surface(&tracks, &lines, limits, None).unwrap();
+        assert_eq!(strict, multi);
     }
 
     #[test]

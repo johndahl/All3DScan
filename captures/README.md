@@ -340,6 +340,19 @@ Verdict and stage-by-stage record: BENCH-07 run log in
 and never reconstructed - the fan-phase filter drops the arcs and both
 tracers stop at the silhouette.
 
+**Added 2026-12-05 (step 10).** `depth_calibration_m5curves.json` -
+the curves-tracer calibration over `m5-sweep` flat-150/200/300mm and
+their -r2 repeats (exposure 300, no holdout, fitted 150-300 mm,
+supported 120-330 mm), rebuilt reproducibly with
+`pika_depth.py --calibrate <six captures> --tracer curves --write
+...`. With it, `ball-lit` reconstructs in both implementations:
+11/11 tracks, ~1000 points, wall at 328-330 and nearer surfaces at
+165-207 mm sharing line identities (`scratchpad/step10_replay.py`,
+pinned by `MultiSurfaceReconstructParityTests`). The distances are
+still keyed, not tape-read, so the depth scale keeps the BENCH-02
+caveat; the artifact exists to pin decoding behaviour, not to
+advertise millimetres.
+
 ## `bench08/` - BENCH-08 part 1: two projector line-sets (2026-12-04)
 
 Wall filling the view, typed distances (not tape readings - flagged in

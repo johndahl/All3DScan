@@ -9339,7 +9339,13 @@ class ReconstructRustParityTests(unittest.TestCase):
             self.assertEqual(expected, got, f"{path}")
             return
         leaf = path.rsplit("[", 1)[-1].rstrip("]").strip("'\"")
-        if leaf in self.TRACER_KEYS:
+        if "'depth_estimates'" in path:
+            # A list of bare floats: no key per element, but these
+            # ARE inverted depths - triangulated currency, inheriting
+            # the f32 hot path's pixel drift exactly like `depth_mm`
+            # does, so they carry the same tolerance and no tighter.
+            delta = self.TRIANGULATED_MM
+        elif leaf in self.TRACER_KEYS:
             delta = self.TRACER_PX
         elif leaf in self.TRIANGULATED_KEYS:
             delta = self.TRIANGULATED_MM
@@ -9362,9 +9368,13 @@ class ReconstructRustParityTests(unittest.TestCase):
         })
         return summary
 
-    def both_ways(self, tracer, distance_mm):
+    def both_ways(self, tracer, distance_mm, require_full=True):
         """Run both implementations over the same periods and compare
-        the reconstructions whole."""
+        the reconstructions whole. `require_full` asserts every
+        fitted line got a track - true on a flat card filling the
+        frame, false on a shaped scene, where multi-surface matching
+        can name MORE tracks than the calibration has lines (one
+        line, two surfaces, two tracks)."""
         summary = self.python_summary(tracer)
         expected = self.depth.reconstruct(summary, self.calibration,
                                           distance_mm=distance_mm)
@@ -9372,8 +9382,9 @@ class ReconstructRustParityTests(unittest.TestCase):
         # that first stops the parity from passing on two refusals.
         self.assertEqual(expected["status"], "reconstructed",
                          str(expected["problems"]))
-        self.assertEqual(expected["matching"]["matched"],
-                         expected["matching"]["fitted"])
+        if require_full:
+            self.assertEqual(expected["matching"]["matched"],
+                             expected["matching"]["fitted"])
         got = self.engine.pika_reconstruct(
             list(self.lit), list(self.ambient), str(self.CALIBRATION),
             tracer=tracer,
@@ -9509,6 +9520,81 @@ class ReconstructRustParityTests(unittest.TestCase):
             tracer="lines", distance_mm=250.0, source=str(self.CAPTURE),
             settings_signature=self.scene._settings_signature(summary))
         self.compare(expected, got)
+
+
+class MultiSurfaceReconstructParityTests(ReconstructRustParityTests):
+    """Step 10 on the BENCH-07 ball fixture: a scene with two depths,
+    the wall at ~330 mm and the nearer surfaces at 165-210 mm, decoded
+    by the repeated order-preserving walk in both implementations.
+
+    This is the step-10 gate stated as a parity contract: the walk
+    that names each track at its own depth must name the SAME tracks
+    in both languages, or the live view and the offline tool are
+    decoding different scenes. The comparator, the summary builder and
+    the both_ways harness are the parent's, unchanged; only the
+    capture and the calibration change - and the parent's own tests
+    are overridden away, because this fixture is not a flat card at
+    250 mm and the m4 assertions describe m4.
+    """
+
+    CAPTURE = ROOT / "captures" / "step5-ball" / "ball-lit"
+    CALIBRATION = (ROOT / "captures" / "step5-ball" /
+                   "depth_calibration_m5curves.json")
+
+    def test_band_points_survive_the_port(self):
+        self.skipTest("m4 numbers do not describe the ball fixture")
+
+    def test_the_anchor_walk_survives_the_port_without_a_tape(self):
+        self.skipTest("m4 numbers do not describe the ball fixture")
+
+    def test_curve_tracks_survive_the_port(self):
+        self.skipTest("m4 fixture only")
+
+    def test_curve_tracks_survive_the_walk_without_a_tape(self):
+        self.skipTest("m4 fixture only")
+
+    def test_an_out_of_range_refusal_gives_both_sides_the_same_distance(self):
+        self.skipTest("m4 fixture only")
+
+    def test_a_cameras_calibration_routes_both_sides_to_the_same_camera(self):
+        self.skipTest("m4 fixture only")
+
+    def test_an_axis_mismatch_refuses_with_the_same_words(self):
+        self.skipTest("m4 fixture only")
+
+    def test_a_calibration_with_no_lines_says_it_is_not_fitted(self):
+        self.skipTest("m4 fixture only")
+
+    def test_a_two_surface_scene_decodes_to_shared_identities_both_ways(self):
+        """Ball arcs AND wall lines, both surfaces, one window.
+
+        Before step 10 this fixture refused - it traces 11 tracks and
+        the calibration names only seven lines, and rank naming had no
+        answer for tracks 7..10. The walk decodes them: the extra
+        tracks are nearer instances of lines 0..6, not unnamed lines,
+        and both implementations must agree on which is which.
+        """
+        expected = self.both_ways("curves", None, require_full=False)
+        self.assertEqual(expected["matching"]["matched"],
+                         expected["matching"]["traced"])
+        self.assertGreater(expected["matching"]["matched"],
+                           len(self.calibration["lines"]))
+        depths = sorted(point["depth_mm"] for point in expected["points"])
+        near = [d for d in depths if d < 260.0]
+        far = [d for d in depths if d > 300.0]
+        self.assertGreater(len(near), 50, "the near surface did not decode")
+        self.assertGreater(len(far), 50, "the wall did not decode")
+        # The two surfaces share identities: at least one line carries
+        # points on both sides of the gap.
+        by_identity = {}
+        for point in expected["points"]:
+            by_identity.setdefault(point["identity"], []).append(
+                point["depth_mm"])
+        shared = [identity for identity, values in by_identity.items()
+                  if any(v < 260.0 for v in values)
+                  and any(v > 300.0 for v in values)]
+        self.assertTrue(shared, "no line carries both surfaces: %s"
+                        % sorted(by_identity))
 
 
 class PikaDualcamDecodeTests(unittest.TestCase):

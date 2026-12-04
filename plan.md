@@ -334,18 +334,42 @@ is the first work item of the step.
    segments ending at row ~510 and arc segments STARTING as separate
    tracks.
 10. **Step 5 prereq C - per-track identity at the track's own depth** -
-    increment G decodes identity against the calibration predicted at
-    one scene distance. A ball + wall scene has two surfaces in one
-    frame: wall tracks at ~330 mm and arcs at 175-215 mm, both legal
-    instances of the SAME fan lines. The association must iterate: seed
-    depth from the scene claim, match, re-estimate each track's depth
-    from its own across, re-match - a per-track fixed point, standard
-    data-association practice (gate each detection against each track's
-    prediction, not against a global grid). The calibration model itself
-    already supports this: `predict_across`/`depth_at` are per-point
-    inverses, no plane is assumed. Gate: the ball fixture decodes wall
-    AND arc tracks to the same seven identities; m4 (flat, single
-    surface) is bit-for-bit unchanged.
+    **DONE (2026-12-05, implementation + validation).** increment G
+    decodes identity against the calibration predicted at one scene
+    distance. A ball + wall scene has two surfaces in one frame: wall
+    tracks at ~330 mm and arcs at 175-215 mm, both legal instances of
+    the SAME fan lines. The decode runs the order-preserving walk
+    repeatedly, one surface per round (`match_tracks_multi_surface`,
+    `engine_rust/src/pika_reconstruct.rs`, Python mirror in
+    `tools/pika_depth.py`); a round's median implied depth must sit
+    inside the supported range with slack ABOVE only - the line/depth
+    alias (line j at d sits exactly where line j+1 sits at 1/d' = 1/d
+    + spacing/|c1|) always lands NEARER than what it aliases, so a
+    below-the-floor median is the aliasing the range gate exists to
+    stop, and a synthetic three-line fixture proved a two-sided
+    widening lets it through.
+    Gates, all met: the ball fixture
+    (`captures/step5-ball/depth_calibration_m5curves.json`, built
+    reproducibly with the new `pika_depth.py --tracer curves`) decodes
+    wall AND nearer-surface tracks to shared line identities, 11/11
+    tracks, ~1000 points, in BOTH implementations to within the
+    standing parity tiers (`MultiSurfaceReconstructParityTests`); the
+    six refused windows of the shaped-scene live session
+    (`debug_logs/live-2026-12-04-182316`, "traced line-7, line-8,
+    which the calibration has no fit for") all reconstruct on replay -
+    9-10 tracks matched, 1,900-2,400 points each, the object face at
+    180-230 mm across all seven identities and the wall NAMED (which
+    is what let the nearer surface decode) with its own points
+    honestly out-of-range above the calibration's 320 mm ceiling; and
+    m4 (flat, single surface) is unchanged - the strict walk still
+    answers single-surface scenes bit-for-bit, and every m4 parity and
+    bench number stands.
+    The refusal text also changed: an unplaceable extra track is now
+    refused as "no surface the calibration can name fits it", and a
+    scene whose strict walk half-matched is no longer committed on
+    partial credit from a global tolerance (the rounds start clean,
+    because a nearer surface's tracks can join the wall's offset 30 px
+    away under half-spacing and be misnamed).
 11. **Step 5 re-run and the tracer decision** - only after 8-10: re-run
     BENCH-07 on the ball (scoring already in `tools/pika_shape_test.py`:
     a sphere cluster must EXIST, then radius vs known diameter - the
