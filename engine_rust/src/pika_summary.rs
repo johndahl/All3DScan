@@ -977,6 +977,11 @@ pub struct SceneSummary {
     /// too thin to place on any grid.
     pub fan_phases: Vec<FanPhaseReport>,
     pub fan_dominant: Option<usize>,
+    /// Which grid was actually summarised: the dominant one, or None
+    /// when every observation was kept (one grid, or none classified).
+    /// The Python prototype carries the same key; the engine has no
+    /// forced selection, so this is always the dominant one or None.
+    pub fan_selected: Option<usize>,
     pub fan_unclassified: Vec<usize>,
     /// Whatever a control run accounted for: correlation before the
     /// subtraction and pattern mean after. Empty without a control.
@@ -1070,8 +1075,14 @@ pub fn summarize(
     // the signal threshold stays out.
     let phases = classify_phases(&measured);
     let counts: Vec<usize> = measured.iter().map(|observation| observation.len()).collect();
-    let keep: Vec<usize> = if phases.groups.len() > 1 && phases.dominant.is_some() {
-        phases.groups[phases.dominant.unwrap()].observations.clone()
+    let fan_selected: Option<usize> =
+        if phases.groups.len() > 1 && phases.dominant.is_some() {
+            phases.dominant
+        } else {
+            None
+        };
+    let keep: Vec<usize> = if let Some(group) = fan_selected {
+        phases.groups[group].observations.clone()
     } else {
         (0..measured.len()).collect()
     };
@@ -1268,6 +1279,7 @@ pub fn summarize(
         lines_per_observation: counts,
         fan_phases,
         fan_dominant: phases.dominant,
+        fan_selected,
         fan_unclassified: phases.unclassified,
         control,
         lines,

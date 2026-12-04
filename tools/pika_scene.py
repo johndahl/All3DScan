@@ -2092,7 +2092,7 @@ def _control_difference(control, width, height):
 def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
             min_prominence=MIN_LINE_PROMINENCE,
             min_separation=MIN_LINE_SEPARATION, control=None, trace=True,
-            tracer='lines'):
+            tracer='lines', fan_select=None, observation_select=None):
     """The scene measurement for one recording.
 
     `min_signal` None means take it from the scene (`auto_signal`): the same
@@ -2151,7 +2151,8 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
                               min_prominence=min_prominence,
                               min_separation=min_separation,
                               control_mean=control_mean, control_note=control_note,
-                              trace=trace, tracer=tracer)
+                              trace=trace, tracer=tracer, fan_select=fan_select,
+                              observation_select=observation_select)
 
 
 def summarize_patterns(patterns, lit_frames, width, height, *, meta,
@@ -2159,7 +2160,8 @@ def summarize_patterns(patterns, lit_frames, width, height, *, meta,
                        min_prominence=MIN_LINE_PROMINENCE,
                        min_separation=MIN_LINE_SEPARATION,
                        control_mean=None, control_note=None, trace=True,
-                       tracer='lines'):
+                       tracer='lines', fan_select=None,
+                       observation_select=None):
     """The scene measurement for a set of difference patterns and their lit frames.
 
     The recording-format work - reading buffers, grouping them into periods,
@@ -2168,7 +2170,24 @@ def summarize_patterns(patterns, lit_frames, width, height, *, meta,
     that already holds lit/ambient pairs can be measured without being written to
     disk first. `meta` carries the recording-derived fields (directory, fourcc,
     observation counts) that the summary reports but this function cannot know.
+
+    `observation_select` is a list of observation indices to keep, for
+    offline work per IR camera: each frame belongs to one camera (its
+    metadata tag says which), and keeping only one camera's
+    observations summarizes and traces that camera's view alone - its
+    mean, its fan classification, its lines and its traces all come
+    from the selected frames. This is not a cosmetic filter: the two
+    cameras' grids fold onto each other at some distances (measured
+    on m4: one merged grid at 300 mm with mixed camera tags, tag
+    agreement 0.667), so a grid is not a camera and grouping by grid
+    can mix cameras. The frames not selected contribute nothing here.
     """
+    if observation_select is not None:
+        wanted = set(observation_select)
+        patterns = [pattern for index, pattern in enumerate(patterns)
+                    if index in wanted]
+        lit_frames = [frame for index, frame in enumerate(lit_frames)
+                      if index in wanted]
     if control_mean is not None and patterns:
         if control_note is None:
             control_note = {}
@@ -2210,16 +2229,30 @@ def summarize_patterns(patterns, lit_frames, width, height, *, meta,
     # an optical ghost that cleared the signal threshold stays out.
     phases = classify_phases(measured)
     counts = [len(observation) for observation in measured]
-    if len(phases['groups']) > 1 and phases['dominant'] is not None:
-        keep = phases['groups'][phases['dominant']]['observations']
+    # `fan_select` forces which grid the scene is summarised on instead of
+    # taking the dominant one. The bench harness uses it to fit each IR
+    # camera's lines from that camera's frames alone (the two grids of a
+    # two-camera scene are the two cameras' views of one DOE fan); the
+    # live path leaves it None and keeps the dominant-grid behaviour.
+    selected = None
+    if fan_select is not None:
+        if not 0 <= int(fan_select) < len(phases['groups']):
+            raise ValueError('fan_select %r is not one of the %d grids this '
+                             'scene classifies' % (fan_select,
+                                                   len(phases['groups'])))
+        selected = int(fan_select)
+    elif len(phases['groups']) > 1 and phases['dominant'] is not None:
+        selected = phases['dominant']
+    if selected is not None:
+        keep = phases['groups'][selected]['observations']
     else:
         keep = range(len(measured))
-    selected = []
+    fan_lines = []
     for index in keep:
         fit = phases['fits'][index]
-        selected.append([line for line in measured[index]
-                         if fit is None or on_fan(line['center'], fit)])
-    merged, _phase_counts = aggregate(selected)
+        fan_lines.append([line for line in measured[index]
+                          if fit is None or on_fan(line['center'], fit)])
+    merged, _phase_counts = aggregate(fan_lines)
     # The image everything downstream traces and pictures. With one fan that
     # is the mean over observations, as it has always been. With alternating
     # fans the mean over ALL observations is a twelve-line pattern no frame
@@ -2333,6 +2366,11 @@ def summarize_patterns(patterns, lit_frames, width, height, *, meta,
                         'mean_lines': group['mean_lines']}
                        for group in phases['groups']],
         'fan_dominant': phases['dominant'],
+        # Which grid was actually summarised: the forced one, the dominant
+        # one, or None when every observation was kept (one grid, or no
+        # grid classified at all). Not the lines themselves - those are
+        # under `lines`; this is the index into `fan_phases`.
+        'fan_selected': selected,
         'fan_unclassified': phases['unclassified'],
         # What was taken out of the pattern, and how much of the pattern the
         # control accounted for. None when no control was given: the difference

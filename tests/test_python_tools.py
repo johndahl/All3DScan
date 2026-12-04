@@ -9362,6 +9362,52 @@ class ReconstructRustParityTests(unittest.TestCase):
         self.compare(expected, got)
         return expected
 
+    def test_a_cameras_calibration_routes_both_sides_to_the_same_camera(self):
+        """A `cameras`-style calibration must pick the SAME camera, and
+        the SAME points, in both implementations. The per-camera
+        dispatch was added to the engine after the Python prototype
+        had it; parity here is what stops the two routing rules from
+        drifting apart ("more points, then more matches, then file
+        order" is a rule with three clauses, and three chances to
+        disagree)."""
+        blended = self.calibration
+        far = 500.0  # px: a camera looking 500 px off to the side
+
+        def camera(name, shift):
+            lines = []
+            for line in blended["lines"]:
+                copy = dict(line)
+                coefficients = list(line["coefficients"])
+                coefficients[0] += shift
+                copy["coefficients"] = coefficients
+                lines.append(copy)
+            intrinsics = dict(blended["intrinsics"])
+            intrinsics["cx"] = blended["intrinsics"]["cx"] + shift
+            return {"name": name, "axis": blended["axis"], "lines": lines,
+                    "intrinsics": intrinsics, "sources": blended["sources"],
+                    "fitted_range_mm": blended["fitted_range_mm"],
+                    "supported_range_mm": blended["supported_range_mm"]}
+
+        calibration = dict(blended)
+        # IR_NEAR sees the scene where it is; IR_FAR sees it 500 px off
+        # its own centre, so only IR_NEAR matches anything.
+        calibration["cameras"] = [camera("IR_NEAR", 0.0),
+                                  camera("IR_FAR", far)]
+        summary = self.python_summary("lines")
+        expected = self.depth.reconstruct(summary, calibration,
+                                          distance_mm=250.0)
+        self.assertEqual(expected["status"], "reconstructed",
+                         str(expected["problems"]))
+        self.assertEqual(expected.get("camera"), "IR_NEAR")
+        self.assertGreater(len(expected["points"]), 100)
+        got = self.engine.pika_reconstruct(
+            list(self.lit), list(self.ambient), calibration,
+            tracer="lines", distance_mm=250.0,
+            source=str(self.CAPTURE),
+            settings_signature=self.scene._settings_signature(summary))
+        self.compare(expected, got)
+        self.assertEqual(got.get("camera"), "IR_NEAR")
+
     def test_band_points_survive_the_port(self):
         expected = self.both_ways("lines", 250.0)
         # Bench ground truth, from the m4 sweep: seven lines matched

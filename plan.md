@@ -466,19 +466,25 @@ Drive-down list, dependencies at the foot:
    same store numbers that win item 3 leave rms 0.72-1.29 px across
    all three captures at the model-predicted spreads (~10-12 px at
    200 mm, measured per band 6.3-10.9). The extrinsic reading stands.
-5. [ ] **Per-camera calibration in the pipeline**: reconstruction
-   assumes ONE intrinsic set (cx 518, fx 1497.5 - fitted under the
-   single-camera assumption) while the fan phases belong one to each
-   camera. Move to per-tag intrinsics (store) plus per-camera fan
-   angles. The store half now lives in the engine: `resources/
-   pika_stereo_store.json` + `engine_rust/src/pika_stereo.rs`
-   (`PikaStereo`: Brown project/undistort, `project_point`,
-   `triangulate` with the ray-gap validity signal; 6 unit tests pin
-   it to the reference model and to the gap behaviour). Still to do:
-   consume it per camera in reconstruction, and handle the item-3
-   finding that tags mislabel cameras at long range. Gate: m4 wall
-   repeats still validate within the BENCH-02 tolerances per camera;
-   parity tests updated per camera, not blended.
+5. [x] **Per-camera calibration in the pipeline** (2026-12-05):
+   reconstruction routes a scene to one camera's half and names it.
+   Python (`reconstruct` + `_camera_sub_calibration`) and Rust
+   (`reconstruct_scene`, `camera` key in the PyO3 output) pick the
+   same camera by the same rule (points, then matched lines, then
+   file order) - pinned by a cross-language parity test, not just a
+   Rust unit test. Grouping is by metadata TAG, never by fan grid
+   (measured: at 300 mm one grid absorbed both cameras, tag
+   agreement 0.667). The artifact `captures/m4/
+   depth_calibration_percam.json`: IR_R scored (fitted 150/200/300,
+   250 held out, rms 3.65 mm), IR_L no-holdout (only two distances -
+   the m4 repeats alternate camera tags, so no single camera has
+   enough distances for fit plus holdout). That ceiling is a bench
+   coverage gap, not a code gap: it falls to item 6, not to more
+   fitting. Store half: `resources/pika_stereo_store.json` +
+   `pika_stereo.rs`. Tags still mislabel cameras at long range
+   (item 3's consequence); live routing argues from content, and
+   the per-camera FITS group by tag with that caveat recorded in
+   `summaries_by_camera`.
 6. [ ] **Honest-distance walk** (folds BENCH-02's tape caveat into
    BENCH-08 (c)): distances typed AS READ, per camera, several
    placements; derive each camera's housing-face-to-camera-plane z0
@@ -502,10 +508,10 @@ Drive-down list, dependencies at the foot:
    (10 rows ~ 1 mm, 100 rows ~ 10 mm), epipolar (column) mismatch
    does not, it moves depth instead. That is exactly the shape a
    two-channel agreement test needs.
-8. [ ] **Label corrections**: the fan-phase comments in `pika_scene.py`
-   and `engine_rust/src/pika_summary.rs` say "pattern phase"; the
-   phases are the two cameras' views. Labels only - behaviour pinned
-   by unchanged parity tests.
+8. [x] **Label corrections** (commit `69cbd19`): fan-phase comments in
+   `pika_scene.py` and `pika_summary.rs` relabelled "two alternating
+   fans" -> "the two IR cameras' views of one DOE fan", with the
+   tag-at-distance warning recorded. Labels only - parity unchanged.
 9. [ ] **line-mode-3** (gate value 3) never ran: session exited 1.
    Parked unless mode semantics matter again.
 

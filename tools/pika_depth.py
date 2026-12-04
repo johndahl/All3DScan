@@ -116,7 +116,8 @@ from pika_replay import load_recording  # noqa: E402
 # question with one answer, and a second implementation of it in a second tool
 # is how the two start disagreeing about which captures are comparable.
 from pika_scene import (_settings_signature, _usable_distance,  # noqa: E402
-                        _usable_tolerance, analyze, load_summary, settings_match)
+                        _usable_tolerance, analyze, load_recording,
+                        load_summary, observations, settings_match)
 
 CALIBRATION_NAME = 'depth_calibration.json'
 POINTS_CSV = 'sparse_depth.csv'
@@ -1270,8 +1271,297 @@ def decode_line_identities(summaries):
     return decoded
 
 
+# The device's metadata camera tag (modal UVCH field 1) per IR camera,
+# as settled by the 2026-12-05 full-field disparity fit: tag 3084 is
+# the param store's IR_L, tag 3340 its IR_R. A capture whose frames
+# carry any other tag gets a name that says so out loud.
+CAMERA_TAGS = {3084: 'IR_L', 3340: 'IR_R'}
+
+PER_CAMERA_MODEL = 'per-camera line fits: one `cameras` entry per IR '\
+                   'camera, each the ordinary across/A+B/d+shape(t) fit '\
+                   'through that camera\'s own intrinsics'
+
+
+def camera_tag_of(entry):
+    """The metadata camera tag of a buffered frame, or None.
+
+    The tag is the modal field 1 of the frame's UVCH records - 3084
+    or 3340 on this device. It says which IR camera took the frame;
+    at bench distances the tag tracks the frame's actual content only
+    imperfectly (measured: 16/0 at 150 mm, 14/2 at 200 mm, 12/4 at
+    400 mm), so a per-camera fit uses it to name a fan group, not to
+    decide which camera a live scene came from - there the lines'
+    positions do the deciding, against the fitted cameras.
+    """
+    tags = {}
+    for record in (entry.get('metadata') or {}).get('records') or []:
+        fields = record.get('fields') or []
+        if len(fields) > 1 and isinstance(fields[1], int):
+            tags[fields[1]] = tags.get(fields[1], 0) + 1
+    if not tags:
+        return None
+    return max(sorted(tags), key=lambda tag: tags[tag])
+
+
+def load_store_intrinsics(path):
+    """The param store's per-camera pinhole intrinsics, by camera name.
+
+    Only the pinhole part is handed out: the shape term of each
+    line's fit absorbs the lens distortion along the line (the store
+    distortion is stated per camera and is in `resources/pika_stereo
+    _store.json` for anything that needs it in the ray sense).
+    """
+    with open(path) as handle:
+        store = json.load(handle)
+    width, height = store.get('resolution') or (1280, 960)
+    intrinsics = {}
+    for name, key in (('IR_L', 'ir_left'), ('IR_R', 'ir_right')):
+        camera = store.get(key) or {}
+        if not _finite(camera.get('fx'), camera.get('fy'), camera.get('cx'),
+                       camera.get('cy')):
+            continue
+        intrinsics[name] = {
+            'fx': float(camera['fx']), 'fy': float(camera['fy']),
+            'cx': float(camera['cx']), 'cy': float(camera['cy']),
+            'width': float(width), 'height': float(height),
+            'source': 'param store (%s)' % path,
+            'caveat': 'pinhole part of the store calibration; the line '
+                      'shape term absorbs the lens distortion along the '
+                      'line',
+        }
+    if not intrinsics:
+        raise ValueError('%s carries no usable ir_left/ir_right intrinsics'
+                         % path)
+    return intrinsics
+
+
+def summaries_by_camera(paths, control=None, min_signal=None,
+                        min_prominence=None):
+    """Per-camera scene summaries out of recording directories.
+
+    Grouping is by the frames' metadata camera tag (3084 = the store's
+    IR_L, 3340 its IR_R), not by pattern grid: the two cameras' grids
+    fold onto each other at some distances (measured on m4: at 300 mm
+    one grid absorbed both cameras' observations, tag agreement 0.667,
+    meaning the fan gate was matching one camera's lines onto the
+    other camera's grid up to half a pitch = 44 px off), so a grid is
+    not a camera and only the tag is. Each camera's summaries are then
+    measured and traced on that camera's frames alone
+    (`observation_select`), and named from the tag; a tag the device
+    does not know gets a name that says so out loud.
+
+    The tag tracks frame content imperfectly at distance (measured at
+    200 mm: 14 of 16 tagged frames carried the content the fit
+    assigns to that camera, 2 carried the other's). The least-squares
+    fit absorbs a minority of mislabeled frames; a live scene is
+    routed by content against the fitted cameras, not by tag. The
+    notes report per capture how many observations each camera got.
+    """
+    by_camera = {}
+    notes = []
+    options = {}
+    if min_signal is not None:
+        options['min_signal'] = min_signal
+    if min_prominence is not None:
+        options['min_prominence'] = min_prominence
+    for path in paths:
+        if not os.path.isdir(path):
+            raise ValueError('%s is not a recording directory: a per-camera '
+                             'fit needs the frames and their camera tags, '
+                             'not a pre-baked scene.json' % path)
+        recording = load_recording(path)
+        found, _rejects, _grouping = observations(recording)
+        tagged = [entry for entry in found if entry.get('lit') is not None]
+        tags = [camera_tag_of(entry['lit']) for entry in tagged]
+        # The tape distance lives in the capture's own scene.json (the
+        # collect tool typed it there); a re-measurement does not
+        # invent it, it carries it over.
+        tape = {}
+        scene_path = os.path.join(path, 'scene.json')
+        if os.path.exists(scene_path):
+            with open(scene_path) as handle:
+                recorded = json.load(handle)
+            for key in ('distance_mm', 'label'):
+                if recorded.get(key) is not None:
+                    tape[key] = recorded[key]
+        note = {'capture': str(path), 'cameras': {},
+                'observations': len(tags),
+                'untagged': sum(1 for tag in tags if tag is None)}
+        for tag in sorted(set(t for t in tags if t is not None)):
+            indices = [i for i, candidate in enumerate(tags)
+                       if candidate == tag]
+            name = CAMERA_TAGS.get(tag, 'slot-%d' % tag)
+            summary = analyze(recording, control=control,
+                              observation_select=indices, **options)
+            by_camera.setdefault(name, []).append(dict(summary, **tape))
+            note['cameras'][name] = {'observations': len(indices),
+                                     'tag': tag}
+        notes.append(note)
+    return by_camera, notes
+
+
+def build_camera_calibration(by_camera, notes, holdout_mm=None,
+                             max_error_mm=None, order=None,
+                             intrinsics_by_camera=None):
+    """A `cameras`-style depth calibration: one fit per IR camera.
+
+    Each camera's summaries go through the ordinary `build_calibration`
+    - same orders, same cross-validation, same holdout gate - and the
+    results are collected under their camera names. The top-level
+    `lines` list stays empty on purpose: a file that answers per
+    camera must not also look like one blended model, or a reader
+    (or an older tool) would use the blend that this file exists to
+    abolish. `reconstruct` routes a scene to one camera by matching,
+    exactly as the engine's `reconstruct_scene` does.
+    """
+    cameras = []
+    problems = []
+    axes = set()
+    signatures = set()
+    all_sources = []
+    ranges = []
+    supported = []
+    for name in sorted(by_camera):
+        cal = build_calibration(by_camera[name], holdout_mm=holdout_mm,
+                                max_error_mm=max_error_mm, order=order,
+                                intrinsics=(intrinsics_by_camera
+                                            or {}).get(name))
+        axes.add(cal.get('axis'))
+        signatures.add(cal.get('settings_signature'))
+        for source in cal.get('sources') or []:
+            all_sources.append(dict(source, camera=name))
+        if cal.get('fitted_range_mm'):
+            ranges.append(cal['fitted_range_mm'])
+        if cal.get('supported_range_mm'):
+            supported.append(cal['supported_range_mm'])
+        distances = sorted({source['distance_mm']
+                            for source in cal.get('sources') or []
+                            if source.get('distance_mm') is not None})
+        cameras.append({'name': name,
+                        'status': cal.get('status'),
+                        'model': cal.get('model'),
+                        'intrinsics': cal.get('intrinsics'),
+                        'lines': cal.get('lines') or [],
+                        'refused_lines': cal.get('refused_lines') or [],
+                        'orders': cal.get('orders'),
+                        'holdout': cal.get('holdout'),
+                        'fan': cal.get('fan'),
+                        'lateral': cal.get('lateral'),
+                        'distances': distances,
+                        'fitted_range_mm': cal.get('fitted_range_mm'),
+                        'supported_range_mm': cal.get('supported_range_mm'),
+                        'problems': cal.get('problems') or [],
+                        'sources': cal.get('sources') or []})
+        if cal.get('status') not in ('validated', 'scored'):
+            problems.append('%s: its fit says %s' % (name, cal.get('status')))
+        for problem in cal.get('problems') or []:
+            problems.append('%s: %s' % (name, problem))
+    calibration = {
+        'tool': 'pika_depth.py',
+        'model': PER_CAMERA_MODEL,
+        'axis': next(iter(axes)) if len(axes) == 1 else None,
+        'settings_signature': (next(iter(signatures))
+                               if len(signatures) == 1 else None),
+        'max_error_mm': _usable_tolerance(max_error_mm),
+        'accept_fraction': ACCEPT_FRACTION,
+        'intrinsics': None,
+        'lines': [],
+        'cameras': cameras,
+        'camera_notes': notes,
+        'sources': all_sources,
+        'problems': problems,
+    }
+    if ranges:
+        calibration['fitted_range_mm'] = [min(r[0] for r in ranges),
+                                          max(r[1] for r in ranges)]
+    if supported:
+        calibration['supported_range_mm'] = [min(s[0] for s in supported),
+                                             max(s[1] for s in supported)]
+    fitted = [camera for camera in cameras if camera['lines']]
+    if len(axes) != 1 or None in axes:
+        calibration['status'] = 'refused'
+        problems.append('the cameras do not agree on one line axis')
+    elif not fitted:
+        calibration['status'] = 'not-fitted'
+    else:
+        # The worst word any camera says about itself, so a file that
+        # validates on one camera and fails on the other does not
+        # advertise itself as validating.
+        rank = ['validated', 'scored', 'no-holdout', 'not-fitted',
+                'holdout-failed', 'refused']
+        calibration['status'] = max((camera['status'] for camera in cameras),
+                                    key=lambda status: rank.index(status)
+                                    if status in rank else len(rank))
+    return calibration
+
+
 def reconstruct(summary, calibration, distance_mm=None):
-    """One scene summary's traced positions, put through a calibration.
+    """One scene summary put through a calibration, per camera when the
+    calibration knows the cameras.
+
+    A calibration with a `cameras` list (per-camera halves of the fit,
+    each through that camera's own intrinsics) is tried whole per
+    camera: the scene's traced lines are matched and inverted through
+    every camera's half, and the half that produces more points wins
+    (ties by more matched lines, ties again in file order). The two
+    cameras see the same DOE fan hundreds of pixels apart at bench
+    distances, so exactly one half matches a scene's grid at all;
+    near the zero-disparity distance both match and agree. The chosen
+    camera's name lands in the result's `camera` key, and only a
+    `cameras`-style result carries that key - a blended calibration
+    reports exactly what it always did.
+
+    Without `cameras` this is the single blended model, unchanged.
+    """
+    cameras = calibration.get('cameras') or []
+    if not cameras:
+        return _reconstruct_single_camera(summary, calibration, distance_mm)
+    best = None
+    for camera in cameras:
+        single = _camera_sub_calibration(calibration, camera)
+        result = _reconstruct_single_camera(summary, single, distance_mm)
+        matched = (result.get('matching') or {}).get('matched', 0)
+        key = (len(result.get('points') or []), matched)
+        if best is None or key > best[0]:
+            best = (key, camera.get('name'), result)
+    result = dict(best[2])
+    result['camera'] = best[1]
+    return result
+
+
+def _camera_sub_calibration(calibration, camera):
+    """One entry of a `cameras` list as a single-camera calibration.
+
+    The scene-wide fields (axis, settings signature, tolerances) are
+    shared - the cameras are one device taken in one run - but the
+    lines, the intrinsics and the fitted distances are the camera's
+    own, and the camera's own `supported_range` comes out of its own
+    sources.
+    """
+    return {
+        'tool': calibration.get('tool'),
+        'model': camera.get('model') or calibration.get('model'),
+        'axis': calibration.get('axis'),
+        'settings_signature': calibration.get('settings_signature'),
+        'max_error_mm': calibration.get('max_error_mm'),
+        'accept_fraction': calibration.get('accept_fraction'),
+        'intrinsics': camera.get('intrinsics') or calibration.get('intrinsics'),
+        'lines': camera.get('lines') or [],
+        # The camera's own fitted distances, however the artifact states
+        # them: a flat `distances` list or full `sources` records. The
+        # supported range is derived from these, so an empty read here
+        # would silently strip the camera of any valid depth window.
+        'sources': ([{'distance_mm': distance}
+                     for distance in camera.get('distances') or []]
+                    or [{'distance_mm': sample['distance_mm']}
+                        for sample in camera.get('sources') or []
+                        if isinstance(sample, dict)
+                        and sample.get('distance_mm') is not None]),
+    }
+
+
+def _reconstruct_single_camera(summary, calibration, distance_mm=None):
+    """One scene summary's traced positions, put through one calibration.
 
     Returns {'status', 'points', 'rejected', 'counts', 'problems'}. A whole
     scene is refused, rather than reconstructed point by point, when the scene
@@ -2160,6 +2450,17 @@ def main(argv=None):
     ap.add_argument('--control', help='a gates-closed recording of the same '
                                       'scene, for reconstructing from a '
                                       'recording directory')
+    ap.add_argument('--per-camera', action='store_true',
+                    help='fit one depth model per IR camera (the two '
+                         'cameras\' views of the DOE fan are separated by '
+                         'fan classification and named by their metadata '
+                         'tags) instead of one blended model; needs '
+                         'recording directories')
+    ap.add_argument('--stereo-store', default=None,
+                    help='the param-store stereo JSON to take per-camera '
+                         'intrinsics from (default: resources/'
+                         'pika_stereo_store.json next to this tool); only '
+                         'used with --per-camera')
     ap.add_argument('--min-signal', type=float)
     ap.add_argument('--min-prominence', type=float)
     ap.add_argument('--json', action='store_true',
@@ -2175,6 +2476,8 @@ def main(argv=None):
 
 def calibrate_main(args):
     try:
+        if args.per_camera:
+            return calibrate_per_camera_main(args)
         intrinsics = (load_intrinsics(args.intrinsics)
                       if args.intrinsics else None)
         summaries = summaries_for(args.calibrate, control=args.control,
@@ -2189,6 +2492,44 @@ def calibrate_main(args):
                                     lateral_span_mm=args.lateral_span_mm,
                                     lateral_distance_mm=(
                                         args.lateral_distance_mm))
+    if args.write:
+        with open(args.write, 'w') as handle:
+            json.dump(calibration, handle, indent=2, sort_keys=True)
+            handle.write('\n')
+    if args.json:
+        print(json.dumps(calibration, indent=2, sort_keys=True))
+        return calibration_exit_code(calibration)
+    return format_calibration(calibration)
+
+
+def calibrate_per_camera_main(args):
+    """--calibrate --per-camera: one fit per IR camera, one artifact.
+
+    The captures must be recording directories (the frames and their
+    camera tags, not a pre-baked scene.json): which camera a grid
+    belongs to is read off the frames' metadata, and a scene.json has
+    already thrown the tags away.
+    """
+    store = args.stereo_store or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), os.pardir,
+        'resources', 'pika_stereo_store.json')
+    try:
+        by_camera, notes = summaries_by_camera(
+            args.calibrate, control=args.control, min_signal=args.min_signal,
+            min_prominence=args.min_prominence)
+        if args.intrinsics:
+            single = load_intrinsics(args.intrinsics)
+            intrinsics_by_camera = dict((name, single)
+                                        for name in by_camera)
+        else:
+            intrinsics_by_camera = load_store_intrinsics(store)
+    except (OSError, ValueError) as error:
+        sys.stderr.write('pika_depth.py: %s\n' % error)
+        return 1
+    calibration = build_camera_calibration(
+        by_camera, notes, holdout_mm=args.holdout_mm,
+        max_error_mm=args.max_error_mm, order=args.order,
+        intrinsics_by_camera=intrinsics_by_camera)
     if args.write:
         with open(args.write, 'w') as handle:
             json.dump(calibration, handle, indent=2, sort_keys=True)

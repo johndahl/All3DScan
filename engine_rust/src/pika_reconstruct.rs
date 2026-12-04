@@ -119,6 +119,44 @@ pub struct Intrinsics {
     pub height: f64,
 }
 
+/// The distances a set of fitted distances will answer for, widened.
+/// Shared by the whole-calibration and the per-camera ranges, which
+/// are the same rule over different sample sets.
+fn range_from_distances(distances: &[f64]) -> Option<(f64, f64)> {
+    if distances.is_empty() {
+        return None;
+    }
+    let low = distances[0];
+    let high = *distances.last()?;
+    if high <= low {
+        return None;
+    }
+    let pad = (high - low) * (RANGE_SLACK - 1.0);
+    Some((1.0f64.max(low - pad), high + pad))
+}
+
+/// One camera's half of a per-camera calibration: the lines that
+/// camera's frames traced, fitted through that camera's own
+/// intrinsics. The two cameras of the Pika see the same DOE fan from
+/// different angles - up to hundreds of pixels of stereo disparity at
+/// bench distances - so their lines cannot share one fit, and a
+/// scene's summary (traced from one camera's grid) must be put
+/// through the matching camera's half.
+#[derive(Clone, Debug)]
+pub struct CameraCal {
+    pub name: String,
+    pub lines: Vec<LineFit>,
+    pub intrinsics: Option<Intrinsics>,
+    pub distances: Vec<f64>,
+}
+
+impl CameraCal {
+    /// The distances this camera's half will answer for.
+    pub fn supported_range(&self) -> Option<(f64, f64)> {
+        range_from_distances(&self.distances)
+    }
+}
+
 /// A calibration as the JSON file carries it. `load` refuses the same
 /// thing `load_calibration` refuses: a file with no `lines` is the
 /// record of a run that refused, not a calibration.
@@ -130,6 +168,10 @@ pub struct Calibration {
     pub intrinsics: Option<Intrinsics>,
     /// The distances the fit was sampled at, deduplicated and sorted.
     pub distances: Vec<f64>,
+    /// The per-camera halves of a `cameras`-style calibration, empty
+    /// for a single blended model. `reconstruct_scene` routes a scene
+    /// to one of them; `reconstruct` (one model) ignores them.
+    pub cameras: Vec<CameraCal>,
 }
 
 fn json_string(value: Option<&Value>) -> Option<String> {
@@ -159,76 +201,117 @@ impl Calibration {
             }
             Some(lines) => lines,
         };
-        let mut lines = Vec::new();
-        for line in lines_value.as_array().unwrap_or(&Vec::new()) {
-            let identity = json_string(line.get("identity")).unwrap_or_default();
-            let coefficients = json_finite_array(line, "coefficients").unwrap_or_default();
-            let support = line
-                .get("along_support")
-                .and_then(Value::as_array)
-                .and_then(|pair| {
-                    if pair.len() == 2 {
-                        Some((pair[0].as_f64()?, pair[1].as_f64()?))
-                    } else {
-                        None
-                    }
-                });
-            lines.push(LineFit {
-                identity_index: identity_index(&identity),
-                identity,
-                coefficients,
-                along_centre: line.get("along_centre").and_then(Value::as_f64).unwrap_or(0.0),
-                along_scale: line.get("along_scale").and_then(Value::as_f64).unwrap_or(1.0),
-                along_min: line.get("along_min").and_then(Value::as_f64).unwrap_or(f64::NEG_INFINITY),
-                along_max: line.get("along_max").and_then(Value::as_f64).unwrap_or(f64::INFINITY),
-                along_support: support,
-            });
-        }
-        let intrinsics = document.get("intrinsics").and_then(|i| {
-            Some(Intrinsics {
-                fx: i.get("fx")?.as_f64()?,
-                fy: i.get("fy")?.as_f64()?,
-                cx: i.get("cx")?.as_f64()?,
-                cy: i.get("cy")?.as_f64()?,
-                width: i.get("width")?.as_f64()?,
-                height: i.get("height")?.as_f64()?,
-            })
-        });
-        let mut distances: Vec<f64> = document
-            .get("sources")
-            .and_then(Value::as_array)
-            .map(|sources| {
-                sources
-                    .iter()
-                    .filter_map(|source| source.get("distance_mm").and_then(Value::as_f64))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let lines = parse_lines(lines_value);
+        let intrinsics = document.get("intrinsics").and_then(parse_intrinsics);
+        let mut distances: Vec<f64> = distances_of(document);
         // Python's `sorted({set})`: deduplicated by value, sorted.
         distances.sort_by(|a, b| a.total_cmp(b));
         distances.dedup_by(|a, b| a.to_bits() == b.to_bits());
+        let mut cameras = Vec::new();
+        for camera in document
+            .get("cameras")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        {
+            let mut distances: Vec<f64> = distances_of(&camera);
+            distances.sort_by(|a, b| a.total_cmp(b));
+            distances.dedup_by(|a, b| a.to_bits() == b.to_bits());
+            // A camera entry without usable intrinsics is a loader bug,
+            // not a camera: an fx of 0 would triangulate every point to
+            // zero. Refuse the whole calibration instead.
+            let intrinsics = camera
+                .get("intrinsics")
+                .and_then(parse_intrinsics)
+                .filter(|i| i.fx > 0.0 && i.fy > 0.0)
+                .ok_or_else(|| {
+                    format!(
+                        "camera {} has no usable intrinsics",
+                        json_string(camera.get("name")).unwrap_or_default()
+                    )
+                })?;
+            cameras.push(CameraCal {
+                name: json_string(camera.get("name")).unwrap_or_default(),
+                lines: camera
+                    .get("lines")
+                    .map(parse_lines)
+                    .unwrap_or_default(),
+                intrinsics: Some(intrinsics),
+                distances,
+            });
+        }
         Ok(Calibration {
             axis: json_string(document.get("axis")),
             settings_signature: json_string(document.get("settings_signature")),
             lines,
             intrinsics,
             distances,
+            cameras,
         })
     }
 
     /// The distances this calibration will answer for, in millimetres.
     pub fn supported_range(&self) -> Option<(f64, f64)> {
-        if self.distances.is_empty() {
-            return None;
-        }
-        let low = self.distances[0];
-        let high = *self.distances.last().unwrap();
-        if high <= low {
-            return None;
-        }
-        let pad = (high - low) * (RANGE_SLACK - 1.0);
-        Some((1.0f64.max(low - pad), high + pad))
+        range_from_distances(&self.distances)
     }
+}
+
+/// The `lines` array of a calibration document, blended or per
+/// camera: the same line fits in the same shape either way.
+fn parse_lines(lines_value: &Value) -> Vec<LineFit> {
+    let mut lines = Vec::new();
+    for line in lines_value.as_array().unwrap_or(&Vec::new()) {
+        let identity = json_string(line.get("identity")).unwrap_or_default();
+        let coefficients = json_finite_array(line, "coefficients").unwrap_or_default();
+        let support = line
+            .get("along_support")
+            .and_then(Value::as_array)
+            .and_then(|pair| {
+                if pair.len() == 2 {
+                    Some((pair[0].as_f64()?, pair[1].as_f64()?))
+                } else {
+                    None
+                }
+            });
+        lines.push(LineFit {
+            identity_index: identity_index(&identity),
+            identity,
+            coefficients,
+            along_centre: line.get("along_centre").and_then(Value::as_f64).unwrap_or(0.0),
+            along_scale: line.get("along_scale").and_then(Value::as_f64).unwrap_or(1.0),
+            along_min: line.get("along_min").and_then(Value::as_f64).unwrap_or(f64::NEG_INFINITY),
+            along_max: line.get("along_max").and_then(Value::as_f64).unwrap_or(f64::INFINITY),
+            along_support: support,
+        });
+    }
+    lines
+}
+
+/// The `intrinsics` object of a calibration document.
+fn parse_intrinsics(i: &Value) -> Option<Intrinsics> {
+    Some(Intrinsics {
+        fx: i.get("fx")?.as_f64()?,
+        fy: i.get("fy")?.as_f64()?,
+        cx: i.get("cx")?.as_f64()?,
+        cy: i.get("cy")?.as_f64()?,
+        width: i.get("width")?.as_f64()?,
+        height: i.get("height")?.as_f64()?,
+    })
+}
+
+/// The fitted distances of a calibration document, or of one entry
+/// of its `cameras` array: whatever `sources` says, unsorted.
+fn distances_of(document: &Value) -> Vec<f64> {
+    document
+        .get("sources")
+        .and_then(Value::as_array)
+        .map(|sources| {
+            sources
+                .iter()
+                .filter_map(|source| source.get("distance_mm").and_then(Value::as_f64))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The number in a `line-N` identity, or None if it is not one.
@@ -627,6 +710,10 @@ pub struct Reconstruction {
     /// between `distance_error_mm` meaning "not measured" and meaning
     /// "measured and exact".
     pub distance_given: bool,
+    /// For a `cameras`-style calibration: which camera's half the
+    /// scene was put through. None for a blended single-model
+    /// calibration, and the key is absent from the report there.
+    pub camera: Option<String>,
 }
 
 /// A reconstructed position, in millimetres in the depth camera's
@@ -745,6 +832,7 @@ pub fn reconstruct(
         problems,
         matching: None,
         distance_given: distance_mm.is_some(),
+        camera: None,
     };
     if calibration.lines.is_empty() {
         return Reconstruction {
@@ -757,6 +845,7 @@ pub fn reconstruct(
             ],
             matching: None,
             distance_given: distance_mm.is_some(),
+            camera: None,
         };
     }
     let axis = if summary.line_axis.is_empty() {
@@ -976,7 +1065,66 @@ pub fn reconstruct(
         problems,
         matching: Some(matching),
         distance_given: distance_mm.is_some(),
+        camera: None,
     }
+}
+
+/// Reconstruct one summarized scene through a calibration that may
+/// carry per-camera halves.
+///
+/// A `cameras`-style calibration holds one line-fit set per IR
+/// camera, each stated through that camera's own intrinsics. Which
+/// half a scene belongs to is decided by matching, not by a tag: the
+/// scene's traced lines are put through every camera's half, and the
+/// half that produces more points - ties by more matched lines, and
+/// ties again in file order, first camera wins - is the answer. The
+/// cameras see the same fan hundreds of pixels apart at bench
+/// distances, so exactly one half matches a scene's grid at all; near
+/// the zero-disparity distance both match and agree, which is why an
+/// arbitrary tie-break there costs nothing. The chosen camera's name
+/// lands in the report's `camera` key.
+///
+/// Without a `cameras` array this is `reconstruct`, unchanged.
+pub fn reconstruct_scene(
+    summary: &SceneSummary,
+    calibration: &Calibration,
+    distance_mm: Option<f64>,
+    frame: Option<(usize, usize)>,
+    source: &str,
+    settings_signature: Option<&str>,
+) -> Reconstruction {
+    if calibration.cameras.is_empty() {
+        return reconstruct(summary, calibration, distance_mm, frame, source,
+                           settings_signature);
+    }
+    let mut best: Option<(usize, usize, String, Reconstruction)> = None;
+    for camera in &calibration.cameras {
+        let single = Calibration {
+            axis: calibration.axis.clone(),
+            settings_signature: calibration.settings_signature.clone(),
+            lines: camera.lines.clone(),
+            intrinsics: camera.intrinsics.clone().or_else(|| calibration.intrinsics.clone()),
+            distances: camera.distances.clone(),
+            cameras: Vec::new(),
+        };
+        let result = reconstruct(summary, &single, distance_mm, frame, source,
+                                settings_signature);
+        let matched = result.matching.as_ref().map_or(0, |m| m.matched);
+        let better = match &best {
+            None => true,
+            Some((points, matched_before, _, _)) => {
+                result.points.len() > *points
+                    || (result.points.len() == *points && matched > *matched_before)
+            }
+        };
+        if better {
+            best = Some((result.points.len(), matched, camera.name.clone(), result));
+        }
+    }
+    let (_points, _matched, name, mut result) = best
+        .expect("reconstruct_scene with a non-empty cameras list");
+    result.camera = Some(name);
+    result
 }
 
 #[cfg(test)]
@@ -1100,6 +1248,7 @@ mod tests {
             ],
             intrinsics: None,
             distances: vec![150.0, 250.0, 350.0],
+            cameras: Vec::new(),
         };
         let summary = SceneSummary {
             min_signal: 1.0,
@@ -1122,6 +1271,7 @@ mod tests {
             lines_per_observation: Vec::new(),
             fan_phases: Vec::new(),
             fan_dominant: None,
+            fan_selected: None,
             fan_unclassified: Vec::new(),
             control: crate::pika_summary::ControlNote::default(),
             lines: Vec::new(),
@@ -1165,5 +1315,152 @@ mod tests {
         let refused = reconstruct(&summary, &calibration, Some(250.0), Some((1280, 960)), "test", None);
         assert_eq!(refused.status, "refused");
         assert!(refused.problems[0].starts_with("this scene was taken at different"));
+    }
+
+    #[test]
+    fn a_cameras_calibration_names_the_camera_whose_lines_match_the_scene() {
+        // The two IR cameras see the DOE fan hundreds of pixels apart
+        // at bench distances (measured: 287 px at 200 mm), so a scene's
+        // traced positions can only sit on one camera's grid. A
+        // calibration that knows both cameras must route the scene to
+        // the camera whose lines match it, and say which it chose.
+        let json = r#"{
+            "axis": "horizontal",
+            "lines": [],
+            "cameras": [
+                {"name": "IR_L",
+                 "intrinsics": {"fx": 1498.5554, "fy": 1498.5507, "cx": 644.659,
+                                "cy": 484.361, "width": 1280.0, "height": 960.0},
+                 "sources": [{"distance_mm": 150.0}, {"distance_mm": 250.0},
+                             {"distance_mm": 350.0}],
+                 "lines": [
+                    {"identity": "line-0", "coefficients": [100.0, 5000.0, 0.0],
+                     "along_centre": 480.0, "along_scale": 240.0,
+                     "along_support": [0.0, 960.0]},
+                    {"identity": "line-1", "coefficients": [300.0, 5000.0, 0.0],
+                     "along_centre": 480.0, "along_scale": 240.0,
+                     "along_support": [0.0, 960.0]}]},
+                {"name": "IR_R",
+                 "intrinsics": {"fx": 1498.9164, "fy": 1498.6721, "cx": 648.299,
+                                "cy": 491.440, "width": 1280.0, "height": 960.0},
+                 "sources": [{"distance_mm": 150.0}, {"distance_mm": 250.0},
+                             {"distance_mm": 350.0}],
+                 "lines": [
+                    {"identity": "line-0", "coefficients": [387.0, 5000.0, 0.0],
+                     "along_centre": 480.0, "along_scale": 240.0,
+                     "along_support": [0.0, 960.0]},
+                    {"identity": "line-1", "coefficients": [587.0, 5000.0, 0.0],
+                     "along_centre": 480.0, "along_scale": 240.0,
+                     "along_support": [0.0, 960.0]}]}
+            ],
+            "sources": [{"distance_mm": 150.0}, {"distance_mm": 250.0},
+                        {"distance_mm": 350.0}]
+        }"#;
+        let calibration = Calibration::from_json(json).expect("cameras calibration");
+        assert_eq!(calibration.cameras.len(), 2);
+        assert_eq!(calibration.cameras[0].name, "IR_L");
+        assert_eq!(calibration.cameras[1].supported_range(), Some((110.0, 390.0)));
+        // The scene below sits on IR_L's line-0: predicted 120 across at
+        // 250 mm on IR_L's fit, 387 on IR_R's, and it is traced at 120.
+        let left = camera_test_summary(120.0);
+        let result = reconstruct_scene(&left, &calibration, Some(250.0),
+                                      Some((1280, 960)), "test", None);
+
+        assert_eq!(result.status, "reconstructed");
+        assert_eq!(result.camera.as_deref(), Some("IR_L"));
+        // One traced line, two refined rows: two points, both at the
+        // distance the scene was taken at.
+        assert_eq!(result.points.len(), 2);
+        assert!(result.points.iter()
+                .all(|p| (p.depth_mm - 250.0).abs() < 1e-6));
+        // The same scene 287 px further across sits on IR_R's line-0
+        // (predicted 407 at 250 mm) and on nothing IR_L claims (its
+        // line-1 predicts 320, 87 px off, wider than half the 200 px
+        // line gap); it must be routed to IR_R, and its XYZ must use
+        // IR_R's cx.
+        let right = camera_test_summary(407.0);
+        let result = reconstruct_scene(&right, &calibration, Some(250.0),
+                                      Some((1280, 960)), "test", None);
+
+        assert_eq!(result.status, "reconstructed");
+        assert_eq!(result.camera.as_deref(), Some("IR_R"));
+        let point = &result.points[0];
+        // `to_xyz` maps (along, across) to (row, column) by axis; for
+        // a horizontal line the along value is the column. The chosen
+        // camera's cx is the one it was built with.
+        let expected_x = (point.column - 648.299) * 250.0 / 1498.9164;
+        assert!((point.xyz.unwrap().0 - expected_x).abs() < 1e-6);
+        // A calibration with no `cameras` reports no camera name: the
+        // single blended model answers exactly as it always did.
+        let plain = Calibration::from_json(r#"{
+            "axis": "horizontal",
+            "lines": [
+                {"identity": "line-0", "coefficients": [100.0, 5000.0, 0.0],
+                 "along_centre": 480.0, "along_scale": 240.0,
+                 "along_min": 0.0, "along_max": 960.0},
+                {"identity": "line-1", "coefficients": [300.0, 5000.0, 0.0],
+                 "along_centre": 480.0, "along_scale": 240.0,
+                 "along_support": [0.0, 960.0]}],
+            "sources": [{"distance_mm": 150.0}, {"distance_mm": 350.0}]
+        }"#)
+        .expect("plain calibration");
+        let result = reconstruct_scene(&left, &plain, Some(250.0), None, "test", None);
+        assert_eq!(result.status, "reconstructed");
+        assert_eq!(result.camera, None);
+    }
+
+    fn camera_test_summary(across: f64) -> SceneSummary {
+        let mut summary = base_summary();
+        summary.tracks = vec![(
+            crate::pika_summary::SummaryTrack::Curve(Box::new(
+                crate::pika_tracer::CurveTrack {
+                    points: vec![(500.0, across), (510.0, across)],
+                    row_step: 4,
+                    span: 0.5,
+                    width: 3.0,
+                    mid: across,
+                    mid_along: 500.0,
+                    drift: 0.0,
+                    slope: 0.0,
+                    residual: 0.0,
+                    peak: 60.0,
+                    arc: 10.0,
+                    id: 0,
+                    breaks: Vec::new(),
+                },
+            )),
+            crate::pika_summary::Repeat { observations: 3, spread: 0.0, std: 0.0 },
+        )];
+        summary
+    }
+
+    fn base_summary() -> SceneSummary {
+        SceneSummary {
+            min_signal: 1.0,
+            min_signal_given: false,
+            saturated_at: 250.0,
+            min_prominence: 8.0,
+            min_separation: 4,
+            pattern_mean: 0.0,
+            signal_level: None,
+            pattern_max: 0,
+            clipped_pixels: 0,
+            lit_clipped_pixels: 0,
+            shape: crate::pika_summary::Shape { blobs: 0, fields: None, note: None },
+            line_axis: "horizontal".to_string(),
+            line_axis_note: String::new(),
+            rows_with_signal: 0,
+            profile_median: 0.0,
+            profile_widest: 0.0,
+            threshold_sweep: Vec::new(),
+            lines_per_observation: Vec::new(),
+            fan_phases: Vec::new(),
+            fan_dominant: None,
+            fan_selected: None,
+            fan_unclassified: Vec::new(),
+            control: crate::pika_summary::ControlNote::default(),
+            lines: Vec::new(),
+            tracks: Vec::new(),
+        }
     }
 }

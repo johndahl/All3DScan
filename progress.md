@@ -75,6 +75,43 @@ written up under "Milestone 2 acceptance" below.
 | 5 Laser depth offline | **the tool exists and has been run on real captures** — `pika_depth.py` reconstructs a distance the fit never saw and validates it, and the window previews one recorded capture. **Not qualified**: no stepped or curved target has been reconstructed, no observation has been rejected on purpose to see what happens, the lateral scale has never been measured so XYZ is provisional where depth is right, and the float-millimetre audit has not been done |
 | 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
+## 2026-12-05 (later still) — per-camera reconstruction closes parity and ships its artifact
+
+**Observed.** The three long-red `SummarizeRustParityTests` errors
+(`int has no len()`) were one variable shadow in `pika_scene.py`:
+`selected` (the fan index) was rebound to the per-observation line list
+before the summary dict read it, so Python emitted `fan_selected` as a
+list of lines while the engine emitted the index. Fixed; all three
+parity tests green without touching the engine.
+
+**Implemented.** Per-camera reconstruction is now tested across the
+language boundary, not just inside Rust:
+- New parity test `test_a_cameras_calibration_routes_both_sides_to_the_same_camera`
+  (m4 flat-250mm, a `cameras` calibration where IR_NEAR matches and a
+  500 px-shifted IR_FAR cannot). Both implementations must choose the
+  same camera and produce the same points. It found two real gaps:
+  the engine refused any `cameras` calibration whose entries lacked
+  explicit ranges (now derived from each camera's own `sources`, same
+  rule as the top level), and Python's `_camera_sub_calibration`
+  dropped a camera's distances when the artifact stated them as
+  `sources` records instead of a flat `distances` list — silently
+  stripping the camera of any valid depth window. Both fixed.
+- Engine `from_value` now refuses a camera entry without usable
+  intrinsics (fx<=0 triangulates everything to zero).
+- Fresh per-camera artifact `captures/m4/depth_calibration_percam.json`:
+  IR_R fitted at 150/200/300 with 250 held out — **scored**, holdout
+  rms 3.65 mm (line-0 worst 9.66 mm, at the edge of the bench gate);
+  IR_L fitted at 150/300 — **no-holdout** (two distances; holding one
+  out leaves the plane fit nothing). Top-level status is the worst of
+  the cameras: no-holdout. That is the honest ceiling of the m4 set:
+  its captures alternate camera tags by repeat, so no camera has
+  enough distinct distances for both a fit and a holdout. A
+  per-camera honest-distance walk (Milestone 12 item 6) is the way
+  to change that, not more fitting.
+
+**Test sweep.** Rust 192 passed (3 ignored) + 4 integration; Python
+tools 436 OK (2 skipped); GUI 298 OK (15 skipped); ctest 2/2.
+
 ## Baselines, recorded before any Pika work
 
 Recorded 2026-11-21 on this machine, so a later regression is distinguishable

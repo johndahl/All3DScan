@@ -1,0 +1,4367 @@
+{
+ "camera_models": [
+  {
+   "address": 1256,
+   "cx": 644.6588745117188,
+   "cy": 484.3614501953125,
+   "distortion": [
+    0.09332302212715149,
+    -0.7238500118255615,
+    0.8934426307678223
+   ],
+   "fx": 1498.555419921875,
+   "fy": 1498.5506591796875,
+   "name": "IR_L"
+  },
+  {
+   "address": 3434,
+   "cx": 648.2989501953125,
+   "cy": 491.4396057128906,
+   "distortion": [
+    0.09823381900787354,
+    -0.7506533861160278,
+    0.9330796599388123
+   ],
+   "fx": 1498.9163818359375,
+   "fy": 1498.672119140625,
+   "name": "IR_R"
+  },
+  {
+   "address": 5612,
+   "cx": 638.3292236328125,
+   "cy": 478.42352294921875,
+   "distortion": [
+    0.1265532374382019,
+    -0.8389067053794861,
+    1.0779058933258057
+   ],
+   "fx": 1485.6746826171875,
+   "fy": 1486.329833984375,
+   "name": "COLOR"
+  },
+  {
+   "address": 9314,
+   "cx": 645.01171875,
+   "cy": 483.8131408691406,
+   "distortion": [
+    0.16394290328025818,
+    -0.9615901708602905,
+    1.2047679424285889
+   ],
+   "fx": 1486.7926025390625,
+   "fy": 1486.810791015625,
+   "name": "IR_L"
+  },
+  {
+   "address": 11492,
+   "cx": 648.4471435546875,
+   "cy": 491.13543701171875,
+   "distortion": [
+    0.16937696933746338,
+    -0.9933881163597107,
+    1.2552934885025024
+   ],
+   "fx": 1487.23388671875,
+   "fy": 1487.0078125,
+   "name": "IR_R"
+  },
+  {
+   "address": 13670,
+   "cx": 638.2850341796875,
+   "cy": 478.093017578125,
+   "distortion": [
+    0.12855830788612366,
+    -0.8526294231414795,
+    1.099919319152832
+   ],
+   "fx": 1486.4862060546875,
+   "fy": 1487.1326904296875,
+   "name": "COLOR"
+  }
+ ],
+ "extrinsics": [
+  {
+   "address": 82180,
+   "baseline_mm": 67.836,
+   "rotation": [
+    0.9894023537635803,
+    -0.0008305652299895883,
+    0.1451973021030426,
+    -0.00037408259231597185,
+    0.9999657273292542,
+    0.008269127458333969,
+    -0.14519919455051422,
+    -0.008235810324549675,
+    0.9893681406974792
+   ],
+   "translation": [
+    -67.66270446777344,
+    0.24241293966770172,
+    4.835330486297607
+   ]
+  },
+  {
+   "address": 82228,
+   "baseline_mm": 19.316,
+   "rotation": [
+    0.9971076846122742,
+    0.0010451365960761905,
+    0.07599443197250366,
+    -0.000866640591993928,
+    0.9999967813491821,
+    -0.0023817431647330523,
+    -0.07599667459726334,
+    0.0023089945316314697,
+    0.9971053600311279
+   ],
+   "translation": [
+    -19.27620506286621,
+    0.1332976073026657,
+    -1.2274879217147827
+   ]
+  }
+ ],
+ "generated_by": "tools/pika_param_store.py",
+ "names": {
+  "!=peZ>": [
+   {
+    "address": "0x2500",
+    "offset": 507
+   },
+   {
+    "address": "0x21000",
+    "offset": 170
+   }
+  ],
+  "!>KVF=": [
+   {
+    "address": "0x2500",
+    "offset": 147
+   },
+   {
+    "address": "0x21600",
+    "offset": 434
+   }
+  ],
+  "+<U)%6": [
+   {
+    "address": "0x21000",
+    "offset": 226
+   }
+  ],
+  ".U>90=:": [
+   {
+    "address": "0xd00",
+    "offset": 346
+   }
+  ],
+  "2608221623": [
+   {
+    "address": "0x2200",
+    "offset": 517
+   }
+  ],
+  "3.0.23": [
+   {
+    "address": "0x400",
+    "offset": 129
+   },
+   {
+    "address": "0x2200",
+    "offset": 507
+   }
+  ],
+  "4$=l4[>": [
+   {
+    "address": "0x3100",
+    "offset": 92
+   },
+   {
+    "address": "0x21f00",
+    "offset": 571
+   }
+  ],
+  "8221623": [
+   {
+    "address": "0x400",
+    "offset": 206
+   },
+   {
+    "address": "0x2200",
+    "offset": 584
+   }
+  ],
+  ":Br?:;,": [
+   {
+    "address": "0x3700",
+    "offset": 320
+   },
+   {
+    "address": "0x22e00",
+    "offset": 519
+   }
+  ],
+  ";>Z~a>,": [
+   {
+    "address": "0x3a00",
+    "offset": 691
+   },
+   {
+    "address": "0x23100",
+    "offset": 330
+   }
+  ],
+  ";G}?NS": [
+   {
+    "address": "0x14000",
+    "offset": 292
+   }
+  ],
+  "< %n>'": [
+   {
+    "address": "0xa00",
+    "offset": 206
+   },
+   {
+    "address": "0x1e900",
+    "offset": 509
+   }
+  ],
+  "<FJM:{": [
+   {
+    "address": "0x1f800",
+    "offset": 403
+   }
+  ],
+  "<f$K=w8": [
+   {
+    "address": "0xd00",
+    "offset": 560
+   },
+   {
+    "address": "0x1f800",
+    "offset": 135
+   }
+  ],
+  "<shm>u": [
+   {
+    "address": "0x3a00",
+    "offset": 332
+   },
+   {
+    "address": "0x23700",
+    "offset": 595
+   }
+  ],
+  "=./.=f": [
+   {
+    "address": "0x1fe00",
+    "offset": 745
+   }
+  ],
+  "=>Xq%>": [
+   {
+    "address": "0x400",
+    "offset": 469
+   },
+   {
+    "address": "0x1e600",
+    "offset": 644
+   }
+  ],
+  "=K[A;at": [
+   {
+    "address": "0x1f800",
+    "offset": 683
+   }
+  ],
+  "=MqI>]": [
+   {
+    "address": "0x1000",
+    "offset": 484
+   },
+   {
+    "address": "0x1f200",
+    "offset": 43
+   }
+  ],
+  "=sl >BG": [
+   {
+    "address": "0x1900",
+    "offset": 358
+   },
+   {
+    "address": "0x20100",
+    "offset": 205
+   }
+  ],
+  ">*LU>@v%>": [
+   {
+    "address": "0x20700",
+    "offset": 197
+   }
+  ],
+  ">*LU>@v%>~": [
+   {
+    "address": "0x1600",
+    "offset": 214
+   }
+  ],
+  ">Nyw=z": [
+   {
+    "address": "0x1ef00",
+    "offset": 383
+   }
+  ],
+  ">fu[=C": [
+   {
+    "address": "0x1300",
+    "offset": 448
+   }
+  ],
+  ">h=7qB:avn<": [
+   {
+    "address": "0x1600",
+    "offset": 620
+   }
+  ],
+  "@kCOLOR": [
+   {
+    "address": "0x3400",
+    "offset": 302
+   }
+  ],
+  "B2608221623": [
+   {
+    "address": "0x400",
+    "offset": 138
+   }
+  ],
+  "B>*V(>$": [
+   {
+    "address": "0xa00",
+    "offset": 613
+   }
+  ],
+  "B>*V(>&": [
+   {
+    "address": "0x1e900",
+    "offset": 716
+   }
+  ],
+  "D+*!DD.": [
+   {
+    "address": "0x400",
+    "offset": 239
+   }
+  ],
+  "J<z9^>": [
+   {
+    "address": "0x1600",
+    "offset": 609
+   },
+   {
+    "address": "0x20700",
+    "offset": 392
+   }
+  ],
+  "K[A;at": [
+   {
+    "address": "0x1300",
+    "offset": 133
+   }
+  ],
+  "LAS_L_SCAN_CE": [
+   {
+    "address": "0x14000",
+    "offset": 76
+   }
+  ],
+  "S>=~$=7qB:avn<": [
+   {
+    "address": "0x1fe00",
+    "offset": 704
+   }
+  ],
+  "S>=~$=_C": [
+   {
+    "address": "0x1600",
+    "offset": 577
+   }
+  ],
+  "Wt>:[S=": [
+   {
+    "address": "0x2b00",
+    "offset": 254
+   },
+   {
+    "address": "0x21300",
+    "offset": 45
+   }
+  ],
+  "b>3QR:": [
+   {
+    "address": "0x2e00",
+    "offset": 197
+   }
+  ],
+  "d:DX.<": [
+   {
+    "address": "0x2b00",
+    "offset": 729
+   },
+   {
+    "address": "0x21f00",
+    "offset": 112
+   }
+  ],
+  "iL=3`t": [
+   {
+    "address": "0x2e00",
+    "offset": 92
+   },
+   {
+    "address": "0x22500",
+    "offset": 627
+   }
+  ],
+  "k;DId=": [
+   {
+    "address": "0xd00",
+    "offset": 655
+   },
+   {
+    "address": "0x1f800",
+    "offset": 190
+   }
+  ],
+  "k;_5?=": [
+   {
+    "address": "0x1900",
+    "offset": 257
+   },
+   {
+    "address": "0x20100",
+    "offset": 144
+   }
+  ],
+  "rclose_mode": [
+   {
+    "address": "0x2200",
+    "offset": 453
+   },
+   {
+    "address": "0x20d00",
+    "offset": 605
+   }
+  ],
+  "spot_mode": [
+   {
+    "address": "0x400",
+    "offset": 76
+   },
+   {
+    "address": "0x1e000",
+    "offset": 76
+   }
+  ],
+  "z;TCX=yQ": [
+   {
+    "address": "0x2800",
+    "offset": 119
+   },
+   {
+    "address": "0x21000",
+    "offset": 350
+   }
+  ],
+  "{<`*#=": [
+   {
+    "address": "0x1300",
+    "offset": 543
+   },
+   {
+    "address": "0x1fb00",
+    "offset": 126
+   }
+  ]
+ },
+ "page_bytes": 768,
+ "pages": [
+  {
+   "address": 1024,
+   "address_hex": "0x400",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 15,
+    "float32_slots": 192,
+    "longest_plausible_run": 10,
+    "non_finite": 2,
+    "plausible": 41,
+    "plausible_fraction": 0.214
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 76,
+     "text": "spot_mode"
+    },
+    {
+     "offset": 129,
+     "text": "3.0.23"
+    },
+    {
+     "offset": 138,
+     "text": "B2608221623"
+    },
+    {
+     "offset": 206,
+     "text": "8221623"
+    },
+    {
+     "offset": 239,
+     "text": "D+*!DD."
+    },
+    {
+     "offset": 469,
+     "text": "=>Xq%>"
+    }
+   ],
+   "nonzero_bytes": 660,
+   "raw_file": "page_000400.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "f63c137df6408ed83c21e7c31165251c87f266a11fa8a3e648d1ab1d55c4d92c",
+   "size": 768
+  },
+  {
+   "address": 1792,
+   "address_hex": "0x700",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 0,
+    "float32_slots": 192,
+    "longest_plausible_run": 2,
+    "non_finite": 1,
+    "plausible": 28,
+    "plausible_fraction": 0.146
+   },
+   "is_zero": false,
+   "names": [],
+   "nonzero_bytes": 766,
+   "raw_file": "page_000700.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "5030fa99100ec868c18510533e0867f3adf71fdff5b19e7f8bf0aa8dd841e1e0",
+   "size": 768
+  },
+  {
+   "address": 2560,
+   "address_hex": "0xa00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 17,
+    "float32_slots": 192,
+    "longest_plausible_run": 2,
+    "non_finite": 0,
+    "plausible": 35,
+    "plausible_fraction": 0.182
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 206,
+     "text": "< %n>'"
+    },
+    {
+     "offset": 613,
+     "text": "B>*V(>$"
+    }
+   ],
+   "nonzero_bytes": 698,
+   "raw_file": "page_000a00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "f75b9d9d0a55fc89a8e19daa5fb6e44b720005cc46de538bfe0cc83c6c0fd291",
+   "size": 768
+  },
+  {
+   "address": 3328,
+   "address_hex": "0xd00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 17,
+    "float32_slots": 192,
+    "longest_plausible_run": 2,
+    "non_finite": 0,
+    "plausible": 26,
+    "plausible_fraction": 0.135
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 346,
+     "text": ".U>90=:"
+    },
+    {
+     "offset": 560,
+     "text": "<f$K=w8"
+    },
+    {
+     "offset": 655,
+     "text": "k;DId="
+    }
+   ],
+   "nonzero_bytes": 668,
+   "raw_file": "page_000d00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "aa908c60d070a594610319cd072a9c5e7566163d92d3c9fa2c5e0ea8a254dff8",
+   "size": 768
+  },
+  {
+   "address": 4096,
+   "address_hex": "0x1000",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 0,
+    "float32_slots": 192,
+    "longest_plausible_run": 3,
+    "non_finite": 0,
+    "plausible": 33,
+    "plausible_fraction": 0.172
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 484,
+     "text": "=MqI>]"
+    }
+   ],
+   "nonzero_bytes": 767,
+   "raw_file": "page_001000.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "d0fc802a8b3c71ab3902dbe6f31ede3f399c89c7ffb272a9843b458a9eb3fb4c",
+   "size": 768
+  },
+  {
+   "address": 4864,
+   "address_hex": "0x1300",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 24,
+    "float32_slots": 192,
+    "longest_plausible_run": 5,
+    "non_finite": 2,
+    "plausible": 33,
+    "plausible_fraction": 0.172
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 133,
+     "text": "K[A;at"
+    },
+    {
+     "offset": 448,
+     "text": ">fu[=C"
+    },
+    {
+     "offset": 543,
+     "text": "{<`*#="
+    }
+   ],
+   "nonzero_bytes": 652,
+   "raw_file": "page_001300.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "73e27587e84e4b6b17fe000ac11f539c799f76753acb751c50c9a59c35302cc7",
+   "size": 768
+  },
+  {
+   "address": 5632,
+   "address_hex": "0x1600",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 3,
+    "float32_slots": 192,
+    "longest_plausible_run": 4,
+    "non_finite": 3,
+    "plausible": 40,
+    "plausible_fraction": 0.208
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 214,
+     "text": ">*LU>@v%>~"
+    },
+    {
+     "offset": 577,
+     "text": "S>=~$=_C"
+    },
+    {
+     "offset": 609,
+     "text": "J<z9^>"
+    },
+    {
+     "offset": 620,
+     "text": ">h=7qB:avn<"
+    }
+   ],
+   "nonzero_bytes": 753,
+   "raw_file": "page_001600.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "1d45529c62e39efa8fcd934bd7e0e6e51512514651f0628748fb10dcb713edab",
+   "size": 768
+  },
+  {
+   "address": 6400,
+   "address_hex": "0x1900",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 0,
+    "float32_slots": 192,
+    "longest_plausible_run": 2,
+    "non_finite": 1,
+    "plausible": 30,
+    "plausible_fraction": 0.156
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 257,
+     "text": "k;_5?="
+    },
+    {
+     "offset": 358,
+     "text": "=sl >BG"
+    }
+   ],
+   "nonzero_bytes": 763,
+   "raw_file": "page_001900.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "968ba89f39d920d9a5e94a369d40042c7290a18069b9e19729b79bbbd5f700ec",
+   "size": 768
+  },
+  {
+   "address": 7168,
+   "address_hex": "0x1c00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 72,
+    "float32_slots": 192,
+    "longest_plausible_run": 2,
+    "non_finite": 0,
+    "plausible": 16,
+    "plausible_fraction": 0.083
+   },
+   "is_zero": false,
+   "names": [],
+   "nonzero_bytes": 474,
+   "raw_file": "page_001c00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "a91b63b2bbef66231821b251b80f44e74367c2683dcb75a1f64daf5dbad3e12e",
+   "size": 768
+  },
+  {
+   "address": 7936,
+   "address_hex": "0x1f00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_001f00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 8704,
+   "address_hex": "0x2200",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 115,
+    "float32_slots": 192,
+    "longest_plausible_run": 2,
+    "non_finite": 0,
+    "plausible": 11,
+    "plausible_fraction": 0.057
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 453,
+     "text": "rclose_mode"
+    },
+    {
+     "offset": 507,
+     "text": "3.0.23"
+    },
+    {
+     "offset": 517,
+     "text": "2608221623"
+    },
+    {
+     "offset": 584,
+     "text": "8221623"
+    }
+   ],
+   "nonzero_bytes": 267,
+   "raw_file": "page_002200.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "52b15832924eea7f2b8144a3b6f7f1cc030edf78db447e55b96bab7fdacc419c",
+   "size": 768
+  },
+  {
+   "address": 9472,
+   "address_hex": "0x2500",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 0,
+    "float32_slots": 192,
+    "longest_plausible_run": 2,
+    "non_finite": 0,
+    "plausible": 33,
+    "plausible_fraction": 0.172
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 147,
+     "text": "!>KVF="
+    },
+    {
+     "offset": 507,
+     "text": "!=peZ>"
+    }
+   ],
+   "nonzero_bytes": 764,
+   "raw_file": "page_002500.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "37742633e861e68aa28781e7ed9eea55c0fb8771f24d605b08d26f3b0f251632",
+   "size": 768
+  },
+  {
+   "address": 10240,
+   "address_hex": "0x2800",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 0,
+    "float32_slots": 192,
+    "longest_plausible_run": 4,
+    "non_finite": 1,
+    "plausible": 34,
+    "plausible_fraction": 0.177
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 119,
+     "text": "z;TCX=yQ"
+    }
+   ],
+   "nonzero_bytes": 764,
+   "raw_file": "page_002800.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "d5b0503ae35e34c662e6ab8aee660baea639f2a4c9354d9bad301e5e84d9bd59",
+   "size": 768
+  },
+  {
+   "address": 11008,
+   "address_hex": "0x2b00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 37,
+    "float32_slots": 192,
+    "longest_plausible_run": 7,
+    "non_finite": 1,
+    "plausible": 41,
+    "plausible_fraction": 0.214
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 254,
+     "text": "Wt>:[S="
+    },
+    {
+     "offset": 729,
+     "text": "d:DX.<"
+    }
+   ],
+   "nonzero_bytes": 577,
+   "raw_file": "page_002b00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "3b24c6d88b78f957887cd6260d5f9053f2790f796b83df00f9ad5c64f5d3663d",
+   "size": 768
+  },
+  {
+   "address": 11776,
+   "address_hex": "0x2e00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 0,
+    "float32_slots": 192,
+    "longest_plausible_run": 2,
+    "non_finite": 1,
+    "plausible": 37,
+    "plausible_fraction": 0.193
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 92,
+     "text": "iL=3`t"
+    },
+    {
+     "offset": 197,
+     "text": "b>3QR:"
+    }
+   ],
+   "nonzero_bytes": 765,
+   "raw_file": "page_002e00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "47cbce6f52a4837d78c5f9e7724ebe3db4c28a0924475c6310d44113b029eb63",
+   "size": 768
+  },
+  {
+   "address": 12544,
+   "address_hex": "0x3100",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 0,
+    "float32_slots": 192,
+    "longest_plausible_run": 2,
+    "non_finite": 0,
+    "plausible": 25,
+    "plausible_fraction": 0.13
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 92,
+     "text": "4$=l4[>"
+    }
+   ],
+   "nonzero_bytes": 764,
+   "raw_file": "page_003100.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "d7d41c0feb3b2eacda6c7ec62d794875f3fbef37278be9016cf64da8c8d917a4",
+   "size": 768
+  },
+  {
+   "address": 13312,
+   "address_hex": "0x3400",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 27,
+    "float32_slots": 192,
+    "longest_plausible_run": 2,
+    "non_finite": 1,
+    "plausible": 23,
+    "plausible_fraction": 0.12
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 302,
+     "text": "@kCOLOR"
+    }
+   ],
+   "nonzero_bytes": 640,
+   "raw_file": "page_003400.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "196e55e3a9e9994892920794090c768098e0882dac039171364820ad71da0472",
+   "size": 768
+  },
+  {
+   "address": 14080,
+   "address_hex": "0x3700",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 0,
+    "float32_slots": 192,
+    "longest_plausible_run": 4,
+    "non_finite": 2,
+    "plausible": 31,
+    "plausible_fraction": 0.161
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 320,
+     "text": ":Br?:;,"
+    }
+   ],
+   "nonzero_bytes": 766,
+   "raw_file": "page_003700.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "aae2520aa5aeedeaa983a502addb3c20076518503fcb6ef0400ec4f3c6279deb",
+   "size": 768
+  },
+  {
+   "address": 14848,
+   "address_hex": "0x3a00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 0,
+    "float32_slots": 192,
+    "longest_plausible_run": 1,
+    "non_finite": 0,
+    "plausible": 24,
+    "plausible_fraction": 0.125
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 332,
+     "text": "<shm>u"
+    },
+    {
+     "offset": 691,
+     "text": ";>Z~a>,"
+    }
+   ],
+   "nonzero_bytes": 765,
+   "raw_file": "page_003a00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ca04eb2965615ff1e27aed118cedd64fb116ac529beec6f70ff1348176f1206c",
+   "size": 768
+  },
+  {
+   "address": 15616,
+   "address_hex": "0x3d00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 169,
+    "float32_slots": 192,
+    "longest_plausible_run": 3,
+    "non_finite": 0,
+    "plausible": 6,
+    "plausible_fraction": 0.031
+   },
+   "is_zero": false,
+   "names": [],
+   "nonzero_bytes": 85,
+   "raw_file": "page_003d00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "42af6c888a9f953581771d86fe4fcdb9f13b76f3f5b7cf66da0545fb2469ad5b",
+   "size": 768
+  },
+  {
+   "address": 16384,
+   "address_hex": "0x4000",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_004000.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 17152,
+   "address_hex": "0x4300",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_004300.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 17920,
+   "address_hex": "0x4600",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_004600.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 18688,
+   "address_hex": "0x4900",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_004900.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 19456,
+   "address_hex": "0x4c00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_004c00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 20224,
+   "address_hex": "0x4f00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_004f00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 20992,
+   "address_hex": "0x5200",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_005200.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 21760,
+   "address_hex": "0x5500",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_005500.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 22528,
+   "address_hex": "0x5800",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_005800.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 23296,
+   "address_hex": "0x5b00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_005b00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 24064,
+   "address_hex": "0x5e00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_005e00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 24832,
+   "address_hex": "0x6100",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_006100.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 25600,
+   "address_hex": "0x6400",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_006400.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 26368,
+   "address_hex": "0x6700",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_006700.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 27136,
+   "address_hex": "0x6a00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_006a00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 27904,
+   "address_hex": "0x6d00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_006d00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 28672,
+   "address_hex": "0x7000",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_007000.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 29440,
+   "address_hex": "0x7300",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_007300.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 30208,
+   "address_hex": "0x7600",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_007600.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 30976,
+   "address_hex": "0x7900",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_007900.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 31744,
+   "address_hex": "0x7c00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_007c00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 32512,
+   "address_hex": "0x7f00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_007f00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 33280,
+   "address_hex": "0x8200",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_008200.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 34048,
+   "address_hex": "0x8500",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_008500.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 34816,
+   "address_hex": "0x8800",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_008800.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 35584,
+   "address_hex": "0x8b00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_008b00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 36352,
+   "address_hex": "0x8e00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_008e00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 37120,
+   "address_hex": "0x9100",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_009100.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 37888,
+   "address_hex": "0x9400",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_009400.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 38656,
+   "address_hex": "0x9700",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_009700.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 39424,
+   "address_hex": "0x9a00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_009a00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 40192,
+   "address_hex": "0x9d00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_009d00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 40960,
+   "address_hex": "0xa000",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_00a000.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 41728,
+   "address_hex": "0xa300",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_00a300.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 42496,
+   "address_hex": "0xa600",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_00a600.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 43264,
+   "address_hex": "0xa900",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_00a900.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 44032,
+   "address_hex": "0xac00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_00ac00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 44800,
+   "address_hex": "0xaf00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_00af00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 45568,
+   "address_hex": "0xb200",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_00b200.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 46336,
+   "address_hex": "0xb500",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_00b500.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 47104,
+   "address_hex": "0xb800",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_00b800.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 47872,
+   "address_hex": "0xbb00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_00bb00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 48640,
+   "address_hex": "0xbe00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_00be00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 49408,
+   "address_hex": "0xc100",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_00c100.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 81920,
+   "address_hex": "0x14000",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 95,
+    "float32_slots": 192,
+    "longest_plausible_run": 35,
+    "non_finite": 0,
+    "plausible": 78,
+    "plausible_fraction": 0.406
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 76,
+     "text": "LAS_L_SCAN_CE"
+    },
+    {
+     "offset": 292,
+     "text": ";G}?NS"
+    }
+   ],
+   "nonzero_bytes": 368,
+   "raw_file": "page_014000.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "e920ce330a8458c5380210d1a093485e1bc92b535114e61f7a0bcdfa893d485a",
+   "size": 768
+  },
+  {
+   "address": 82688,
+   "address_hex": "0x14300",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_014300.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 83456,
+   "address_hex": "0x14600",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_014600.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 84224,
+   "address_hex": "0x14900",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_014900.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 84992,
+   "address_hex": "0x14c00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_014c00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 85760,
+   "address_hex": "0x14f00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_014f00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 86528,
+   "address_hex": "0x15200",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_015200.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 87296,
+   "address_hex": "0x15500",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_015500.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 88064,
+   "address_hex": "0x15800",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_015800.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 88832,
+   "address_hex": "0x15b00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_015b00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 89600,
+   "address_hex": "0x15e00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 163,
+    "float32_slots": 192,
+    "longest_plausible_run": 4,
+    "non_finite": 0,
+    "plausible": 23,
+    "plausible_fraction": 0.12
+   },
+   "is_zero": false,
+   "names": [],
+   "nonzero_bytes": 103,
+   "raw_file": "page_015e00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "32550c70dfbd9a8a56a1152b331c0ec29c2c7ab73bc00c47e75b2a410a44e8c7",
+   "size": 768
+  },
+  {
+   "address": 90368,
+   "address_hex": "0x16100",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 184,
+    "float32_slots": 192,
+    "longest_plausible_run": 4,
+    "non_finite": 0,
+    "plausible": 8,
+    "plausible_fraction": 0.042
+   },
+   "is_zero": false,
+   "names": [],
+   "nonzero_bytes": 32,
+   "raw_file": "page_016100.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "c6dfc07894f23741698dfba2fc944baa5238ddba888f3997f557542748a15c0d",
+   "size": 768
+  },
+  {
+   "address": 91136,
+   "address_hex": "0x16400",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_016400.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 91904,
+   "address_hex": "0x16700",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_016700.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 92672,
+   "address_hex": "0x16a00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_016a00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 93440,
+   "address_hex": "0x16d00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_016d00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 94208,
+   "address_hex": "0x17000",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_017000.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 94976,
+   "address_hex": "0x17300",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_017300.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 95744,
+   "address_hex": "0x17600",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_017600.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 96512,
+   "address_hex": "0x17900",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_017900.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 97280,
+   "address_hex": "0x17c00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_017c00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 98048,
+   "address_hex": "0x17f00",
+   "bytes": 256,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 64,
+    "float32_slots": 64,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_017f00.bin",
+   "reply_selector": 1,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "5341e6b2646979a70e57653007a1f310169421ec9bdd9f1a5648f75ade005af1",
+   "size": 256
+  },
+  {
+   "address": 122880,
+   "address_hex": "0x1e000",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 8,
+    "float32_slots": 192,
+    "longest_plausible_run": 3,
+    "non_finite": 1,
+    "plausible": 32,
+    "plausible_fraction": 0.167
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 76,
+     "text": "spot_mode"
+    }
+   ],
+   "nonzero_bytes": 716,
+   "raw_file": "page_01e000.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "749696e7a346e4e197f3a618e8524947a9f6c5d176ccb55c8095c3b648100c75",
+   "size": 768
+  },
+  {
+   "address": 123648,
+   "address_hex": "0x1e300",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 117,
+    "float32_slots": 192,
+    "longest_plausible_run": 2,
+    "non_finite": 1,
+    "plausible": 14,
+    "plausible_fraction": 0.073
+   },
+   "is_zero": false,
+   "names": [],
+   "nonzero_bytes": 297,
+   "raw_file": "page_01e300.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "0ebda5a31dfd0b4449317463d5e3e257af3534388eef7a4d1b6b2464bf38fce0",
+   "size": 768
+  },
+  {
+   "address": 124416,
+   "address_hex": "0x1e600",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 142,
+    "float32_slots": 192,
+    "longest_plausible_run": 1,
+    "non_finite": 0,
+    "plausible": 3,
+    "plausible_fraction": 0.016
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 644,
+     "text": "=>Xq%>"
+    }
+   ],
+   "nonzero_bytes": 194,
+   "raw_file": "page_01e600.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "2033170d8d27b8c6608129fbaf73792199a6e3caf551cbc13a555d64d7fca575",
+   "size": 768
+  },
+  {
+   "address": 125184,
+   "address_hex": "0x1e900",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 1,
+    "float32_slots": 192,
+    "longest_plausible_run": 2,
+    "non_finite": 2,
+    "plausible": 30,
+    "plausible_fraction": 0.156
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 509,
+     "text": "< %n>'"
+    },
+    {
+     "offset": 716,
+     "text": "B>*V(>&"
+    }
+   ],
+   "nonzero_bytes": 762,
+   "raw_file": "page_01e900.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "b4fa6ee1e3346bb34eb0c32d5a802cc35e9f8ba6e1abfcd0a2b6c74e9146cb50",
+   "size": 768
+  },
+  {
+   "address": 125952,
+   "address_hex": "0x1ec00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_01ec00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 126720,
+   "address_hex": "0x1ef00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 66,
+    "float32_slots": 192,
+    "longest_plausible_run": 125,
+    "non_finite": 0,
+    "plausible": 125,
+    "plausible_fraction": 0.651
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 383,
+     "text": ">Nyw=z"
+    }
+   ],
+   "nonzero_bytes": 499,
+   "raw_file": "page_01ef00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "5e3ff83f15c73f29d26d8d0538431e21996a6aa8eb84a4a853fb2309e057b645",
+   "size": 768
+  },
+  {
+   "address": 127488,
+   "address_hex": "0x1f200",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 77,
+    "float32_slots": 192,
+    "longest_plausible_run": 115,
+    "non_finite": 0,
+    "plausible": 115,
+    "plausible_fraction": 0.599
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 43,
+     "text": "=MqI>]"
+    }
+   ],
+   "nonzero_bytes": 460,
+   "raw_file": "page_01f200.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "0f58550baded57d7a4d00a15f3e79e57985d51c397ac54f7073c52e35fa8145a",
+   "size": 768
+  },
+  {
+   "address": 128256,
+   "address_hex": "0x1f500",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 183,
+    "float32_slots": 192,
+    "longest_plausible_run": 9,
+    "non_finite": 0,
+    "plausible": 9,
+    "plausible_fraction": 0.047
+   },
+   "is_zero": false,
+   "names": [],
+   "nonzero_bytes": 36,
+   "raw_file": "page_01f500.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "a98e33c8cf2053b751a9d12bb47f49e3a27c80352d32511acd37496c94216e34",
+   "size": 768
+  },
+  {
+   "address": 129024,
+   "address_hex": "0x1f800",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 0,
+    "float32_slots": 192,
+    "longest_plausible_run": 192,
+    "non_finite": 0,
+    "plausible": 192,
+    "plausible_fraction": 1.0
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 135,
+     "text": "<f$K=w8"
+    },
+    {
+     "offset": 190,
+     "text": "k;DId="
+    },
+    {
+     "offset": 403,
+     "text": "<FJM:{"
+    },
+    {
+     "offset": 683,
+     "text": "=K[A;at"
+    }
+   ],
+   "nonzero_bytes": 768,
+   "raw_file": "page_01f800.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "2f3a4035892d5fa91c1fcea74adab011ba7b25dd19eb22352c92c10a8dcd82e7",
+   "size": 768
+  },
+  {
+   "address": 129792,
+   "address_hex": "0x1fb00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 153,
+    "float32_slots": 192,
+    "longest_plausible_run": 39,
+    "non_finite": 0,
+    "plausible": 39,
+    "plausible_fraction": 0.203
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 126,
+     "text": "{<`*#="
+    }
+   ],
+   "nonzero_bytes": 156,
+   "raw_file": "page_01fb00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "b4205b0da06f301dcc19fbcfd6dd5c617a81031441bf18acd7bd35831e03193e",
+   "size": 768
+  },
+  {
+   "address": 130560,
+   "address_hex": "0x1fe00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 107,
+    "float32_slots": 192,
+    "longest_plausible_run": 2,
+    "non_finite": 0,
+    "plausible": 12,
+    "plausible_fraction": 0.062
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 704,
+     "text": "S>=~$=7qB:avn<"
+    },
+    {
+     "offset": 745,
+     "text": "=./.=f"
+    }
+   ],
+   "nonzero_bytes": 339,
+   "raw_file": "page_01fe00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "4fd7bcaaa2e17218bbe0d7c14c60224192cf44870a52d7e58148cbe56cd6a6ab",
+   "size": 768
+  },
+  {
+   "address": 131328,
+   "address_hex": "0x20100",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 36,
+    "float32_slots": 192,
+    "longest_plausible_run": 3,
+    "non_finite": 0,
+    "plausible": 27,
+    "plausible_fraction": 0.141
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 144,
+     "text": "k;_5?="
+    },
+    {
+     "offset": 205,
+     "text": "=sl >BG"
+    }
+   ],
+   "nonzero_bytes": 620,
+   "raw_file": "page_020100.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "76709fb34874fe624c00d6556908bcc3640b6b78d732b8426b9dffbc45444468",
+   "size": 768
+  },
+  {
+   "address": 132096,
+   "address_hex": "0x20400",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_020400.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 132864,
+   "address_hex": "0x20700",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 31,
+    "float32_slots": 192,
+    "longest_plausible_run": 3,
+    "non_finite": 0,
+    "plausible": 29,
+    "plausible_fraction": 0.151
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 197,
+     "text": ">*LU>@v%>"
+    },
+    {
+     "offset": 392,
+     "text": "J<z9^>"
+    }
+   ],
+   "nonzero_bytes": 637,
+   "raw_file": "page_020700.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "48a1d010848fd511e0cbd932c6ec8882bf9f7ea28067730c49cb0d50f29cd2cc",
+   "size": 768
+  },
+  {
+   "address": 133632,
+   "address_hex": "0x20a00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 112,
+    "float32_slots": 192,
+    "longest_plausible_run": 3,
+    "non_finite": 0,
+    "plausible": 11,
+    "plausible_fraction": 0.057
+   },
+   "is_zero": false,
+   "names": [],
+   "nonzero_bytes": 317,
+   "raw_file": "page_020a00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "bd039f841447d37176678c3fd285b1efbf3405fb1dcddc30ae41562e623c10d1",
+   "size": 768
+  },
+  {
+   "address": 134400,
+   "address_hex": "0x20d00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 148,
+    "float32_slots": 192,
+    "longest_plausible_run": 33,
+    "non_finite": 0,
+    "plausible": 34,
+    "plausible_fraction": 0.177
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 605,
+     "text": "rclose_mode"
+    }
+   ],
+   "nonzero_bytes": 166,
+   "raw_file": "page_020d00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "9787c18d555e80c24508332cc90e8d55bd5ae91fb56bbfec0ad9133e3ca0a213",
+   "size": 768
+  },
+  {
+   "address": 135168,
+   "address_hex": "0x21000",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 0,
+    "float32_slots": 192,
+    "longest_plausible_run": 192,
+    "non_finite": 0,
+    "plausible": 192,
+    "plausible_fraction": 1.0
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 170,
+     "text": "!=peZ>"
+    },
+    {
+     "offset": 226,
+     "text": "+<U)%6"
+    },
+    {
+     "offset": 350,
+     "text": "z;TCX=yQ"
+    }
+   ],
+   "nonzero_bytes": 765,
+   "raw_file": "page_021000.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "59a1c9c01ae9bae363951ae0de75b5a664811760318193b253d5ec564a74f25f",
+   "size": 768
+  },
+  {
+   "address": 135936,
+   "address_hex": "0x21300",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 177,
+    "float32_slots": 192,
+    "longest_plausible_run": 15,
+    "non_finite": 0,
+    "plausible": 15,
+    "plausible_fraction": 0.078
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 45,
+     "text": "Wt>:[S="
+    }
+   ],
+   "nonzero_bytes": 60,
+   "raw_file": "page_021300.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "3ade2979dc5590b486a7a86a52bd1a366943c5cde9690b8a03bc5d19f40aacc6",
+   "size": 768
+  },
+  {
+   "address": 136704,
+   "address_hex": "0x21600",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 83,
+    "float32_slots": 192,
+    "longest_plausible_run": 109,
+    "non_finite": 0,
+    "plausible": 109,
+    "plausible_fraction": 0.568
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 434,
+     "text": "!>KVF="
+    }
+   ],
+   "nonzero_bytes": 433,
+   "raw_file": "page_021600.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "05e25fce5771ebdaf111c5f62b7049514bb370c7d914a2d5f8a7559deaf9cc44",
+   "size": 768
+  },
+  {
+   "address": 137472,
+   "address_hex": "0x21900",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 61,
+    "float32_slots": 192,
+    "longest_plausible_run": 131,
+    "non_finite": 0,
+    "plausible": 131,
+    "plausible_fraction": 0.682
+   },
+   "is_zero": false,
+   "names": [],
+   "nonzero_bytes": 521,
+   "raw_file": "page_021900.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ab80ad5fbc9022102f408d5fc8497a716fd6bb806a0505f4082733cd8948310e",
+   "size": 768
+  },
+  {
+   "address": 138240,
+   "address_hex": "0x21c00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_021c00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 139008,
+   "address_hex": "0x21f00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 7,
+    "float32_slots": 192,
+    "longest_plausible_run": 3,
+    "non_finite": 0,
+    "plausible": 25,
+    "plausible_fraction": 0.13
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 112,
+     "text": "d:DX.<"
+    },
+    {
+     "offset": 571,
+     "text": "4$=l4[>"
+    }
+   ],
+   "nonzero_bytes": 738,
+   "raw_file": "page_021f00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "3796131c5315757a48c8a8aa4c4e18ef766010f4882ab34a376a7aeab5a1b350",
+   "size": 768
+  },
+  {
+   "address": 139776,
+   "address_hex": "0x22200",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 136,
+    "float32_slots": 192,
+    "longest_plausible_run": 1,
+    "non_finite": 0,
+    "plausible": 5,
+    "plausible_fraction": 0.026
+   },
+   "is_zero": false,
+   "names": [],
+   "nonzero_bytes": 222,
+   "raw_file": "page_022200.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "9c413cfb40bf49f63ecc0ee3e0a95baa40f24bc17387648c3af28155e7db40da",
+   "size": 768
+  },
+  {
+   "address": 140544,
+   "address_hex": "0x22500",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 123,
+    "float32_slots": 192,
+    "longest_plausible_run": 2,
+    "non_finite": 2,
+    "plausible": 9,
+    "plausible_fraction": 0.047
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 627,
+     "text": "iL=3`t"
+    }
+   ],
+   "nonzero_bytes": 274,
+   "raw_file": "page_022500.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "dc8134e83c02b28b6dc4d91e12f33a1cd083fbbd74f37ad81eb3fa1cdc2e0145",
+   "size": 768
+  },
+  {
+   "address": 141312,
+   "address_hex": "0x22800",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 20,
+    "float32_slots": 192,
+    "longest_plausible_run": 3,
+    "non_finite": 3,
+    "plausible": 23,
+    "plausible_fraction": 0.12
+   },
+   "is_zero": false,
+   "names": [],
+   "nonzero_bytes": 681,
+   "raw_file": "page_022800.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "993b21d3ad5b2670e2f4b547ad8a5faa5bb8b613f39beda120d5cd545daab7d7",
+   "size": 768
+  },
+  {
+   "address": 142080,
+   "address_hex": "0x22b00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_022b00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 142848,
+   "address_hex": "0x22e00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 47,
+    "float32_slots": 192,
+    "longest_plausible_run": 144,
+    "non_finite": 0,
+    "plausible": 144,
+    "plausible_fraction": 0.75
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 519,
+     "text": ":Br?:;,"
+    }
+   ],
+   "nonzero_bytes": 577,
+   "raw_file": "page_022e00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "6a0d67c90b25ebb8de4af1882fa05928a30bced91fb2ff7a2348e2ce2627a73f",
+   "size": 768
+  },
+  {
+   "address": 143616,
+   "address_hex": "0x23100",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 96,
+    "float32_slots": 192,
+    "longest_plausible_run": 96,
+    "non_finite": 0,
+    "plausible": 96,
+    "plausible_fraction": 0.5
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 330,
+     "text": ";>Z~a>,"
+    }
+   ],
+   "nonzero_bytes": 383,
+   "raw_file": "page_023100.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "97285f32b102707ee996b397625bab1ebe599f9b18870d959848bc841fd09385",
+   "size": 768
+  },
+  {
+   "address": 144384,
+   "address_hex": "0x23400",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 164,
+    "float32_slots": 192,
+    "longest_plausible_run": 28,
+    "non_finite": 0,
+    "plausible": 28,
+    "plausible_fraction": 0.146
+   },
+   "is_zero": false,
+   "names": [],
+   "nonzero_bytes": 112,
+   "raw_file": "page_023400.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "3c83ddda5f62af94b14c70a2b5ac601d8dc4b38b82083365685af28b789922c5",
+   "size": 768
+  },
+  {
+   "address": 145152,
+   "address_hex": "0x23700",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 0,
+    "float32_slots": 192,
+    "longest_plausible_run": 129,
+    "non_finite": 0,
+    "plausible": 191,
+    "plausible_fraction": 0.995
+   },
+   "is_zero": false,
+   "names": [
+    {
+     "offset": 595,
+     "text": "<shm>u"
+    }
+   ],
+   "nonzero_bytes": 766,
+   "raw_file": "page_023700.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "0e23c91f3fadb6c97198f1666f901233796a0ab35ca37844d77c8da58b03106e",
+   "size": 768
+  },
+  {
+   "address": 145920,
+   "address_hex": "0x23a00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 172,
+    "float32_slots": 192,
+    "longest_plausible_run": 20,
+    "non_finite": 0,
+    "plausible": 20,
+    "plausible_fraction": 0.104
+   },
+   "is_zero": false,
+   "names": [],
+   "nonzero_bytes": 79,
+   "raw_file": "page_023a00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "d9be78173e6076805cf0893f973208b8e8930d8245a7909082722bfccf9f14f6",
+   "size": 768
+  },
+  {
+   "address": 146688,
+   "address_hex": "0x23d00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_023d00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 147456,
+   "address_hex": "0x24000",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_024000.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 148224,
+   "address_hex": "0x24300",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_024300.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 148992,
+   "address_hex": "0x24600",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_024600.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 149760,
+   "address_hex": "0x24900",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_024900.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 150528,
+   "address_hex": "0x24c00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_024c00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 151296,
+   "address_hex": "0x24f00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_024f00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 152064,
+   "address_hex": "0x25200",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_025200.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 152832,
+   "address_hex": "0x25500",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_025500.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 153600,
+   "address_hex": "0x25800",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_025800.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 154368,
+   "address_hex": "0x25b00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_025b00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 155136,
+   "address_hex": "0x25e00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_025e00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 155904,
+   "address_hex": "0x26100",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_026100.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 156672,
+   "address_hex": "0x26400",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_026400.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 157440,
+   "address_hex": "0x26700",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_026700.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 158208,
+   "address_hex": "0x26a00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_026a00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 158976,
+   "address_hex": "0x26d00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_026d00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 159744,
+   "address_hex": "0x27000",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_027000.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 160512,
+   "address_hex": "0x27300",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_027300.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 161280,
+   "address_hex": "0x27600",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_027600.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 162048,
+   "address_hex": "0x27900",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_027900.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 162816,
+   "address_hex": "0x27c00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_027c00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 163584,
+   "address_hex": "0x27f00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_027f00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 164352,
+   "address_hex": "0x28200",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_028200.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 165120,
+   "address_hex": "0x28500",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_028500.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 165888,
+   "address_hex": "0x28800",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_028800.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 166656,
+   "address_hex": "0x28b00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_028b00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 167424,
+   "address_hex": "0x28e00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_028e00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 168192,
+   "address_hex": "0x29100",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_029100.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 168960,
+   "address_hex": "0x29400",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_029400.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 169728,
+   "address_hex": "0x29700",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_029700.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 170496,
+   "address_hex": "0x29a00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_029a00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  },
+  {
+   "address": 171264,
+   "address_hex": "0x29d00",
+   "bytes": 768,
+   "elapsed_s": null,
+   "float32": {
+    "exact_zero": 192,
+    "float32_slots": 192,
+    "longest_plausible_run": 0,
+    "non_finite": 0,
+    "plausible": 0,
+    "plausible_fraction": 0.0
+   },
+   "is_zero": true,
+   "names": [],
+   "nonzero_bytes": 0,
+   "raw_file": "page_029d00.bin",
+   "reply_selector": 3,
+   "request_id": null,
+   "request_selector": 2,
+   "sha256": "ef115a0e0c15cdc41958ca46b5b14b456115f4baec5e3ca68599d2a8f435e3b8",
+   "size": 768
+  }
+ ],
+ "ranges": [
+  {
+   "end": "0xc400",
+   "start": "0x400"
+  },
+  {
+   "end": "0x18000",
+   "start": "0x14000"
+  },
+  {
+   "end": "0x2a000",
+   "start": "0x1e000"
+  }
+ ],
+ "records": [
+  {
+   "address": 1024,
+   "blocks": 2,
+   "field_0x10": 2,
+   "field_0x34": 2,
+   "field_0x3c": "f799a35a588f9c871d9f13b1e2e6b6cc",
+   "inner_length": 8058,
+   "inner_magic": 1178886415,
+   "is_own": true,
+   "magic": 1178891026,
+   "name": "spot_mode",
+   "payload_bytes": 16116,
+   "payload_sha256": "dd9219020896093c25d04d9cbdaf6e838e76639ee8a4e011351099446b5d69a1",
+   "self_address": 1024,
+   "stamp": 1787387059,
+   "total_length": 16176
+  },
+  {
+   "address": 81920,
+   "blocks": 1,
+   "field_0x10": 2,
+   "field_0x34": 1,
+   "field_0x3c": "ccb405acbd9563fd5eb7fd3fa1b14499",
+   "inner_length": 424,
+   "inner_magic": 1178886414,
+   "is_own": true,
+   "magic": 1178891025,
+   "name": "LAS_L_SCAN_CE",
+   "payload_bytes": 424,
+   "payload_sha256": "371f141a2d8a87acb907f520ae767d996ba49615dbc5744d9d0e999fe361f18e",
+   "self_address": 81920,
+   "stamp": 1794230082,
+   "total_length": 484
+  },
+  {
+   "address": 90112,
+   "blocks": 1,
+   "field_0x10": 2,
+   "field_0x34": 1,
+   "field_0x3c": "68309db94bdbe7bbed0c88be12d31142",
+   "inner_length": 5120,
+   "inner_magic": 1178886417,
+   "is_own": true,
+   "magic": 1178891028,
+   "name": "",
+   "payload_bytes": 5120,
+   "payload_sha256": "d7b7a37fedb655dba5094dd8ecaaad1fb65259bf44b4a7e6d7a34c3905129fe4",
+   "self_address": 90112,
+   "stamp": 1794230082,
+   "total_length": 5180
+  },
+  {
+   "address": 122880,
+   "blocks": 2,
+   "field_0x10": 2,
+   "field_0x34": 2,
+   "field_0x3c": "f799a35a588f9c871d9f13b1e2e6b6cc",
+   "inner_length": 12050,
+   "inner_magic": 1178886420,
+   "is_own": true,
+   "magic": 1178891031,
+   "name": "spot_mode",
+   "payload_bytes": 24100,
+   "payload_sha256": "ace42cd0fa4d22be5ed1ae3526ff7182c6b9428bccc80b7bac3ecb67c75bb46e",
+   "self_address": 122880,
+   "stamp": 1787387059,
+   "total_length": 24160
+  }
+ ],
+ "repeat": 1,
+ "source": "device /dev/video2",
+ "summary": {
+  "answered": 150,
+  "content_pages": 49,
+  "content_payloads_distinct": 49,
+  "distinct_addresses": 150,
+  "reply_sizes": {
+   "256": 1,
+   "768": 149
+  },
+  "requests": 150,
+  "runs": [
+   {
+    "end": "0xc400",
+    "pages": 64,
+    "start": "0x400"
+   },
+   {
+    "end": "0x18000",
+    "pages": 22,
+    "start": "0x14000"
+   },
+   {
+    "end": "0x2a000",
+    "pages": 64,
+    "start": "0x1e000"
+   }
+  ],
+  "unanswered_or_refused": 0,
+  "warnings": [],
+  "zero_pages": 101
+ }
+}

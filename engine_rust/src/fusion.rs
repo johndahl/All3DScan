@@ -628,7 +628,7 @@ mod bench {
                 "lines",
                 None,
             );
-            let reconstruction = crate::pika_reconstruct::reconstruct(
+            let reconstruction = crate::pika_reconstruct::reconstruct_scene(
                 &summary,
                 &calibration,
                 None,

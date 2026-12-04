@@ -1571,6 +1571,13 @@ mod all3dscan_engine {
                 None => py.None().into_bound(py),
             },
         )?;
+        dict.set_item(
+            "fan_selected",
+            match summary.fan_selected {
+                Some(index) => index.into_pyobject(py)?.into_any(),
+                None => py.None().into_bound(py),
+            },
+        )?;
         dict.set_item("fan_unclassified", summary.fan_unclassified.clone())?;
         // No control given: the prototype's control key is None, and a
         // reader branches on it - "the difference is then the whole
@@ -1752,7 +1759,7 @@ mod all3dscan_engine {
                 &tracer,
                 control.as_ref(),
             );
-            crate::pika_reconstruct::reconstruct(
+            crate::pika_reconstruct::reconstruct_scene(
                 &summary,
                 &calibration,
                 distance_mm,
@@ -1763,6 +1770,12 @@ mod all3dscan_engine {
         });
         let dict = PyDict::new(py);
         dict.set_item("status", &reconstruction.status)?;
+        // Only a calibration that knows the cameras names one; the
+        // single blended model's output carries no such key, exactly
+        // as it never did.
+        if let Some(name) = &reconstruction.camera {
+            dict.set_item("camera", name)?;
+        }
         let points = PyList::empty(py);
         for point in &reconstruction.points {
             let entry = PyDict::new(py);
@@ -1807,6 +1820,9 @@ mod all3dscan_engine {
         }
         dict.set_item("counts", counts)?;
         dict.set_item("problems", &reconstruction.problems)?;
+        if let Some(camera) = reconstruction.camera.as_ref() {
+            dict.set_item("camera", camera)?;
+        }
         if let Some(matching) = reconstruction.matching.as_ref() {
             let matching_dict = PyDict::new(py);
             matching_dict.set_item("traced", matching.traced)?;
