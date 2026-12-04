@@ -4488,9 +4488,13 @@ Observed:
   "blocked projector". It did not, and saying it proved a camera there
   was wrong.
 - Operator, eyes on the wall + our app's two panes: the centre window
-  projects the blue lines - half-covering it removes half the lines
-  from the wall, and **both streams lose the same lines at the same
-  positions**.
+  projects the blue lines - covering half of it visibly removes lines
+  from the wall. And on the operator's own correction: the
+  same-lines-in-both-streams observation came from **covering half of
+  the projected lines**, not from half-covering the centre window -
+  blocking half the lines in flight removes the same lines at the
+  same positions from **both** streams. (My first paraphrase said
+  half-window; corrected per the operator, 2026-12-04.)
 
 Derived (from all bench08 captures together):
 - Light paths: left window carries set B's light, right window set
@@ -4498,9 +4502,10 @@ Derived (from all bench08 captures together):
   same columns of both sets, from both streams).
 - Viewpoint: no measurement shows the two slot streams differing
   spatially - line columns agree to <1 px at 150-400 mm scenes, and
-  the half-centre occlusion clips the same columns in both. The two
-  streams are two pattern phases (with an exposure pair folded in) of
-  one shared viewpoint, to within what these scenes can resolve.
+  half the projected lines, blocked in flight, are missing from both
+  streams at the same positions. The two streams are two pattern
+  phases (with an exposure pair folded in) of one shared viewpoint,
+  to within what these scenes can resolve.
 - The camera is NOT identified with a window. Nothing seen requires a
   window other than as a light path; a camera behind the centre glass
   (sharing the projector aperture) and a camera elsewhere are both

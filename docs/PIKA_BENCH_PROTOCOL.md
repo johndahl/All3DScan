@@ -1026,12 +1026,15 @@ half-cover in our app observed on the wall):**
   18), so this capture cannot by itself separate blinded camera from
   blocked projector.
 - Operator, eyes + app panes: the middle window projects the blue
-  lines (they visibly leave the wall); half-covering it removes the
+  lines - covering half of it visibly removes lines from the wall.
+  Separately, and on the operator's correction of my paraphrase:
+  covering **half of the projected lines** (in flight) removes the
   same lines at the same positions from **both** streams.
 
 Derived window map: left carries set B's light, right set A's, middle
 carries both beams. One shared viewpoint (columns agree <1 px at
-150-400 mm; half-middle clips both streams identically). The camera's
+150-400 mm; lines blocked in flight are missing from both streams at
+the same positions). The camera's
 window stays unassigned. Next designed test: an active NIR source
 (TV-remote LED aimed at the front, button pressed during a capture);
 the blob appears in all phases, and whichever cover clips it carries

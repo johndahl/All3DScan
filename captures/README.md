@@ -372,6 +372,8 @@ as stereo.
 
 Window map from the same session (see `progress.md` night entry): left
 window carries set B's light, right set A's, the middle aperture
-carries both beams (operator half-cover: same columns die in both
-streams, same positions). One shared viewpoint to <1 px; the camera's
+carries both beams (operator's eye test: covering half the middle
+visibly removes lines from the wall). Blocking half the projected
+lines in flight removes the same lines at the same positions from
+both streams - one shared viewpoint to <1 px; the camera's
 window is still unassigned.
