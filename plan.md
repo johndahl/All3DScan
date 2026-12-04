@@ -521,28 +521,36 @@ Drive-down list, dependencies at the foot:
    tag-at-distance warning recorded. Labels only - parity unchanged.
 9. [ ] **line-mode-3** (gate value 3) never ran: session exited 1.
    Parked unless mode semantics matter again.
-10. [ ] **BENCH-09 - exposure sensitivity of the depth model**. Gates
-   whether live auto-exposure is ever honest. Observed on the unit:
+10. [ ] **BENCH-09 - exposure sensitivity of the depth model**. Prices
+   an exemption the operator has already made. Observed on the unit:
    every Pika illumination gate (3, 6, 152, 153, 156, 157, 158, 219,
-   221) is boolean and no luminance knob has ever been evidenced on
-   the Pika (POP 4's `laserLuminance` is a different device, and its
+   221) is boolean and no luminance register has ever been evidenced
+   on the Pika (POP 4's `laserLuminance` is a different device, and its
    calibration-write paths are forbidden here), so the one writable
    light control is IR exposure 2026 (10..3000, step 10, default
-   1000). What forbids switching auto-exposure on today: `reconstruct`
-   refuses a scene whose read-back settings differ from the
-   calibration's, exposure included - auto-exposure and a fixed
-   calibration fight, and which one wins is a measured quantity, not
-   a preference. Experiment (the driver script is the first work
+   1000). Operator ruling, 2026-12-05: the light the scene carries -
+   and on this unit the laser's own output, per the operator's bench
+   experience - tracks the 2026 slider, the slider is a working
+   control, and calibrations must not lock the operator to the
+   exposure they were fitted at (BENCH-02 already fitted and
+   validated a whole depth fit at 300). Implemented same day: the
+   settings gate now compares presets and emitter gates and exempts
+   2026 from the equality, engine and prototype alike
+   (`settings_match`, `_settings_key`); a scene read back at 300
+   scores against a calibration stamped at 1000. What is exempt is
+   the equality, not physics: the depth model's actual exposure
+   sensitivity has never been scored cross-exposure, and this bench
+   measures it. Experiment (the driver script is the first work
    item): a flat target at N >= 3 taped placements, one capture per
    placement at each of E in {300, 1000, 2000} fixed BEFORE readings;
    fit one calibration at the device default 1000, then score every
    other-exposure capture against it cross-exposure. Tolerance fixed
    in advance: cross-exposure scoring error no worse than the m4
-   holdout's own 10 mm gate. Pass -> live auto-exposure is honest
-   against existing calibrations and the settings gate can admit the
-   exposure key with this evidence recorded; fail -> the live loop
-   stays pinned to the calibration's exposure and "auto light"
-   becomes calibrate-per-exposure, which the tools already support.
+   holdout's own 10 mm gate. Pass -> the exemption holds across the
+   slider and the exposure loop may go automatic; fail -> the
+   exemption stays only where the sweep showed it honest, and
+   "auto light" narrows to calibrate-per-exposure, which the tools
+   already support.
    Follows BENCH-02's tape rule: readings keyed AS READ, never as
    requested.
 

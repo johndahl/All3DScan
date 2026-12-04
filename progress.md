@@ -5291,3 +5291,67 @@ honest discriminator if that ever matters. (c) Breaks are computed
 from samples sorted by (row, col); for a curve that turns back on
 itself (hook), consecutive sorted samples can sit at the turn —
 distance stays small there, no false break observed in the fixtures.
+
+## 2026-12-05 (latest) — the exposure lock is removed by operator decision; the settings gate compares experiments, not brightness
+
+**The ruling.** The operator states, from bench experience, that the
+light on the target tracks the IR exposure slider (property 2026,
+10..3000) directly on this unit, that BENCH-02 already ran whole
+calibration cycles at 300, and that locking scenes to a calibration's
+exposure makes no sense. Implemented same day. The GUI never had the
+lock — its exposure slider already writes 2026 to the Pika; the lock
+lived only in `reconstruct`'s settings gate, which compared every
+shared property including 2026 and refused a scene over an exposure
+difference.
+
+**What changed.** `settings_match` (engine and prototype) now exempts
+key `2026` from the equality: preset and every emitter gate both
+sides report must still match. The same exemption reaches the three
+places that compared whole signature strings for set-dedup:
+`fit_distance` (via a new `_settings_key`, which drops exempt keys for
+equality while the full signature stays what is recorded and
+reported), `build_calibration`'s pooling check, and the calibration
+stamp — which previously went *empty* (switching the whole gate off)
+when captures differed at all, and now keeps one representative
+signature when the captures are one experiment at different
+brightness. Per-camera calibration merges get the same rule.
+Mechanism note, stated honestly: the bench evidence shows the scene's
+light tracks the slider (BENCH-02 measured pattern contribution
+0.79 levels near exposure 200 against 7.19 at 3000); whether that is
+the laser's drive or the sensor's integration time is not
+distinguished by any measurement here — the operator says drive, and
+for signal amplitude it does not matter which.
+
+**What is exempt is equality, not physics.** The depth model's
+exposure sensitivity has never been scored cross-exposure: no
+calibration on disk was ever scored against a scene taken at a
+different exposure. BENCH-09 is re-scoped from a permission gate into
+the measurement that prices the exemption (tolerance unchanged, still
+fixed before any reading: worst cross-exposure error ≤ the m4
+holdout's 10 mm). Pass: honest across the slider, the live loop may
+choose exposure. Fail: the exemption stands only inside the band that
+passed, and wider coverage means calibrate-per-exposure.
+
+**Tests.** Rust `settings_agree_on_what_both_report_and_only_on_that`
+gains both halves of the rule: a scene at exposure 300 matches a
+calibration stamped at 1000, and a moved emitter gate (192: 0 vs 4)
+still refuses. Python: `test_exposure_alone_does_not_split_an_experiment`
+(fit pools 300 and 2000 runs, status fitted, no mismatch list), and
+the two doctrine tests that used exposure as their mismatch driver
+(`test_a_fit_across_runs_at_different_settings_says_they_differ`,
+`test_settings_that_move_mid_sweep_are_said_at_the_placement`) now
+drive the mismatch with a gate write instead, which is what the rule
+actually turns on.
+
+**Verified at the layer that matters.** Replay of the logged live
+recording `debug_logs/live-2026-12-04-161043/frames-49-161108` with
+the scene read back at exposure 300, against the m4 calibration
+stamped at 1000: the gate lets it through and the result is
+identical to the same-exposure replay — 2,890 out-of-range samples,
+median estimate 160.8 mm handed to the gauge. (The frames were taken
+at 1000, so this proves the gate's behaviour, not the physics; the
+physics is BENCH-09.)
+
+**Suites.** Rust 193 passed (3 ignored) + 4 + 2; Python tools 438 OK
+(2 skipped); GUI 313 OK (15 skipped). Engine rebuilt with
+`maturin develop --release` before the cross-language runs.

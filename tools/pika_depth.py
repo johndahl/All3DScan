@@ -115,9 +115,10 @@ from pika_replay import load_recording  # noqa: E402
 # The private names are deliberate: "are these runs one experiment" is a
 # question with one answer, and a second implementation of it in a second tool
 # is how the two start disagreeing about which captures are comparable.
-from pika_scene import (_settings_signature, _usable_distance,  # noqa: E402
-                        _usable_tolerance, analyze, load_recording,
-                        load_summary, observations, settings_match)
+from pika_scene import (_settings_key, _settings_signature,  # noqa: E402
+                        _usable_distance, _usable_tolerance, analyze,
+                        load_recording, load_summary, observations,
+                        settings_match)
 
 CALIBRATION_NAME = 'depth_calibration.json'
 POINTS_CSV = 'sparse_depth.csv'
@@ -1221,7 +1222,7 @@ def decode_line_identities(summaries):
                    for summary in measured})
     signatures = sorted({_settings_signature(summary) or '?'
                          for summary in measured})
-    if len(axes) > 1 or len(signatures) > 1:
+    if len(axes) > 1 or len({_settings_key(s) for s in signatures}) > 1:
         return list(summaries)
     counts = [len(summary.get('tracks') or []) for summary in measured]
     widest = max(counts)
@@ -1475,8 +1476,7 @@ def build_camera_calibration(by_camera, notes, holdout_mm=None,
         'tool': 'pika_depth.py',
         'model': PER_CAMERA_MODEL,
         'axis': next(iter(axes)) if len(axes) == 1 else None,
-        'settings_signature': (next(iter(signatures))
-                               if len(signatures) == 1 else None),
+        'settings_signature': _representative_signature(signatures),
         'max_error_mm': _usable_tolerance(max_error_mm),
         'accept_fraction': ACCEPT_FRACTION,
         'intrinsics': None,
@@ -1903,6 +1903,26 @@ def split_by_distance(summaries, holdout_mm):
     return training, holdout
 
 
+def _representative_signature(signatures):
+    """One signature to stamp a calibration with, when they are all one experiment.
+
+    Several captures whose signatures differ only in the exempt keys (IR
+    exposure - see settings_match and _settings_key) are still one
+    experiment, and the calibration they produce must say which: leaving
+    the stamp empty switches the settings gate off at reconstruct time
+    for the whole artifact. One full signature is kept - the exemption
+    is from equality, not from provenance. None when they really are
+    different experiments, or when any side kept silent (an unstamped
+    half is not evidence that the stamped half's settings held).
+    """
+    known = [signature for signature in signatures if signature]
+    if len(known) != len(signatures) or not known:
+        return None
+    if len({_settings_key(signature) for signature in known}) == 1:
+        return known[0]
+    return None
+
+
 def build_calibration(summaries, holdout_mm=None, max_error_mm=None,
                       order=None, intrinsics=None, lateral_span_mm=None,
                       lateral_distance_mm=None):
@@ -1940,7 +1960,7 @@ def build_calibration(summaries, holdout_mm=None, max_error_mm=None,
                         % ', '.join(axes))
     signatures = sorted({_settings_signature(summary) or '?'
                          for summary in measured})
-    if len(signatures) > 1:
+    if len({_settings_key(signature) for signature in signatures}) > 1:
         problems.append('these captures were taken at different device settings '
                         '(%s), so their lines are not the same lines'
                         % ', '.join(signatures))
@@ -1975,7 +1995,7 @@ def build_calibration(summaries, holdout_mm=None, max_error_mm=None,
         'tool': 'pika_depth.py',
         'model': MODEL,
         'axis': axes[0] if len(axes) == 1 else None,
-        'settings_signature': signatures[0] if len(signatures) == 1 else None,
+        'settings_signature': _representative_signature(signatures),
         'max_error_mm': tolerance,
         'accept_fraction': ACCEPT_FRACTION,
         'intrinsics': intrinsics,

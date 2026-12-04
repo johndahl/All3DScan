@@ -1121,15 +1121,19 @@ What still needs the operator's hands (part 2, remaining):
 
 ## BENCH-09 - exposure sensitivity of the depth model (NOT RUN)
 
-**What it decides.** Whether the app may ever run the laser scene at an
-automatically-chosen exposure against a calibration fitted at a fixed
-one. On this unit every illumination gate (3, 6, 152, 153, 156, 157,
-158, 219, 221) is boolean and no luminance knob has ever been
-evidenced, so the only writable light control is IR exposure 2026
-(10..3000, step 10, default 1000). `reconstruct` today refuses a scene
-whose read-back settings differ from the calibration's, exposure
-included, so live auto-exposure and a fixed calibration fight; this
-sweep measures which one should win instead of guessing.
+**What it decides.** How far the exposure exemption may reach. On this
+unit every illumination gate (3, 6, 152, 153, 156, 157, 158, 219, 221)
+is boolean and no luminance register has ever been evidenced, so the
+only writable light control is IR exposure 2026 (10..3000, step 10,
+default 1000). The operator's ruling of 2026-12-05 - the scene's light
+tracks that slider, and a calibration must not lock the operator to
+the exposure it was fitted at - has been implemented: `reconstruct`
+now exempts 2026 from the settings comparison (presets and emitter
+gates still separate experiments), so a scene at any exposure scores
+against a calibration fitted at any other. What this sweep measures
+is what that exemption costs: the depth model's error against a
+calibration when the scene's exposure is not the fitted one. The
+exemption is an implemented decision, not an assumption of immunity.
 
 **Driver.** `tools/pika_exposure_test.py` does not exist yet - writing
 it is the first work item of this step, per the standing rule. It
@@ -1141,12 +1145,13 @@ and writes one results sheet in the template format.
 the exposure-1000 captures only. Score every capture taken at another
 exposure against it (holdout-style, distances AS READ). The sweep
 passes iff every cross-exposure capture's worst error is no worse
-than the m4 holdout gate, **10 mm**. Pass: the settings gate may
-admit the exposure key and live auto-exposure is honest against
-existing calibrations (record this file and its numbers in the
-calibration's provenance). Fail: the live loop stays pinned to the
-calibration's exposure, and "auto light" means calibrate-per-exposure
-(which the tools already do).
+than the m4 holdout gate, **10 mm**. Pass: the exemption is honest
+across the whole slider and the live loop may choose exposure
+automatically. Fail: the exemption stands only where the sweep
+showed it honest - the live loop pins exposure, or narrows the
+automatic band to the exposures that passed, and wider coverage means
+calibrate-per-exposure (which the tools already do). Either way the
+numbers go into the calibration's provenance.
 
 **Procedure.**
 1. Unit audit (`pika_state.py`): state clean, every emitter gate 0,
@@ -1160,4 +1165,5 @@ calibration's exposure, and "auto light" means calibrate-per-exposure
    exposure in the illumination read-back; check it landed.
 4. Restore exposure 1000 and clear the gates. Confirm with the audit.
 5. Score as above; fill the sheet; the verdict line is one of
-   `auto-exposure-honest` or `exposure-pinned`.
+   `exposure-honest-full-range`, `exposure-honest-banded` (say the
+   band) or `exposure-pinned`.

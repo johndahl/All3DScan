@@ -385,9 +385,19 @@ pub fn settings_match(scene: Option<&str>, calibration: Option<&str>) -> bool {
     if shared.is_empty() {
         return scene_read.is_empty() && calibration_read.is_empty();
     }
-    shared
-        .iter()
-        .all(|key| scene_read.get(*key) == calibration_read.get(*key))
+    shared.iter().all(|key| {
+            // IR exposure (2026) is exempt from the equality: operator
+            // decision 2026-12-05. The scene's light tracks the
+            // exposure slider on this unit, the slider is a working
+            // control (BENCH-02 fitted and validated a whole depth
+            // fit at exposure 300), and locking scenes to the
+            // calibration's exposure would lock out the only light
+            // knob this hardware has. The exemption is from the
+            // equality, not a claim of exposure immunity - BENCH-09
+            // measures that. The gate still separates experiments on
+            // the preset and on every emitter gate both sides report.
+            *key == "2026" || scene_read.get(*key) == calibration_read.get(*key)
+        })
 }
 
 /// A traced line as the reconstruction sees it: its rank, its refined
@@ -1284,6 +1294,20 @@ mod tests {
         );
         assert!(!settings_match(None, Some(full)));
         assert!(settings_match(None, None));
+        // IR exposure (2026) is exempt from the equality (operator
+        // decision 2026-12-05: it is the one light knob this unit
+        // has, and BENCH-02 fitted a whole depth fit at 300): a
+        // scene at another exposure is the same experiment seen
+        // brighter or dimmer, not a different experiment. The
+        // emitter gates still separate experiments.
+        let dimmer =
+            r#"{"preset":"line-mode-0","as_read_back":{"3":1,"192":0,"2026":300}}"#;
+        assert!(settings_match(Some(dimmer), Some(full)),
+                "a different exposure refused the calibration");
+        let gate_moved =
+            r#"{"preset":"line-mode-0","as_read_back":{"3":0,"192":0,"2026":1000}}"#;
+        assert!(!settings_match(Some(gate_moved), Some(full)),
+                "a moved emitter gate matched anyway");
     }
 
     #[test]

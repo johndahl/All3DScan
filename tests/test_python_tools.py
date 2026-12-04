@@ -4601,13 +4601,15 @@ class PikaSceneTests(unittest.TestCase):
 
     def test_a_fit_across_runs_at_different_settings_says_they_differ(self):
         # A distance fit assumes the only thing that moved between runs is the
-        # target. Two runs at different exposures are two experiments; the same
-        # settings in every run must not raise it.
+        # target. A moved emitter gate is a different experiment; the same
+        # gates in every run must not raise it. (The exposure key used to
+        # drive this test too; the operator's 2026-12-05 ruling exempted it
+        # - see test_exposure_alone_does_not_split_an_experiment.)
         results = self.tracks_at([100.0, 200.0])
         results[0]["illumination"] = {"preset": "line-mode-6",
                                       "as_read_back": {"192": 0, "2026": 1000}}
         results[1]["illumination"] = {"preset": "line-mode-6",
-                                      "as_read_back": {"192": 0, "2026": 2000}}
+                                      "as_read_back": {"192": 4, "2026": 1000}}
         fit = self.scene.fit_distance(results)
         self.assertEqual(len(fit["settings_mismatch"]), 2)
         # Two settings are two experiments, and the slope printed over them is an
@@ -4624,6 +4626,24 @@ class PikaSceneTests(unittest.TestCase):
             run["illumination"] = {"preset": "line-mode-6",
                                    "as_read_back": {"192": 0, "2026": 1000}}
         fit = self.scene.fit_distance(same)
+        self.assertEqual(fit["settings_mismatch"], [])
+        self.assertEqual(fit["status"], "fitted")
+
+    def test_exposure_alone_does_not_split_an_experiment(self):
+        # Operator ruling 2026-12-05: the scene's light tracks the IR
+        # exposure slider on this unit, and the slider is a working
+        # control - BENCH-02 fitted and validated a whole depth fit
+        # at exposure 300. A run at another exposure is the same
+        # experiment seen brighter or dimmer, so the fit pools them.
+        # The preset and the emitter gates are what separate
+        # experiments. The exemption is not an immunity claim:
+        # BENCH-09 measures the depth model's exposure sensitivity.
+        results = self.tracks_at([100.0, 200.0])
+        results[0]["illumination"] = {"preset": "line-mode-6",
+                                      "as_read_back": {"192": 0, "2026": 300}}
+        results[1]["illumination"] = {"preset": "line-mode-6",
+                                      "as_read_back": {"192": 0, "2026": 2000}}
+        fit = self.scene.fit_distance(results)
         self.assertEqual(fit["settings_mismatch"], [])
         self.assertEqual(fit["status"], "fitted")
         buffer = io.StringIO()
@@ -5210,12 +5230,13 @@ class PikaDistanceSweepTests(unittest.TestCase):
 
     def test_settings_that_move_mid_sweep_are_said_at_the_placement(self):
         # A distance fit assumes the only thing that changed between runs is where
-        # the target stands. Exposure and the gate writes change what the pattern
-        # looks like on the sensor, so a sweep that drifts is two experiments -
-        # and the fit refuses it, which is why the drift is named here.
+        # the target stands. A gate write changes what the pattern is, so a
+        # sweep that drifts is two experiments - and the fit refuses it, which
+        # is why the drift is named here. (Exposure alone is exempt since the
+        # operator's 2026-12-05 ruling; the projector gate is not.)
         state, run_fn = self.bench(illuminations={
             "flat-200mm": {"preset": "line-mode-0",
-                           "as_read_back": {"192": 0, "3": 1, "2026": 2000}}})
+                           "as_read_back": {"192": 4, "3": 1, "2026": 1000}}})
         ask_fn, _ = self.ask(["150", "200", "250"])
         log = []
         code = self.sweep.main(["--session", self.session, "--distances", "150",

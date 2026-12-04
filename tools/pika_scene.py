@@ -2435,6 +2435,32 @@ def _settings_signature(result):
                        'as_read_back': read_back}, sort_keys=True)
 
 
+def _settings_key(signature):
+    """A settings signature with the exempt keys dropped, for comparing.
+
+    IR exposure (2026) is exempt by the operator's 2026-12-05 decision
+    (see settings_match): on this unit the scene's light tracks the
+    exposure slider and the slider is a working control, so runs that
+    agree on the preset and every emitter gate are one experiment at
+    different brightness. The exemption is from equality only - the
+    full signature stays what is recorded and reported, and BENCH-09
+    measures the depth model's actual exposure sensitivity. A
+    comparison that splits two such runs is a lock on the calibration's
+    exposure, which is what the decision removed.
+    """
+    if signature is None:
+        return None
+    try:
+        document = json.loads(signature)
+    except (TypeError, ValueError):
+        return signature
+    read_back = document.get('as_read_back')
+    if isinstance(read_back, dict):
+        document = dict(document, as_read_back={
+            key: value for key, value in read_back.items() if key != '2026'})
+    return json.dumps(document, sort_keys=True)
+
+
 def settings_match(scene, calibration):
     """Do a scene's settings agree with a calibration's, on what both report?
 
@@ -2452,6 +2478,16 @@ def settings_match(scene, calibration):
     matching preset settles it; when one side reports properties and the other
     reports none of them, there is nothing in common to confirm the same
     experiment, so it is not a match.
+
+    One property is exempt: IR exposure (2026). Operator decision 2026-12-05:
+    on this unit the light the scene carries tracks the exposure slider, and
+    the slider is a working control, not a calibration seal - BENCH-02 fitted
+    and validated a whole depth fit at exposure 300. Locking the scene to the
+    calibration's exposure would lock the operator out of the one light knob
+    this unit has. What is exempt is the equality only: the depth model's
+    exposure sensitivity is a measured quantity (BENCH-09), not an assumption
+    of immunity. The gate goes to 'different experiment' only on properties
+    that change the pattern itself - preset and the emitter gates.
     """
     if scene is None or calibration is None:
         return scene is None and calibration is None
@@ -2467,7 +2503,8 @@ def settings_match(scene, calibration):
     shared = scene_read.keys() & calibration_read.keys()
     if not shared:
         return not scene_read and not calibration_read
-    return all(scene_read[key] == calibration_read[key] for key in shared)
+    return all(scene_read[key] == calibration_read[key]
+               for key in shared if key != '2026')
 
 
 def _fit(xs, ys):
@@ -2736,20 +2773,22 @@ def fit_distance(results, holdout_mm=None, max_error_mm=None):
     signatures = sorted(set(signature for signature in
                             (_settings_signature(result) for result in measured)
                             if signature is not None))
-    if len(signatures) > 1:
+    keys = sorted({_settings_key(signature) for signature in signatures})
+    if len(keys) > 1:
         # This used to be a warning printed above a slope that was still
         # returned. A warning is not what stops a slope being read: the number
         # printed is an average over runs whose emitters were driven
         # differently, and nothing downstream can tell which runs went into it.
-        # Exposure alone moves the pattern contribution from 0.79 levels at 200
-        # to 7.19 at 3000, so those runs are not one sweep of one variable.
+        # What counts as driven differently is what _settings_key settles:
+        # the preset and the emitter gates, with exposure exempt by the
+        # operator's 2026-12-05 decision (see settings_match).
         return dict(base, lines=[], axis=axis, quantity=quantity,
                     status='refused', identity_sets=identity_sets,
                     identity_unstable=identity_unstable,
                     settings_mismatch=signatures,
                     note='these runs were taken at %d different device '
                          'settings, so they are %d experiments and not one '
-                         'distance sweep' % (len(signatures), len(signatures)))
+                         'distance sweep' % (len(keys), len(keys)))
     if identity_unstable:
         # Same reasoning: a rank is not a name, so joining line-1 to line-1
         # across runs with different visibility sets can join two different
@@ -2761,7 +2800,7 @@ def fit_distance(results, holdout_mm=None, max_error_mm=None):
                     status='refused', identity_sets=identity_sets,
                     identity_unstable=True,
                     settings_mismatch=(signatures
-                                       if len(signatures) > 1 else []),
+                                       if len(keys) > 1 else []),
                     note='the runs do not trace the same set of lines (%s), so '
                          'a rank in one run is not the same line in another'
                          % '; '.join('[%s]' % ', '.join(names)
@@ -2872,7 +2911,7 @@ def fit_distance(results, holdout_mm=None, max_error_mm=None):
                 mixed_identities=len(kinds) > 1,
                 identity_unstable=identity_unstable,
                 identity_sets=identity_sets,
-                settings_mismatch=(signatures if len(signatures) > 1 else []))
+                settings_mismatch=(signatures if len(keys) > 1 else []))
 
 
 def fit_exit_code(fit):
