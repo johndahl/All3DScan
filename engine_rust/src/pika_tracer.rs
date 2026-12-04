@@ -28,14 +28,33 @@
 use std::cmp::Ordering;
 
 /// The Gaussian width the image is smoothed with before its second
-/// derivatives are read.
+/// derivatives are read; also the reference scale every strength number
+/// in this module is stated in.
 pub const RIDGE_SIGMA: f64 = 1.4;
-/// The dominant Hessian eigenvalue a pixel must reach, in levels, to be a
-/// ridge. The caller scales it to the scene; see ridge_points.
+/// The sigma ladder the ridge detector evaluates, smallest first. One
+/// sigma cannot answer for a whole scene: a wall line one or two pixels
+/// wide answers at 1.4, but a line wrapped over a ball measures 4-7 px
+/// wide in the raw difference frames (measured on captures/step5-ball,
+/// against the wall's 2-3), and its curvature at 1.4 is weak no matter
+/// how strong the light is. Each pixel keeps whichever rung answers
+/// strongest, judged as sigma^2 x the dominant Hessian eigenvalue
+/// (Lindeberg's normalization), which makes profiles of different width
+/// comparable. Mirror of `RIDGE_SIGMA_LADDER` in `pika_scene.py`.
+pub const RIDGE_SIGMA_LADDER: [f64; 3] = [1.4, 2.0, 2.8];
+/// The scale-normalized curvature a pixel must reach to be a ridge,
+/// stated at RIDGE_SIGMA. A SHAPE floor only: the light level is the
+/// separate `amp_floor` gate at ridge_points, the same currency as
+/// `min_signal` everywhere else. The old practice of scaling this one
+/// number by the scene's light threshold conflated the two and starved
+/// every blurrier ridge in the frame (the measured ball-arc kill,
+/// progress.md 2026-12-04: Hessian 4.85 against a floor of 5.03 while
+/// the light reached 20+ levels).
 pub const RIDGE_MIN_STRENGTH: f64 = 1.0;
-/// How far the Newton step may move a ridge point off its pixel. More than
-/// a pixel means the quadratic model has broken down (a corner, a crossing,
-/// a clipped top) and the point is refused rather than trusted.
+/// How far the Newton step may move a ridge point off its pixel at
+/// RIDGE_SIGMA; the bound scales with the winning sigma, since a profile
+/// smoothed to sigma is a degree wider than one at the reference. More
+/// than that means the quadratic model has broken down (a corner, a
+/// crossing, a clipped top) and the point is refused rather than trusted.
 pub const RIDGE_MAX_OFFSET: f64 = 1.0;
 /// A ridge point survives only if it is the strongest along its own normal
 /// within this radius, which keeps one line from producing a stack of
@@ -47,12 +66,18 @@ pub const FOLLOW_STEP: f64 = 2.0;
 pub const FOLLOW_SEARCH: isize = 4;
 /// Consecutive steps with no ridge found before the line is given up.
 pub const FOLLOW_MAX_GAP: usize = 3;
-/// A seed must be at least this strong to start a follow. 4.0 is measured
-/// on the bench, not guessed: 6.0 drops two of the seven lines at 300 mm
-/// while the repeat of the same placement keeps all seven; 4.0 recovers
-/// all seven on every m4 repeat and adds nothing spurious on the curved
-/// capture.
-pub const FOLLOW_SEED_STRENGTH: f64 = 4.0;
+/// A seed must be at least this strong to start a follow, in ridge
+/// strength at RIDGE_SIGMA (the detector reports scale-normalized
+/// strength converted back to those units, so the floor means the same
+/// whatever scale won). Bench-set and re-measured on 2026-12-05 when the
+/// detector became scale-space: at 4.0 the ball capture's arc seeds -
+/// which win at sigma 2.0-2.8 with normalized strengths around 2.5 -
+/// never start a follow; at 2.5 m4-200mm traces the same 7 curves to the
+/// px, m4-300mm gains three real full-height wall lines, and the ball
+/// capture gains six curves in the ball region including a 169 px arc.
+/// The follower itself is gated on light, so a weak seed that cannot
+/// keep finding lit ridge dies within a few steps.
+pub const FOLLOW_SEED_STRENGTH: f64 = 2.5;
 
 /// A grey image, row-major. The scene's lit-minus-ambient difference.
 #[derive(Clone, Debug, PartialEq)]
@@ -332,6 +357,109 @@ fn convolve_axis<T: Scalar>(
     }
 }
 
+/// The same convolution, several kernels (all the same length) fused
+/// into one sweep: at each tap every output accumulates its own weight
+/// times the same source line, so the loads are shared and the FLOPs
+/// are unchanged. Each output's summation order is exactly what the
+/// single-kernel [`convolve_axis`] produces for that kernel, so this is
+/// bit-identical per output - the ridge detector's ladder needs five
+/// Gaussian-derivative maps per rung and this roughly halves the sweep
+/// count per rung. Same np.convolve convention as above.
+fn convolve_axis_multi<T: Scalar>(
+    data: &[T],
+    rows: usize,
+    cols: usize,
+    kernels: &[&[T]],
+    axis: usize,
+    outs: &mut [&mut Vec<T>],
+) {
+    debug_assert!(!kernels.is_empty() && kernels.len() == outs.len());
+    let m = kernels[0].len();
+    for kernel in kernels {
+        debug_assert_eq!(kernel.len(), m);
+    }
+    let radius = (m - 1) / 2;
+    for out in outs.iter_mut() {
+        out.resize(rows * cols, T::ZERO);
+    }
+    if axis == 0 {
+        for r in 0..rows {
+            for (out, kernel) in outs.iter_mut().zip(kernels) {
+                let out_row = &mut out[r * cols..(r + 1) * cols];
+                let source = (r as isize + (m - 1) as isize - radius as isize)
+                    .clamp(0, rows as isize - 1) as usize;
+                let src = &data[source * cols..source * cols + cols];
+                for (o, s) in out_row.iter_mut().zip(src) {
+                    *o = kernel[0] * *s;
+                }
+            }
+            for k in 1..m {
+                let source = (r as isize + (m - 1 - k) as isize - radius as isize)
+                    .clamp(0, rows as isize - 1) as usize;
+                let src = &data[source * cols..source * cols + cols];
+                for (out, kernel) in outs.iter_mut().zip(kernels) {
+                    let weight = kernel[k];
+                    let out_row = &mut out[r * cols..(r + 1) * cols];
+                    for (o, s) in out_row.iter_mut().zip(src) {
+                        *o += weight * *s;
+                    }
+                }
+            }
+        }
+    } else if cols > 2 * radius {
+        for r in 0..rows {
+            let row = &data[r * cols..(r + 1) * cols];
+            for (out, kernel) in outs.iter_mut().zip(kernels) {
+                let out_row = &mut out[r * cols..(r + 1) * cols];
+                let shift = (m - 1) as isize - radius as isize;
+                let weight = kernel[0];
+                for c in radius..cols - radius {
+                    out_row[c] = weight * row[(c as isize + shift) as usize];
+                }
+            }
+            for k in 1..m {
+                let shift = (m - 1 - k) as isize - radius as isize;
+                for (out, kernel) in outs.iter_mut().zip(kernels) {
+                    let weight = kernel[k];
+                    let out_row = &mut out[r * cols..(r + 1) * cols];
+                    for c in radius..cols - radius {
+                        out_row[c] += weight * row[(c as isize + shift) as usize];
+                    }
+                }
+            }
+            for (out, kernel) in outs.iter_mut().zip(kernels) {
+                let out_row = &mut out[r * cols..(r + 1) * cols];
+                for c in 0..cols {
+                    if c >= radius && c < cols - radius {
+                        continue;
+                    }
+                    let mut sum = T::ZERO;
+                    for k in 0..m {
+                        let source = (c as isize + (m - 1 - k) as isize - radius as isize)
+                            .clamp(0, cols as isize - 1) as usize;
+                        sum += kernel[k] * row[source];
+                    }
+                    out_row[c] = sum;
+                }
+            }
+        }
+    } else {
+        for r in 0..rows {
+            for c in 0..cols {
+                for (out, kernel) in outs.iter_mut().zip(kernels) {
+                    let mut sum = T::ZERO;
+                    for k in 0..m {
+                        let source = (c as isize + (m - 1 - k) as isize - radius as isize)
+                            .clamp(0, cols as isize - 1) as usize;
+                        sum += kernel[k] * data[r * cols + source];
+                    }
+                    out[r * cols + c] = sum;
+                }
+            }
+        }
+    }
+}
+
 /// Separable derivative of the Gaussian-smoothed image; `row_kernel` runs
 /// down axis 0, `col_kernel` across axis 1. Allocating wrapper - the hot
 /// callers use [`smooth_deriv_into`] with the scratch arena.
@@ -355,15 +483,19 @@ fn smooth_deriv_into<T: Scalar>(
     convolve_axis(tmp, rows, cols, col_kernel, 1, out);
 }
 
-/// The per-frame working sets of [`ridge_points`] - eleven 1.2M-element
-/// buffers at 1280x960 - kept between calls in a thread-local arena.
-/// A live view calls this once per delivered frame; reallocating and
-/// page-faulting ten fresh 9.6 MB buffers every frame was costing more
-/// than the arithmetic. Nothing in the tracer calls [`ridge_points`]
-/// reentrantly, so the single borrow per call is enough.
+/// The per-frame working sets of [`ridge_points`] - the current-scale
+/// eigen maps plus the running best-of-ladder sets, a dozen-plus
+/// 1.2M-element buffers at 1280x960 - kept between calls in a
+/// thread-local arena. A live view calls this once per delivered frame;
+/// reallocating and page-faulting ten fresh 9.6 MB buffers every frame
+/// was costing more than the arithmetic. Nothing in the tracer calls
+/// [`ridge_points`] reentrantly, so the single borrow per call is enough.
 #[derive(Default)]
 struct TracerScratch {
     src: Vec<f32>,
+    rg: Vec<f32>,
+    rg1: Vec<f32>,
+    rg2: Vec<f32>,
     lxx: Vec<f32>,
     lyy: Vec<f32>,
     lxy: Vec<f32>,
@@ -375,6 +507,11 @@ struct TracerScratch {
     ny: Vec<f32>,
     offset: Vec<f32>,
     keep: Vec<bool>,
+    cur: Vec<bool>,
+    best: Vec<f32>,
+    best_offset: Vec<f32>,
+    best_nx: Vec<f32>,
+    best_ny: Vec<f32>,
 }
 
 thread_local! {
@@ -383,26 +520,33 @@ thread_local! {
 }
 
 /// Sub-pixel centers of bright ridges, with their local direction: the
-/// dominant eigenvalue of the Gaussian-Hessian tells how sharply intensity
-/// falls across the line, its eigenvector gives the normal, and the Newton
-/// step along that normal locates the center. Identical conventions to
-/// `pika_scene.ridge_points`, including the refusal of steps past
-/// `max_offset` and the thinning along the normal.
+/// dominant eigenvalue of the Gaussian-Hessian tells how sharply
+/// intensity falls across the line, its eigenvector gives the normal,
+/// and the Newton step along that normal locates the center. The Hessian
+/// is evaluated at every ladder sigma and each pixel keeps the scale
+/// answering strongest on scale-normalized strength (sigma^2 x
+/// eigenvalue); `min_strength` is the curvature floor stated at `sigma`
+/// (the reference), `amp_floor` a separate light-level floor on the raw
+/// pixel. Reported strengths are converted back to reference-sigma
+/// units. Identical conventions to `pika_scene.ridge_points`, including
+/// the refusal of steps past `max_offset` (scaled by the winning sigma)
+/// and the thinning along the normal.
+#[allow(clippy::too_many_arguments)]
 pub fn ridge_points(
     image: &Gray,
     min_strength: f64,
     sigma: f64,
     max_offset: f64,
     suppress_radius: usize,
+    amp_floor: Option<f64>,
+    ladder: &[f64],
 ) -> Vec<RidgePoint> {
     let (rows, cols) = (image.rows, image.cols);
     if rows < 3 || cols < 3 {
         return Vec::new();
     }
-    let (g, g1, g2) = gaussian_derivatives(sigma);
-    let g: Vec<f32> = g.iter().map(|v| *v as f32).collect();
-    let g1: Vec<f32> = g1.iter().map(|v| *v as f32).collect();
-    let g2: Vec<f32> = g2.iter().map(|v| *v as f32).collect();
+    let floor_norm = min_strength * sigma * sigma;
+    let amp = amp_floor.unwrap_or(f64::NEG_INFINITY) as f32;
     SCRATCH.with(|cell| {
         let sc = &mut *cell.borrow_mut();
         let n = rows * cols;
@@ -410,51 +554,102 @@ pub fn ridge_points(
         for (to, from) in sc.src.iter_mut().zip(image.values.iter()) {
             *to = *from as f32;
         }
-        smooth_deriv_into(&sc.src, rows, cols, &g, &g2, &mut sc.tmp, &mut sc.lxx);
-        smooth_deriv_into(&sc.src, rows, cols, &g2, &g, &mut sc.tmp, &mut sc.lyy);
-        smooth_deriv_into(&sc.src, rows, cols, &g1, &g1, &mut sc.tmp, &mut sc.lxy);
-        smooth_deriv_into(&sc.src, rows, cols, &g, &g1, &mut sc.tmp, &mut sc.lx);
-        smooth_deriv_into(&sc.src, rows, cols, &g1, &g, &mut sc.tmp, &mut sc.ly);
-
         sc.strength.resize(n, 0.0);
         sc.nx.resize(n, 0.0);
         sc.ny.resize(n, 0.0);
         sc.offset.resize(n, 0.0);
         sc.keep.resize(n, false);
-        let TracerScratch {
-            src: _, lxx, lyy, lxy, lx, ly, tmp: _, strength, nx, ny, offset, keep,
-        } = sc;
-        eigen_and_flags(
-            n,
-            min_strength as f32,
-            max_offset as f32,
-            lxx,
-            lyy,
-            lxy,
-            lx,
-            ly,
-            strength,
-            nx,
-            ny,
-            offset,
-            keep,
-        );
-        suppress(rows, cols, suppress_radius, keep, nx, ny, strength);
+        sc.cur.resize(n, false);
+        sc.best.resize(n, f32::NEG_INFINITY);
+        // resize only fills *new* elements; the arena persists between
+        // frames, and the ladder merge compares against `best`, so it
+        // has to be re-poisoned every call.
+        sc.best.iter_mut().for_each(|v| *v = f32::NEG_INFINITY);
+        sc.best_offset.resize(n, 0.0);
+        sc.best_nx.resize(n, 0.0);
+        sc.best_ny.resize(n, 0.0);
+        for &scale in ladder {
+            let (g, g1, g2) = gaussian_derivatives(scale);
+            let g: Vec<f32> = g.iter().map(|v| *v as f32).collect();
+            let g1: Vec<f32> = g1.iter().map(|v| *v as f32).collect();
+            let g2: Vec<f32> = g2.iter().map(|v| *v as f32).collect();
+            // Five derivative maps from three sweeps: the row pass
+            // computes g, g1 and g2 of the source in one sweep; the
+            // column pass finishes lxx/lx off rg, lxy/ly off rg1 and
+            // lyy off rg2. Per output the taps run in the same order
+            // as the plain smooth_deriv path, so the maps are
+            // bit-identical to it.
+            convolve_axis_multi(&sc.src, rows, cols, &[&g, &g1, &g2], 0,
+                                &mut [&mut sc.rg, &mut sc.rg1, &mut sc.rg2]);
+            convolve_axis_multi(&sc.rg, rows, cols, &[&g2, &g1], 1,
+                                &mut [&mut sc.lxx, &mut sc.lx]);
+            convolve_axis_multi(&sc.rg1, rows, cols, &[&g1, &g], 1,
+                                &mut [&mut sc.lxy, &mut sc.ly]);
+            convolve_axis_multi(&sc.rg2, rows, cols, &[&g], 1,
+                                &mut [&mut sc.lyy]);
+            let TracerScratch {
+                src, rg: _, rg1: _, rg2: _, lxx, lyy, lxy, lx, ly, tmp: _,
+                strength, nx, ny, offset, keep, cur, best, best_offset, best_nx,
+                best_ny,
+            } = sc;
+            eigen_and_flags(
+                n,
+                floor_norm as f32,
+                (max_offset * scale / sigma) as f32,
+                (scale * scale) as f32,
+                amp,
+                src,
+                lxx,
+                lyy,
+                lxy,
+                lx,
+                ly,
+                strength,
+                nx,
+                ny,
+                offset,
+                cur,
+            );
+            // The ladder runs small sigma first and the merge is a strict
+            // >, so a tie keeps the narrower scale - as in the Python.
+            for i in 0..n {
+                if cur[i] && strength[i] > best[i] {
+                    best[i] = strength[i];
+                    best_offset[i] = offset[i];
+                    best_nx[i] = nx[i];
+                    best_ny[i] = ny[i];
+                    keep[i] = true;
+                }
+            }
+        }
+        // A pixel that failed every rung keeps best = -inf (the arena
+        // initializer) and must not keep a stale true from a previous
+        // frame at a smaller resize.
+        for i in 0..n {
+            sc.keep[i] = sc.best[i].is_finite();
+        }
+        // Thinning runs on the best-of-ladder strengths (normalized
+        // units, -inf where nothing won) along the winning scale's
+        // normal - which is what lets points that won at different
+        // scales still thin correctly across one wide line.
+        suppress(rows, cols, suppress_radius, &mut sc.keep, &sc.best_nx,
+                 &sc.best_ny, &sc.best);
 
         let mut points = Vec::new();
         for r in 0..rows {
             for c in 0..cols {
                 let i = r * cols + c;
-                if !keep[i] {
+                if !sc.keep[i] {
                     continue;
                 }
-                let shift = offset[i];
+                let shift = sc.best_offset[i];
                 points.push(RidgePoint {
-                    row: (r as f32 + shift * ny[i]) as f64,
-                    col: (c as f32 + shift * nx[i]) as f64,
-                    strength: strength[i] as f64,
-                    tx: -(ny[i] as f64),
-                    ty: nx[i] as f64,
+                    row: (r as f32 + shift * sc.best_ny[i]) as f64,
+                    col: (c as f32 + shift * sc.best_nx[i]) as f64,
+                    // converted back to reference-sigma units
+                    strength: (sc.best[i] / (sigma * sigma) as f32) as f64,
+                    tx: -(sc.best_ny[i] as f64),
+                    ty: sc.best_nx[i] as f64,
                 });
             }
         }
@@ -462,14 +657,19 @@ pub fn ridge_points(
     })
 }
 
-/// Per-pixel Gaussian-Hessian eigen decomposition, Newton offsets and the
-/// keep flags. A plain function over slices on purpose: references carry
-/// noalias to LLVM, which the fused loop needs to vectorize; reads back
-/// through the arena struct's fields do not, and cost ~4 ms/frame.
+/// Per-pixel Gaussian-Hessian eigen decomposition, Newton offsets and
+/// the per-scale keep flags. A plain function over slices on purpose:
+/// references carry noalias to LLVM, which the fused loop needs to
+/// vectorize; reads back through the arena struct's fields do not, and
+/// cost ~4 ms/frame.
+#[allow(clippy::too_many_arguments)]
 fn eigen_and_flags<T: Scalar>(
     n: usize,
-    min_strength: T,
-    max_offset: T,
+    floor_norm: T,
+    offset_bound: T,
+    scale_sq: T,
+    amp_floor: T,
+    src: &[T],
     lxx: &[T],
     lyy: &[T],
     lxy: &[T],
@@ -507,10 +707,12 @@ fn eigen_and_flags<T: Scalar>(
         // Newton step to the ridge center along the normal.
         let directional = nx[i] * lx[i] + ny[i] * ly[i];
         offset[i] = -directional / dominant;
-        strength[i] = -dominant;
-        keep[i] = dominant <= -min_strength
+        // Scale-normalized strength: comparable across the ladder.
+        strength[i] = -dominant * scale_sq;
+        keep[i] = strength[i] >= floor_norm
             && offset[i].is_finite()
-            && offset[i].abs() <= max_offset;
+            && offset[i].abs() <= offset_bound
+            && src[i] >= amp_floor;
     }
 }
 
@@ -747,7 +949,7 @@ pub fn follow_curves(
     seed_strength: f64,
 ) -> Vec<Vec<RidgePoint>> {
     let mut seeds = seeds.unwrap_or_else(|| {
-        ridge_points(work, RIDGE_MIN_STRENGTH.max(min_signal), sigma, RIDGE_MAX_OFFSET, RIDGE_SUPPRESS_RADIUS)
+        ridge_points(work, RIDGE_MIN_STRENGTH, sigma, RIDGE_MAX_OFFSET, RIDGE_SUPPRESS_RADIUS, Some(min_signal), &RIDGE_SIGMA_LADDER)
     });
     seeds.retain(|seed| seed.strength >= seed_strength);
     // Stable descending sort by strength: ties keep the detector's order,
@@ -947,8 +1149,8 @@ pub fn trace_curves(
         values.transposed()
     };
     let extent = work.rows;
-    let floor = RIDGE_MIN_STRENGTH.max(min_signal);
-    let points = ridge_points(&work, floor, RIDGE_SIGMA, RIDGE_MAX_OFFSET, RIDGE_SUPPRESS_RADIUS);
+    let floor = RIDGE_MIN_STRENGTH;
+    let points = ridge_points(&work, floor, RIDGE_SIGMA, RIDGE_MAX_OFFSET, RIDGE_SUPPRESS_RADIUS, Some(min_signal), &RIDGE_SIGMA_LADDER);
     let curves = follow_curves(
         &work,
         min_signal,
@@ -1064,6 +1266,8 @@ mod tests {
                 RIDGE_SIGMA,
                 RIDGE_MAX_OFFSET,
                 RIDGE_SUPPRESS_RADIUS,
+                None,
+                &RIDGE_SIGMA_LADDER,
             );
             assert!(points.len() > 40, "slope {slope}: {} points", points.len());
             let error: f64 =
@@ -1214,10 +1418,10 @@ mod tests {
             let ly = smooth_deriv(&work.values, work.rows, work.cols, &g1, &g);
             let convolve_time = started.elapsed().as_secs_f64();
             let _ = (&lxx, &lyy, &lxy, &lx, &ly);
-            let floor = RIDGE_MIN_STRENGTH.max(1.0);
+            let floor = RIDGE_MIN_STRENGTH;
             let started = Instant::now();
             let points =
-                ridge_points(&work, floor, RIDGE_SIGMA, RIDGE_MAX_OFFSET, RIDGE_SUPPRESS_RADIUS);
+                ridge_points(&work, floor, RIDGE_SIGMA, RIDGE_MAX_OFFSET, RIDGE_SUPPRESS_RADIUS, Some(1.0), &RIDGE_SIGMA_LADDER);
             let ridge_time = started.elapsed().as_secs_f64();
             let ridge_count = points.len();
             let started = Instant::now();

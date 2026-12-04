@@ -856,6 +856,19 @@ a stated policy - is a software decision, not a bench measurement:
 steps 8-11 in `plan.md`, with the literature each part leans on named
 there.
 
+**Replay, 2026-12-05 (same capture, no new bench time).** Re-running
+`--analyze` after step 8 (scale-space ridge, `progress.md` 2026-12-05)
+changes the kill chain but not the verdict. The curves tracer now
+returns 9 tracks, two of them ball arcs (315 and 331 px, rows 518-824,
+width 5 px, peaks 43 levels) - the arcs survive detection. The
+reconstruction still refuses, for a different reason: the identity
+ranker numbers the arcs and the two newly-recovered right-side wall
+lines into the calibration's line list at the wall's single claimed
+distance, and `pika_depth` correctly refuses line identities it has no
+fit for. That refusal is step 10's job (per-track identity at each
+track's own depth); the detector blocker that closed this experiment
+is open no longer. Band mode's numbers are unchanged.
+
 ---
 
 ## Order to run these in

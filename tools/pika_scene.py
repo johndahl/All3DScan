@@ -282,15 +282,33 @@ TRACE_AMBIGUOUS_RATIO = 0.6
 # normal crosses zero. This is Steger's curvilinear ridge, built here from
 # numpy convolutions because the toolchain has numpy and nothing else.
 RIDGE_SIGMA = 1.4
-# The dominant Hessian eigenvalue a pixel must reach, in levels, to be a ridge.
-# A line one to two pixels wide after the RIDGE_SIGMA smoothing gives a second
-# derivative of a few levels; the noise floor of a difference buffer is ~0.03
-# levels, so this sits far above noise and below a real line. It is a floor
-# scaled by the scene's own threshold at the call site, not an absolute.
+# The sigma ladder the ridge detector evaluates, smallest first. One sigma
+# cannot answer for a whole scene: a wall line one or two pixels wide answers
+# at 1.4, but a line wrapped over a ball measures 4-7 px wide in the raw
+# difference frames (measured on captures/step5-ball: runs of 4-7 px against
+# the wall's 2-3), and its curvature at 1.4 is then weak no matter how strong
+# the light is. At each pixel the detector keeps whichever ladder scale
+# answers strongest, judged on scale-normalized strength (sigma^2 x the
+# dominant Hessian eigenvalue - Lindeberg's normalization, which makes the
+# response of a profile comparable whichever scale matched it). A ladder
+# fixed to the scene's own threshold was the measured kill: the ball arcs'
+# Hessian peaks at 4.85 against a floor of 5.03 (progress.md 2026-12-04,
+# BENCH-07), while their light reaches 20+ levels.
+RIDGE_SIGMA_LADDER = (1.4, 2.0, 2.8)
+# The scale-normalized curvature a pixel must reach to be a ridge, stated at
+# RIDGE_SIGMA (the ladder normalizes to it, so a pixel passing at 1.4 under
+# the old detector passes identically now; anything new arrives from a wider
+# scale). This is a SHAPE floor only: the light level is a separate gate
+# (`amp_floor` at ridge_points, `min_signal` at the follower), because
+# curvature and amplitude are different measurements in different units and
+# the old practice of scaling this one by the scene's light threshold conflated
+# them and starved every blurrier ridge in the frame.
 RIDGE_MIN_STRENGTH = 1.0
-# How far the Newton step may move a ridge point off its pixel. More than one
-# pixel means the quadratic model does not hold here - a corner, a crossing, a
-# saturated top - and the point is refused rather than trusted.
+# How far the Newton step may move a ridge point off its pixel, at RIDGE_SIGMA;
+# the bound scales with the winning sigma, since a profile smoothed to sigma is
+# a degree wider than one smoothed to the reference. More than that means the
+# quadratic model does not hold here - a corner, a crossing, a saturated top -
+# and the point is refused rather than trusted.
 RIDGE_MAX_OFFSET = 1.0
 # A ridge point survives only if it is the strongest along its own normal within
 # this radius, which is what keeps one line from producing a stack of parallel
@@ -322,15 +340,21 @@ FOLLOW_STEP = 2.0
 FOLLOW_SEARCH = 4
 # Consecutive steps with no ridge found before the line is given up as ended.
 FOLLOW_MAX_GAP = 3
-# A seed must be at least this strong to start a follow, so speckle flecks do not
-# each spawn a wandering curve. 4.0 is set from the bench, not guessed: at 6.0 the
-# follow drops two of the seven lines on the dimmest sweep distance (300 mm, where
-# their pattern peaks are 42-50 but their ridge strength sits just under 6), while
-# the repeat of the same placement keeps all seven - an inconsistency that trips the
-# identity guard and refuses the depth calibration. 4.0 recovers all seven on every
-# m4 repeat and adds nothing spurious on the curved capture, which still traces
-# seven at the same positions.
-FOLLOW_SEED_STRENGTH = 4.0
+# A seed must be at least this strong to start a follow, so speckle flecks do
+# not each spawn a wandering curve. Stated in ridge strength at RIDGE_SIGMA
+# (the detector reports scale-normalized strength converted back to those
+# units, so the floor means the same thing whatever scale won). Bench-set, and
+# re-measured on 2026-12-05 when the detector became scale-space: at 4.0 the
+# m4-200mm wall traces its 7 lines and the ball capture's arcs - whose seeds
+# win at sigma 2.0-2.8 with normalized strengths around 2.5 (median 2.54 over
+# the 2,174 seeds in the ball region) - never start a follow at all. At 2.5:
+# m4-200mm traces the SAME 7 curves to the px, m4-300mm gains three real
+# full-height wall lines (columns 301-335, 394-425, 485-519; it traced 3 of
+# the 6 visible there before), and the ball capture gains six curves in the
+# ball region including a 169 px arc. The follower itself is gated on light
+# (`min_signal`), so a weak seed that cannot keep finding lit ridge still
+# dies within a few steps.
+FOLLOW_SEED_STRENGTH = 2.5
 
 
 
@@ -1186,13 +1210,15 @@ def _smooth_deriv(image, row_kernel, col_kernel):
 
 def ridge_points(values, min_strength=RIDGE_MIN_STRENGTH, sigma=RIDGE_SIGMA,
                  max_offset=RIDGE_MAX_OFFSET,
-                 suppress_radius=RIDGE_SUPPRESS_RADIUS):
+                 suppress_radius=RIDGE_SUPPRESS_RADIUS,
+                 amp_floor=None, ladder=None):
     """Sub-pixel centers of bright ridges, with their local direction.
 
     Returns a list of {'row', 'col', 'strength', 'tx', 'ty'} dicts, one per ridge
     point, where (row, col) is the sub-pixel center of the line, `strength` is
-    how sharply intensity falls across it (the magnitude of the dominant Hessian
-    eigenvalue, in levels), and (tx, ty) is the unit tangent along the line.
+    how sharply intensity falls across it (reported in ridge-strength units at
+    RIDGE_SIGMA, whatever ladder scale won), and (tx, ty) is the unit tangent
+    along the line.
 
     This is the question the band tracer cannot ask: it does not assume the line
     runs top to bottom, so it finds a line that bends toward horizontal just as
@@ -1201,78 +1227,111 @@ def ridge_points(values, min_strength=RIDGE_MIN_STRENGTH, sigma=RIDGE_SIGMA,
     direction intensity falls fastest (the line's normal), and the eigenvalue is
     how fast - a bright line is where that eigenvalue is strongly negative. The
     center is the Newton step along the normal to where the first derivative
-    crosses zero, kept only where that step is under `max_offset` pixels (a
-    larger step means the quadratic model has broken down: a corner, a crossing,
-    a clipped top). Points are thinned to one across the line's width by keeping
-    only the strongest along its own normal.
+    crosses zero, kept only where that step is under `max_offset` pixels scaled
+    by the winning sigma (a larger step means the quadratic model has broken
+    down: a corner, a crossing, a clipped top). Points are thinned to one across
+    the line's width by keeping only the strongest along its own normal.
 
-    `min_strength` is a floor in levels; the caller scales it to the scene the
-    same way the rest of the tool scales to `min_signal`.
+    The Hessian is evaluated at every `ladder` sigma (default: RIDGE_SIGMA and
+    the two wider rungs) and each pixel keeps the scale that answers strongest,
+    compared as sigma^2 x |eigenvalue| so wider and narrower profiles are judged
+    on equal terms. `min_strength` is the curvature floor, stated at
+    RIDGE_SIGMA - it is a SHAPE gate. `amp_floor` is a separate LIGHT gate: the
+    pattern level at the pixel must reach it, the same currency as `min_signal`
+    elsewhere in the tool. The old single-sigma detector used one number for
+    both, which starved blurrier ridges (the measured ball-arc kill, see
+    RIDGE_SIGMA_LADDER); the split was set on captures/step5-ball and pinned
+    against the m4 wall repeats the same day.
     """
     image = np.asarray(values, dtype=float)
     if image.ndim != 2 or min(image.shape) < 3:
         return []
-    g, g1, g2 = _gaussian_derivatives(sigma)
-    lxx = _smooth_deriv(image, g, g2)
-    lyy = _smooth_deriv(image, g2, g)
-    lxy = _smooth_deriv(image, g1, g1)
-    lx = _smooth_deriv(image, g, g1)
-    ly = _smooth_deriv(image, g1, g)
+    if ladder is None:
+        ladder = RIDGE_SIGMA_LADDER
+    floor_norm = float(min_strength) * float(sigma) ** 2
+    rows_n, cols_n = image.shape
+    best_norm = np.full(image.shape, -np.inf)
+    best_offset = np.zeros(image.shape)
+    best_nx = np.zeros(image.shape)
+    best_ny = np.zeros(image.shape)
+    best_sigma = np.zeros(image.shape)
+    for scale in ladder:
+        g, g1, g2 = _gaussian_derivatives(scale)
+        lxx = _smooth_deriv(image, g, g2)
+        lyy = _smooth_deriv(image, g2, g)
+        lxy = _smooth_deriv(image, g1, g1)
+        lx = _smooth_deriv(image, g, g1)
+        ly = _smooth_deriv(image, g1, g)
 
-    trace = lxx + lyy
-    det = lxx * lyy - lxy * lxy
-    disc = np.sqrt(np.maximum(trace * trace - 4.0 * det, 0.0))
-    lam_hi = 0.5 * (trace + disc)
-    lam_lo = 0.5 * (trace - disc)
-    take_hi = np.abs(lam_hi) >= np.abs(lam_lo)
-    dominant = np.where(take_hi, lam_hi, lam_lo)
+        trace = lxx + lyy
+        det = lxx * lyy - lxy * lxy
+        disc = np.sqrt(np.maximum(trace * trace - 4.0 * det, 0.0))
+        lam_hi = 0.5 * (trace + disc)
+        lam_lo = 0.5 * (trace - disc)
+        take_hi = np.abs(lam_hi) >= np.abs(lam_lo)
+        dominant = np.where(take_hi, lam_hi, lam_lo)
 
-    # Eigenvector of the dominant eigenvalue, from whichever of the two rows of
-    # (H - lam*I) has the larger norm, so a near-degenerate Hessian does not
-    # divide a zero vector by itself.
-    a_x, a_y = lxy, dominant - lxx
-    b_x, b_y = dominant - lyy, lxy
-    a_norm = np.hypot(a_x, a_y)
-    b_norm = np.hypot(b_x, b_y)
-    use_a = a_norm >= b_norm
-    norm_x = np.where(use_a, a_x, b_x)
-    norm_y = np.where(use_a, a_y, b_y)
-    norm = np.maximum(np.where(use_a, a_norm, b_norm), 1e-9)
-    nx = norm_x / norm
-    ny = norm_y / norm
+        # Eigenvector of the dominant eigenvalue, from whichever of the two rows
+        # of (H - lam*I) has the larger norm, so a near-degenerate Hessian does
+        # not divide a zero vector by itself.
+        a_x, a_y = lxy, dominant - lxx
+        b_x, b_y = dominant - lyy, lxy
+        a_norm = np.hypot(a_x, a_y)
+        b_norm = np.hypot(b_x, b_y)
+        use_a = a_norm >= b_norm
+        norm_x = np.where(use_a, a_x, b_x)
+        norm_y = np.where(use_a, a_y, b_y)
+        norm = np.maximum(np.where(use_a, a_norm, b_norm), 1e-9)
+        nx = norm_x / norm
+        ny = norm_y / norm
 
-    # Newton step to the ridge center along the normal: the first derivative
-    # along the normal divided by the second (which is the eigenvalue itself).
-    directional = nx * lx + ny * ly
-    with np.errstate(divide='ignore', invalid='ignore'):
-        offset = -directional / dominant
-    strength = -dominant  # positive where intensity peaks across the direction
+        # Newton step to the ridge center along the normal: the first
+        # derivative along the normal divided by the second (the eigenvalue).
+        directional = nx * lx + ny * ly
+        with np.errstate(divide='ignore', invalid='ignore'):
+            offset = -directional / dominant
+        # Scale-normalized strength: comparable across the ladder.
+        strength = -dominant * scale * scale
+        keep = ((strength >= floor_norm)
+                & np.isfinite(offset)
+                & (np.abs(offset) <= float(max_offset) * scale / float(sigma)))
+        if amp_floor is not None:
+            keep &= image >= float(amp_floor)
+        better = keep & (strength > best_norm)
+        best_offset[better] = offset[better]
+        best_nx[better] = nx[better]
+        best_ny[better] = ny[better]
+        best_sigma[better] = scale
+        best_norm = np.maximum(best_norm, np.where(keep, strength, -np.inf))
 
-    rows, cols = np.mgrid[0:image.shape[0], 0:image.shape[1]]
-    keep = ((dominant <= -float(min_strength))
-            & np.isfinite(offset) & (np.abs(offset) <= float(max_offset)))
+    rows, cols = np.mgrid[0:rows_n, 0:cols_n]
+    keep = np.isfinite(best_norm)
 
     # Non-maximum suppression along the normal: a point is kept only if it is at
     # least as strong as its neighbours a step, two steps, ... along the normal.
+    # The comparison is in normalized strength, which is why points that won at
+    # different scales still thin correctly across one wide line.
+    strength_full = np.where(np.isfinite(best_norm), best_norm, -np.inf)
     for step in range(1, int(suppress_radius) + 1):
         for sign in (-1, 1):
-            near = np.rint(rows + sign * step * ny).astype(int)
-            ncol = np.rint(cols + sign * step * nx).astype(int)
-            inside = ((near >= 0) & (near < image.shape[0])
-                      & (ncol >= 0) & (ncol < image.shape[1]))
-            neighbour = strength[np.clip(near, 0, image.shape[0] - 1),
-                                np.clip(ncol, 0, image.shape[1] - 1)]
-            keep &= (strength >= neighbour) | (~inside)
+            near = np.rint(rows + sign * step * best_ny).astype(int)
+            ncol = np.rint(cols + sign * step * best_nx).astype(int)
+            inside = ((near >= 0) & (near < rows_n)
+                      & (ncol >= 0) & (ncol < cols_n))
+            neighbour = strength_full[np.clip(near, 0, rows_n - 1),
+                                      np.clip(ncol, 0, cols_n - 1)]
+            keep &= (strength_full >= neighbour) | (~inside)
 
     points = []
     for row, col in zip(*np.nonzero(keep)):
-        shift = float(offset[row, col])
+        shift = float(best_offset[row, col])
         points.append({
-            'row': float(row) + shift * float(ny[row, col]),
-            'col': float(col) + shift * float(nx[row, col]),
-            'strength': float(strength[row, col]),
-            'tx': float(-ny[row, col]),
-            'ty': float(nx[row, col]),
+            'row': float(row) + shift * float(best_ny[row, col]),
+            'col': float(col) + shift * float(best_nx[row, col]),
+            # reported back in RIDGE_SIGMA levels, whatever scale won
+            'strength': float(best_norm[row, col]) / float(sigma) ** 2,
+            'tx': float(-best_ny[row, col]),
+            'ty': float(best_nx[row, col]),
         })
     return points
 
@@ -1445,9 +1504,8 @@ def follow_curves(work, min_signal=DEFAULT_MIN_SIGNAL, sigma=RIDGE_SIGMA,
     trick the band tracer uses between its bands.
     """
     if seeds is None:
-        seeds = ridge_points(work, min_strength=max(RIDGE_MIN_STRENGTH,
-                                                   float(min_signal)),
-                             sigma=sigma)
+        seeds = ridge_points(work, min_strength=RIDGE_MIN_STRENGTH,
+                             amp_floor=float(min_signal), sigma=sigma)
     seeds = [seed for seed in seeds if seed['strength'] >= seed_strength]
     seeds.sort(key=lambda seed: -seed['strength'])
     curves = []
@@ -1608,8 +1666,9 @@ def trace_curves(values, min_signal=DEFAULT_MIN_SIGNAL, axis=None,
     work = values if axis == 'vertical' else values.T
     extent = work.shape[0]
     floor = (min_strength if min_strength is not None
-             else max(RIDGE_MIN_STRENGTH, float(min_signal)))
-    points = ridge_points(work, min_strength=floor, sigma=sigma)
+             else RIDGE_MIN_STRENGTH)
+    points = ridge_points(work, min_strength=floor, sigma=sigma,
+                          amp_floor=float(min_signal))
     curves = follow_curves(work, min_signal=min_signal, sigma=sigma,
                            seeds=points, step=follow_step,
                            search=follow_search, max_gap=follow_gap,

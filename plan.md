@@ -23,7 +23,7 @@ built yet.
 | 8 App workflow | not started (the window previews one recorded capture; that is all) |
 | 9 Fusion, meshing, saving, export | not started |
 | 10 Qualification, then `2bc5:0c0b` into `DRIVABLE` | not started |
-| 11 GPU compute for the Pika pipeline (Vulkan-first) | 11a, 11b done; 11c closed as a measured null (real Pika `Fusion::add` is 1.2–3.1 ms, downsample 0.13 ms — the 320 ms figure was a mock artifact, see `progress.md` 2026-12-04); tracer CPU work landed (arena + f32, 51→33 ms/frame); 11d (ridge on GPU) must beat 24 ms and prove the win is worth having |
+| 11 GPU compute for the Pika pipeline (Vulkan-first) | 11a, 11b done; 11c closed as a measured null (real Pika `Fusion::add` is 1.2–3.1 ms, downsample 0.13 ms — the 320 ms figure was a mock artifact, see `progress.md` 2026-12-04); tracer CPU work landed (arena + f32, 51→33 ms/frame); 11d (ridge on GPU) re-scoped by step 8: the ridge stage is now the 80 ms scale-space ladder, not the 24 ms single-sigma detector (`progress.md` 2026-12-05) |
 
 ## Key finding (settled, keep for context)
 
@@ -233,7 +233,23 @@ is the first work item of the step.
    cross-validation) stays Python: it is bench harness, and its JSON is
    a pipeline *input*, not a pipeline stage.
 8. **Step 5 prereq A — ridges at every line width (scale-space ridge
-   detection)** — the ball capture killed the arcs at the ridge detector,
+   detection)** — **DONE 2026-12-05** (Python + Rust mirror + parity;
+   numbers in `progress.md` same date). Implemented as planned: sigma
+   ladder (1.4/2.0/2.8), per-pixel best on sigma^2 * lambda, and the
+   amplitude question (`amp_floor`, light units) separated from the
+   curvature question (`RIDGE_MIN_STRENGTH` 1.0, shape units);
+   `FOLLOW_SEED_STRENGTH` 4.0 → 2.5. Gate outcomes: ball fixture went
+   from 0 to 9 curve chains, of which two are 315/331 px ball arcs —
+   detection is no longer the blocker, the refusal now is the identity
+   ranker (step 10). m4 wall: same 7 identities, coverage doubled,
+   plane rms within ±0.24 mm. BENCH-03: lines mode unchanged; curves
+   mode recovers the 6th/7th fan lines previously pruned at column
+   ~706, arriving split at occlusions (step 9's breakpoint gap, now
+   visible as data). Cost, stated: ridge 24 → 80 ms, trace total
+   33 → 88 ms in Rust; a fused multi-kernel conv pass
+   (`convolve_axis_multi`) bought back ~9 ms; down-sampling the coarse
+   rungs is the CPU-side follow-up. The original text follows.
+   — the ball capture killed the arcs at the ridge detector,
    measured 2026-12-04: the arcs' Hessian strength maxes at 4.85 and the
    seed floor is `max(RIDGE_MIN_STRENGTH, min_signal)` = 5.03. The floor
    is dimensionally wrong - it compares a curvature (levels/px^2) to a

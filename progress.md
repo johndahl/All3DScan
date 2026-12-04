@@ -4825,3 +4825,68 @@ Unresolved: per-camera intrinsics consumed by reconstruction (item 5
 honest-distance walk (item 6); why tag-content coupling loosens at
 long range; whether it affects the live view there (GUI mislabeling
 at 400 mm not checked live); the reference face datum (item 6).
+
+## 2026-12-05 — Step 8 lands: scale-space ridge detection (Python + Rust)
+
+**What changed.** `ridge_points` (`tools/pika_scene.py`, mirrored in
+`engine_rust/src/pika_tracer.rs`) now runs the Hessian over a sigma
+ladder `(1.4, 2.0, 2.8)` and keeps, per pixel, the rung that maximises
+the scale-normalised strength sigma^2 * lambda. Two floors, in their
+own units: `amp_floor` (light, same currency as `min_signal`) and
+`RIDGE_MIN_STRENGTH` (curvature/shape only, now 1.0 - it was doing
+double duty as a light gate before, which is what starved the ball
+arcs; see the 2026-12-04 BENCH-07 correction). `FOLLOW_SEED_STRENGTH`
+went 4.0 -> 2.5: the follower is itself gated on light, so a weak seed
+that cannot keep finding a lit ridge dies in a few steps, and the
+lower seed floor only lets real lines start.
+
+**Observed (ball fixture, `captures/step5-ball/`, existing capture,
+re-analysed).** The gate was ">= 4 ridge chains in the ball region,
+currently 0". Result: 9 curve tracks; two of them (ids 0, 2) are ball
+arcs - 315 and 331 px long, rows 518-824, width 5 px, peaks 43
+levels. Wall lines are now followed to the ball silhouette (rows
+~510) instead of being truncated early, and two right-side wall lines
+that the old detector pruned entirely are traced (ids 7, 8, columns
+780-795 and 873-893). Arc seeds: 2,174 in the ball region (was 0).
+**The reconstruction still refuses the ball** - but the refusal moved:
+it is now `line-7, line-8 not in the calibration`, i.e. the identity
+ranker puts the arcs and the recovered lines into the calibration's
+line numbering at the wall's single claimed distance. That is exactly
+step 10 (per-track identity at the track's own depth); the detection
+blocker is closed.
+
+**Observed (m4 wall, replay).** lines mode unchanged. curves mode:
+same 7 matched identities at 200/250/300 mm; reconstructed coverage
+roughly doubles (3206 vs 1626 points at 200 mm - the ladder follows
+lines through their dim ends and edges), plane rms moves
++0.06/+0.24/-0.24 mm at 200/250/300 mm. The added points are at line
+edges where fan-plane and calibration error are largest; nothing that
+was measured before moved.
+
+**Observed (BENCH-03 replay).** lines mode: unchanged, cell B still
+7+1 ghost, all others 7/7. curves mode on the same cells: D/E/F gain
+2-3 tracks each - and the added tracks are the real 6th/7th fan lines
+(columns ~610 and ~700), saturated (peak 238), previously pruned at
+column ~706 (the standing "why does detection stop at 706?" question).
+They arrive split at occlusion gaps (e.g. cell E id 5/6/7: rows 0-366,
+406-642, 663-958 of one line at column ~610) - which is the
+breakpoint-policy gap of step 9, now visible as data rather than
+theory.
+
+**Cost, Rust, m4 frame.** Ridge stage 24 -> 80 ms; whole trace
+33 -> 88 ms. The 3-rung ladder roughly triples the convolutions; a
+fused multi-kernel pass (`convolve_axis_multi`, bit-identical per
+output, shared loads) bought back ~9 ms. CPU-side headroom remains
+(down-sampling the coarse rungs is the standard next trick, and 11d
+has to be re-scoped: the GPU target for the ridge stage is now 80 ms,
+not 24 ms). This is a real cost of the change and is stated, not
+hidden.
+
+**Gates.** Python 434 OK (2 skipped), Rust 189 + parity 3 OK (the
+parity suite initially failed at 0.58 px because the installed
+editable `.so` was from Dec 3 - stale install, not a mirror drift;
+after `maturin develop --release` it passes at the existing
+tolerances), GUI 298 OK (15 skipped).
+
+**Prototype.** `scratchpad/ridge_scale.py` is the A/B harness the
+ladder was designed against (its numbers seeded the constants above).
