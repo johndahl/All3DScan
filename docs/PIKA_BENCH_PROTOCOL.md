@@ -1384,3 +1384,60 @@ line-7+ shaped-scene windows, 23/55 out-of-range live windows, the
 BENCH-07-rerun eighth track, and IR_L's missing holdout. What it
 cannot pay for: aliases of lines the flat wall never shows (gated by
 rule 2), and the lateral scale, which remains unaudited.
+
+### BENCH-10 run log (2026-12-05 night, one operator session)
+
+State: exposure 300 throughout, flat wall, no ball. Distances as
+typed from the tape at each placement; every typed reading equalled
+the requested placement to 0.0 mm, so the BENCH-02 keyed-input
+caveat cannot be excluded from disk - between-capture claims
+(holdout rms, plane rms, repeatability) are immune to it, absolute
+depth claims are not.
+
+Ten captures: flat-{150,200,250,300,350}mm and -r2 repeats, all
+status done. The collect tool's own fit step (pika_scene.py --fit,
+the legacy single-camera fitter) refused on line-count mismatch;
+that refusal is NOT this walk's gate - step 6's per-camera fit is,
+and it ran.
+
+Fit (step 6, as written): `--per-camera --tracer curves
+--min-signal 12 --holdout-mm 250`. Both cameras fitted on
+150/200/300/350 (8 captures x 2 cameras), scored on both 250 mm
+repeats.
+
+| gate | reading | verdict |
+|---|---|---|
+| 1. per-camera holdout <= 10 mm | IR_L 2.30 / 2.59 mm rms; IR_R 2.32 / 2.62 mm | pass |
+| 2. refused_lines empty | both cameras: [] | pass |
+| 3. fitted range spans 150-350 | 150.0-350.0 fitted, 110.0-390.0 answering | pass |
+| 4. >= 3 fit distances + holdout per camera | 4 + both 250 repeats, each camera | pass |
+
+Wall honesty inside the holdout: plane rms 0.52-0.53 mm, tilt under
+1 deg, per-line median error -1.9 to -2.9 mm (depths read ~2-3 mm
+SHORT of tape at 250 mm on both cameras and both repeats - a
+consistent bias, recorded, inside the gate).
+
+Line counts: each camera's fit names 7 lines. Line 7 was NEVER
+traced by a flat wall at 150-350 mm with the pinned threshold - the
+outer-set ridges (20-46 levels) are the other camera's grid and do
+not join either fit's own grid. That was the walk's open question,
+and the answer is: the flat wall names seven per camera, full stop.
+
+Named demo on the old (keyed-distance, no-tape) ball capture, NOT a
+metrology verdict: `captures/bench07-rerun` through the artifact:
+traced 8, matched 8 by position, status reconstructed, 311 points
+at 260-297 mm, 269 wall samples honestly rejected at ~427 mm
+(beyond the 390 mm answering ceiling), zero problems. The refusal
+that motivated the walk is gone; the line-7 blocker resolved not by
+naming line 7 but by the multi-surface decode naming two tracks one
+identity at two depths. The keyed "180 mm" ball sits at ~275 mm in
+every calibration tried (the old m5curves fit said 284) - that
+placement number is untrustworthy and the fresh taped run settles
+it.
+
+VERDICT: **walk validated** (all four gates). Artifact:
+`captures/bench10-walk/depth_calibration_bench10_percam.json`.
+Unresolved and carried: the ~2-3 mm short bias at 250 mm holdout
+(the reference plane question, unchanged); whether the 260-297 mm
+band on the old ball capture is the ball face or an alias - only
+the fresh taped BENCH-07 part 2 can say.
