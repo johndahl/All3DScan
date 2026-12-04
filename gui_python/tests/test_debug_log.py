@@ -183,6 +183,36 @@ class DebugLogReplayTests(unittest.TestCase):
         lines = (session / "log.jsonl").read_text().splitlines()
         self.assertEqual(len(lines), 2)
 
+    def test_warned_results_inside_one_clock_second_survive(self):
+        """Live reconstructs about twice a second, so several warned results
+        land inside the same clock second. Naming off `len(kept)` plus the
+        clock collides once the eviction cap pins the count, and the
+        failed-write cleanup used to rmtree the recording the collision
+        hit - a run of warned results deleted all of its own evidence and
+        the log lines pointed at directories that no longer existed."""
+        log = pika_debug_log.LiveDebugLog(root=self.root, max_recordings=2)
+        for _ in range(5):
+            log.log_result(self.periods, "some/cal.json", warned_preview(),
+                           0.1, slots=self.slots)
+        self.assertEqual(log.last_error, "")
+        session = log.session_dir
+        import json
+        lines = [json.loads(line) for line in
+                 (session / "log.jsonl").read_text().splitlines()]
+        names = [line["recording"] for line in lines]
+        self.assertEqual(len(set(names)), len(names))
+        for name in names[-2:]:
+            self.assertTrue((session / name).is_dir(),
+                            f"{name} logged but not on disk")
+        for name in names[:-2]:
+            self.assertFalse((session / name).exists())
+        # And the newest survivor really replays.
+        newest = names[-1]
+        loaded = pika_replay.load_recording(str(session / newest))
+        found, rejects, _summary = pika_replay.observations(loaded)
+        self.assertEqual(rejects, [])
+        self.assertEqual(len(found), len(self.periods))
+
     def test_a_session_starts_over_and_leaves_nothing_until_used(self):
         log = pika_debug_log.LiveDebugLog(root=self.root)
         self.assertIsNone(log.session_dir)  # untouched: no folder

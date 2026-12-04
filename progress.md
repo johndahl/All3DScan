@@ -75,6 +75,57 @@ written up under "Milestone 2 acceptance" below.
 | 5 Laser depth offline | **the tool exists and has been run on real captures** — `pika_depth.py` reconstructs a distance the fit never saw and validates it, and the window previews one recorded capture. **Not qualified**: no stepped or curved target has been reconstructed, no observation has been rejected on purpose to see what happens, the lateral scale has never been measured so XYZ is provisional where depth is right, and the float-millimetre audit has not been done |
 | 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
+## 2026-12-05 (latest) — the debug log's first run indicts the calibration's range, and convicts the logger itself
+
+**Run.** The operator ran live reconstruction for 30-40 s on the bench
+unit. Result: no cloud, warnings throughout. The log answered the
+question immediately — 55 attempts, one result with a cloud (2 points),
+and the refusals fell into three families, countable off `log.jsonl`:
+
+- **~23/55** "no traced position came back inside the calibration's
+  supported range … ~3,000 behind-asymptote … outside the 180-320 mm
+  the calibration was fitted for" — **the target was beyond the m4
+  calibration's fitted window for most of the run.** Behind-asymptote
+  counts in the thousands: the fan fit puts nearly every sample at
+  infinite/negative depth, which is what a wall at over ~320 mm looks
+  like to a calibration swept at 150-300 mm.
+- **~20/55** "this scene traced line-7 (…line-10), which the calibration
+  has no fit for (fitted on line-0…line-6)" — the 12-line fan now
+  reaches the detector (step-8 ladder), and the identity rule refuses
+  rather than guess: **five fan lines still have no identities**, exactly
+  the standing open item.
+- **~10/55** partial traces whose ranks don't match — honest refusal.
+
+All three are the refusal policy working as designed since the 3.17 mm
+merge withdrawal. What live lacks is not detection; it is a calibration
+that covers the room: wider distance coverage **and** the lines beyond
+line-6. That is the honest-distance walk (Milestone 12 item 6), and the
+warning counts now measure its payoff.
+
+**And: the logger ate its own evidence.** No `frames-*` directory
+survived the run even though the log lines named them. Naming was
+`frames-<len(kept)>-<hhmmss>`: once the eviction cap pins the count at
+6, and live reconstructs about twice a second, two warned results in
+one clock second collide on the name — and the failed-write handler
+`rmtree`'d the existing recording it collided with. A run of warned
+results deleted all of its own frames. Observed by reproduction (8
+warned results in one second → one directory left, `FileExistsError
+last_error`). Fixed: a per-session monotonic counter in the name, and
+the failure path only removes what that call created. Pinned by
+`test_warned_results_inside_one_clock_second_survive` (5 warned results
+in one second, cap 2: every logged name distinct, the two newest on
+disk and replayable, the evicted ones gone). The operator's frames from
+this run are unrecoverable; the next warned result keeps its own.
+
+**Suites.** GUI debug-log suite 13 OK (+1 regression test).
+
+**For the next live run, stated plainly.** The app reconstructs on the
+m4 calibration: target 180-320 mm, seven identified lines. Pointed at a
+far wall it will honestly refuse, and the warning now says so with
+counts behind it. A cloud before the distance-walk re-calibration means
+getting the target into that window; a cloud at room distances and on
+shaped targets needs the walk (which also names line-7 and beyond).
+
 ## 2026-12-05 (latest) — live reconstruction gets a debug log, and labelled periods stop being silently discarded
 
 **Reported.** "In the app, when it reconstructs, almost always a warning

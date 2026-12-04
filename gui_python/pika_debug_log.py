@@ -100,6 +100,7 @@ class LiveDebugLog:
         self._max_recordings = max(0, int(max_recordings))
         self._session: Path | None = None
         self._recordings: list[Path] = []
+        self._recording_seq = 0
         self._last_note = ""
         self.last_error = ""
 
@@ -111,6 +112,7 @@ class LiveDebugLog:
         empty folder behind."""
         self._session = None
         self._recordings = []
+        self._recording_seq = 0
         self._last_note = ""
         return None
 
@@ -231,12 +233,21 @@ class LiveDebugLog:
         if first.ndim != 2:
             return None
         height, width = first.shape
-        name = "frames-%02d-%s" % (len(self._recordings),
+        # A per-session counter, never the count of kept recordings: at the
+        # eviction cap that count is constant, so two warned results inside
+        # one clock second (live reconstructs about twice a second) collide
+        # on the name - and a collision used to rmtree the existing
+        # recording it collided with, eating the newest evidence. The
+        # counter outlives evictions: names never repeat in a session.
+        self._recording_seq += 1
+        name = "frames-%02d-%s" % (self._recording_seq,
                                    time.strftime("%H%M%S"))
         target = directory / name
         frame_bytes = int(first.dtype.itemsize) * width * height
+        created = False
         try:
             target.mkdir(parents=True, exist_ok=False)
+            created = True
             entries, payload = [], bytearray()
             index = 0
             for period, (ambient, lit) in enumerate(periods):
@@ -286,7 +297,10 @@ class LiveDebugLog:
                 json.dumps(manifest, indent=2) + "\n")
         except OSError as exc:
             self.last_error = f"cannot write {target}: {exc}"
-            shutil.rmtree(target, ignore_errors=True)
+            # Only remove what this call created. A failed name collision
+            # must leave the recording it collided with standing.
+            if created:
+                shutil.rmtree(target, ignore_errors=True)
             return None
         self._recordings.append(target)
         while len(self._recordings) > self._max_recordings:
