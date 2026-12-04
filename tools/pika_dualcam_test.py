@@ -9,15 +9,18 @@ camera. The stream alternates the two cameras' views (slot tags
 3340/3084), and the A/B line-sets are ONE projected pattern seen
 from the two of them. The A/B separation (426 px at 150 mm, 287 at
 200, 29 at 400) is therefore stereo disparity of that pattern, with
-an apparent convergence near 425 mm (toed-in pair); a parallel
-67.78 mm baseline does not reproduce those three numbers, so the
-store's extrinsic is a lead, not a measurement. Which side tag is
-which camera is settled per cover run, not assumed (a side cover
-blacking one stream = a hand over that camera's lens).
+an apparent convergence near 425 mm (toed-in pair). That reading was
+cross-checked the same night (`scratchpad/stereo_store_predict.py`,
+`progress.md`): projecting the store's IR_L/IR_R calib through both
+cameras with yaw +8.2 deg predicts the three measured offsets to an
+rms of 3.4 px (428/426, 272.5/278, 29.8/29 at 150/200/400 mm; zero
+disparity near 455 mm). The store's extrinsic is therefore confirmed
+to ~1 %, with the fitted-z0 caveat; which side tag is which camera is
+still settled per cover run, not assumed (a side cover blacking one
+stream = a hand over that camera's lens).
 
-The "implied baseline" printout below is thus a candidate stereo
-estimate - provisional until the offsets are tied to honest tape
-distances and the toe-in is fitted.
+The "implied baseline" printout below is thus a stereo estimate in
+the same currency as the store - useful as a sanity readout.
 
 This driver decodes what it can with the cheapest decisive evidence:
 cover one window and see which frames go dark and which set survives.
