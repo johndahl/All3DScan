@@ -1,6 +1,7 @@
 """The side panels and the viewport of the main window."""
 
 import math
+import os
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -16,10 +17,12 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSizePolicy,
     QSlider,
     QStackedWidget,
@@ -40,11 +43,39 @@ def section_title(text: str) -> QLabel:
     return label
 
 
+# A bench diagnostic, not a feature: the left panel was reported flickering
+# in fullscreen once the Pika is connected, and the offscreen platform cannot
+# reproduce a compositor. ALL3DSCAN_MESSAGES=0 stops the message labels being
+# written while the feeds keep going, which is how the culprit gets named on
+# the machine that shows it. See the progress ledger.
+_MESSAGES_UPDATES = os.environ.get("ALL3DSCAN_MESSAGES", "1") != "0"
+
+
 def hint(text: str) -> QLabel:
     label = QLabel(text)
     label.setObjectName("hint")
     label.setWordWrap(True)
     return label
+
+
+def hint_box(text: str, lines: int) -> tuple[QScrollArea, QLabel]:
+    """A hint inside a fixed-height box: the message's length must never move
+    the panel.
+
+    A word-wrapped QLabel's size hint grows with its text, and in a form that
+    re-sizes the whole column on every message - reported on the bench as the
+    left panel's text box resizing over and over while messages arrive. The
+    box is the size it is; a message longer than the box scrolls inside it
+    instead of stretching the panel, and a shorter one leaves the box empty
+    rather than collapsing it."""
+    label = hint(text)
+    box = QScrollArea()
+    box.setWidget(label)
+    box.setWidgetResizable(True)
+    box.setFrameShape(QFrame.Shape.NoFrame)
+    box.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    box.setFixedHeight(lines * label.fontMetrics().lineSpacing() + 8)
+    return box, label
 
 
 def toggle(text: str, checked: bool = False) -> QPushButton:
@@ -301,8 +332,9 @@ class CameraPanel(QWidget):
         self._settling.append(debounced(
             self.pika_exposure,
             lambda value: self._syncing or self.pika_exposure_changed.emit(value)))
-        self.pika_status = hint("The projector has not been read back yet.")
-        self.pika_alternation = hint("")
+        self.pika_status_box, self.pika_status = hint_box(
+            "The projector has not been read back yet.", 3)
+        self.pika_alternation_box, self.pika_alternation = hint_box("", 3)
         # Live 3D: reconstruct the arriving frame periods through a calibration,
         # the same tracing and calibration the offline preview runs. It is
         # experimental and provisional — the lateral scale is unverified — so it
@@ -312,6 +344,16 @@ class CameraPanel(QWidget):
             "Choose the depth_calibration.json to reconstruct live frames with.\n"
             "One kept beside the captures is offered automatically when a Pika opens.")
         self.pika_calibration.clicked.connect(self.pika_calibration_requested)
+        self.pika_tape = QLineEdit()
+        self.pika_tape.setPlaceholderText("blank = no tape reading")
+        self.pika_tape.setClearButtonEnabled(True)
+        self.pika_tape.setToolTip(
+            "The operator's tape: distance from the scanner to the nearest point "
+            "of the target, typed as read.\n"
+            "It separates a wrapped ball from its own alias and measures the "
+            "per-point error of the live cloud; it is never derived from the "
+            "reconstruction (BENCH-02). Blank leaves the live walk on residual "
+            "alone.")
         self.pika_live = QPushButton("Reconstruct live 3D")
         self.pika_live.setCheckable(True)
         self.pika_live.setEnabled(False)
@@ -321,16 +363,17 @@ class CameraPanel(QWidget):
             "lit and ambient halves are known are used.\nTurning it off keeps the last cloud "
             "as an ordinary model.")
         self.pika_live.toggled.connect(self.pika_live_toggled)
-        self.pika_live_status = hint("")
+        self.pika_live_status_box, self.pika_live_status = hint_box("", 4)
         form.addRow("Projector", self.pika_preset)
         form.addRow(self.pika_dark)
         form.addRow(self.pika_difference)
         form.addRow("IR exposure", pika_exposure_row)
-        form.addRow(self.pika_status)
-        form.addRow(self.pika_alternation)
+        form.addRow(self.pika_status_box)
+        form.addRow(self.pika_alternation_box)
         form.addRow(self.pika_calibration)
+        form.addRow("Tape (mm)", self.pika_tape)
         form.addRow(self.pika_live)
-        form.addRow(self.pika_live_status)
+        form.addRow(self.pika_live_status_box)
 
         self.depth_view = VideoPreview("Depth camera")
         self.rgb_view = ArPreview("RGB camera")
@@ -428,8 +471,16 @@ class CameraPanel(QWidget):
     def show_pika_alternation(self, state: dict) -> None:
         """Says whether the newest frame period's two halves really sit at
         different levels, which is what makes the pattern feed a pattern rather
-        than the sensor's own noise. Sends nothing to the scanner."""
-        self.pika_alternation.setText(pika_alternation_note(state))
+        than the sensor's own noise. Sends nothing to the scanner.
+
+        The text is only set when it changed: a label repainted with the words
+        already on it is a repaint the compositor has to recomposite for
+        nothing, and this line is written ten times a second."""
+        if not _MESSAGES_UPDATES:
+            return
+        note = pika_alternation_note(state)
+        if self.pika_alternation.text() != note:
+            self.pika_alternation.setText(note)
 
     def clear_pika(self) -> None:
         """The Pika is not in use: its readouts go back to waiting. The preset
@@ -462,10 +513,32 @@ class CameraPanel(QWidget):
             self.pika_live.blockSignals(was)
             self.pika_live_status.setText("No calibration loaded — live 3D is off.")
 
+    def pika_tape_mm(self):
+        """The tape reading in the field right now, or None when it is blank
+        or not a reading a tape could have said. Read at emit time, so an edit
+        between two live jobs is the one the next job runs with.
+
+        The one rule for what counts as a reading lives in
+        `pika_scene.tape_reading_from`, shared with every other typed tape
+        input; the import is lazy and a window without the offline tools
+        treats the field as blank rather than crashing at startup."""
+        try:
+            from pika_scene import tape_reading_from
+        except ImportError:
+            return None
+        return tape_reading_from(self.pika_tape.text())
+
     def show_pika_live(self, text: str) -> None:
         """Says how the live reconstruction is going: how many periods it has,
-        how many points came back, or why nothing did. Sends nothing."""
-        self.pika_live_status.setText(text)
+        how many points came back, or why nothing did. Sends nothing.
+
+        The text is only set when it changed, for the same reason as the
+        alternation line above: the left panel should repaint when the message
+        changes, not when the same message is said again."""
+        if not _MESSAGES_UPDATES:
+            return
+        if self.pika_live_status.text() != text:
+            self.pika_live_status.setText(text)
 
     def show_pika_feeds(self, left, right) -> None:
         """The two buffers of what the depth camera is sending, in the order

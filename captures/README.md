@@ -436,3 +436,32 @@ Both cameras scored: holdout rms 2.30-2.62 mm at 250 mm, fitted
 holdout (the reference-plane question, open). This is the artifact
 the shaped scenes need: the ball capture that refused on an unnamed
 line now reconstructs 8/8 by position.
+
+## `bench07-rerun*/` - BENCH-07 shaped-target attempts (2026-12-05/06)
+
+Four tape-typed attempts at the 40 mm matte-ball gate with the BENCH-10
+per-camera artifact; scorer `tools/pika_shape_test.py`, gates fixed before any
+reading (>=30 inliers within 0.5 mm, radius within max(1.5 mm, 10%), front
+pole within 10 mm of tape). None confirmed the sphere on the first pass;
+`bench07-rerun-4` was re-scored and confirmed the same day, after the late
+2026-12-06 matcher change (tape prior + depth-parameterised walk for taped
+scenes - see its bullet and `progress.md`).
+
+- `bench07-rerun/`: ball at ~275 mm (distances never taped). Arcs decode as
+  coherent 268-308 mm clusters - the control observation showing the row-curve
+  decode CAN place a wrapped ball at that range.
+- `bench07-rerun-2` (front tape 240): ball never lit/wrapped; scene failure.
+- `bench07-rerun-3` (front tape ~240): wrap at rows 686-959, below the
+  artifact's along-support (~657); extrapolated ramp, not scoreable.
+- `bench07-rerun-4` (front tape 180, ruler-checked; wall at ~238): good scene,
+  11 tracks, bright wrap - but both artifacts put the nearest surface at
+  237-240 (wall) and the ball's arc at 239-287, *behind* the occluding wall;
+  nothing at 180. The decode fails at close range with a wrapped ball; see the
+  2026-12-06 section of `progress.md`. Re-scored after the late 2026-12-06
+  matcher change (tape prior + depth-parameterised walk for taped scenes):
+  **VERDICT sphere ok** - 332 inliers within 0.5 mm, R 19.65 vs 20.0 fitted,
+  front pole 172.5 vs taped 180. Taped scenes decode at close range now; the
+  no-tape identity of a wrapped ball stays under-determined.
+
+`bench07-rerun-4/ball-lit/frames.raw` sha256 starts `3ecc3cef4994eb0a`;
+`bench07-rerun-3/ball-lit/frames.raw` starts `cb0132f3ae21ea65`.

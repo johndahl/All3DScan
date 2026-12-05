@@ -2796,6 +2796,117 @@ class PikaPreviewTests(unittest.TestCase):
         self.assertEqual(window._pika_display_images()[2], "level")
 
 
+class PikaStreamTests(unittest.TestCase):
+    """The Pika stream is consumed at the rate the sensor delivers it.
+
+    Before the stream thread existed the window asked for one period every
+    1/PREVIEW_FPS and let the driver drop the rest, so the reconstruction
+    worked from a window spread over seconds of history. Now the worker
+    thread reads every paired period; what is throttled is only what gets
+    *shown*, because a human does not see more than ~20 Hz of scanner."""
+
+    class FastPika(FakePika):
+        """A unit that delivers a period every 4 ms — 250 Hz, faster than any
+        real setting, so the throttle is measurable in a short test."""
+        fps = 250
+
+        def capture(self, timeout_ms: int = 1000):
+            time.sleep(0.004)
+            return super().capture(timeout_ms)
+
+    def open_window(self):
+        sensor = self.FastPika()
+        looking = mock.patch.object(scanners, "plugged_in",
+                                    lambda *a, **k: [scanners.Scanner(
+                                        "2bc5", "0c0b", "Creality",
+                                        "Creality Pika (Orbbec module, lsusb 2bc5:0c0b)",
+                                        "Creality Pika")])
+        looking.start()
+        self.addCleanup(looking.stop)
+        window = app.MainWindow(engine.MockDepthSensor(160, 120, seed=1),
+                                open_pop4=lambda: FakePop4(),
+                                pop4_present=lambda: False,
+                                open_pika=lambda: sensor)
+        self.addCleanup(window.close)
+        window.show()
+        QTest.qWait(20)
+        at = window.scan_panel.device.findData("pika")
+        self.assertGreaterEqual(at, 0)
+        window.scan_panel.device.setCurrentIndex(at)
+        wait_until(lambda: window._pika)
+        return window, sensor
+
+    def test_every_period_reaches_the_window_while_the_feeds_stay_throttled(self):
+        window, _sensor = self.open_window()
+        periods = []
+        window._worker.pika_frame_ready.connect(periods.append)
+        shown = []
+        real_show = window._show_pika_feeds
+        window._show_pika_feeds = lambda: (shown.append(1), real_show())[0]
+        started = time.monotonic()
+        wait_until(lambda: len(periods) >= 40, timeout_s=10)
+        elapsed = time.monotonic() - started
+        # 4 ms per period is 250 Hz; anything above 50 Hz proves the stream is
+        # consumed at its own rate and not at the 10 Hz preview rate, with room
+        # for a loaded machine to schedule the stream thread slowly.
+        self.assertGreater(len(periods) / elapsed, 50.0,
+                           "the stream was consumed slower than the sensor delivers")
+        # ...while the feeds are shown at the preview rate, not the stream rate.
+        self.assertLessEqual(len(shown), elapsed / window.PREVIEW_FPS + 3,
+                             "the feeds were shown at the stream rate")
+        self.assertGreaterEqual(len(shown), 1)
+
+    def test_a_request_is_refused_while_the_stream_runs_and_works_after(self):
+        window, _sensor = self.open_window()
+        failed = []
+        window._worker.failed.connect(failed.append)
+        periods = []
+        window._worker.pika_frame_ready.connect(periods.append)
+        wait_until(lambda: len(periods) >= 10, timeout_s=10)
+        window._worker.capture()  # the request-driven path, mid-stream
+        self.assertTrue(failed, "a second reader of the sensor was allowed")
+        window._worker.stop_pika_stream()
+        # The loop finishes the period it is in (4 ms here) and leaves: a join
+        # is the deterministic form of "the thread went away".
+        window._worker._pika_stream_thread.join(2.0)
+        self.assertFalse(window._worker._pika_stream_thread.is_alive(),
+                         "the stream thread outlived the stop request")
+        failed.clear()
+        window._worker.capture()
+        QTest.qWait(50)
+        self.assertFalse(failed, "the request path stayed refused after the stream stopped")
+        self.assertGreater(len(periods), 10)
+
+
+class RateBarTests(WindowTestCase):
+    """The bar's numbers are rates over a window of arrivals, not between two
+    of them: a bunched delivery — queued signals landing after a GUI stall as
+    dozens of events a microsecond apart — used to put a phantom rate like
+    1e6 on the bar, carried there by the smoothing for seconds."""
+
+    def test_a_bunched_delivery_does_not_put_a_phantom_rate_on_the_bar(self):
+        window = self.open_window()
+        clock = [0.0]
+        with mock.patch.object(app.time, "perf_counter", lambda: clock[0]):
+            for _ in range(25):
+                clock[0] += 1e-5  # a burst: "arrivals" 100 kHz apart in name only
+                window._note_arrival()
+            clock[0] += 5.0      # ...then five quiet seconds
+            window._note_arrival()
+        text = window._fps.text()
+        self.assertLess(float(text.split()[1]), 100.0,
+                        f"the bar carried a phantom rate: {text}")
+
+    def test_a_stopped_scanner_reads_zero_and_a_live_one_reads_its_rate(self):
+        window = self.open_window()
+        clock = [100.0]
+        with mock.patch.object(app.time, "perf_counter", lambda: clock[0]):
+            for _ in range(21):  # 20 arrivals a second apart, 20 s of stream
+                clock[0] += 1.0
+                window._note_arrival()
+        self.assertEqual(window._fps.text(), "FPS: 1")
+
+
 class PikaGaugeFeedTests(unittest.TestCase):
     """The distance gauge over a line-scan Pika.
 
@@ -3401,7 +3512,8 @@ class PikaLiveReconstructionTests(WindowTestCase):
         window._debug_log = pika_debug_log.LiveDebugLog(root=log_dir)
         periods = [(np.full((6, 8), 10, np.uint8),
                     np.full((6, 8), 60, np.uint8))] * 3
-        window._live_sent = (periods, [(3340, 3084)] * 3, "some/cal.json")
+        window._live_sent = (periods, [(3340, 3084)] * 3, "some/cal.json",
+                             200.0)
         token = self.arm(window)
         window._on_live_reconstructed(
             token, {"cloud": None, "status": "refused",
@@ -3415,6 +3527,9 @@ class PikaLiveReconstructionTests(WindowTestCase):
         line = json.loads((session / "log.jsonl").read_text().strip())
         self.assertEqual(line["problems"], ["no calibration applies to this scene"])
         self.assertEqual(line["traced"], 7)
+        # The log says whether the job ran tape-anchored: the reading the
+        # field held when the job was sent, as read.
+        self.assertEqual(line["tape_mm"], 200.0)
         recordings = sorted(session.glob("frames-*"))
         self.assertEqual(len(recordings), 1)
         # And the frames replay with the unchanged offline tools.
@@ -3426,6 +3541,27 @@ class PikaLiveReconstructionTests(WindowTestCase):
         self.assertEqual(rejects, [])
         self.assertEqual(len(found), 3)
 
+    def test_the_bar_says_the_clouds_cadence_not_the_frames(self):
+        """The feed's FPS and the cloud's cadence are different numbers and
+        the bar carries both: the first result only starts the clock, the
+        second says a rate, and leaving live 3D takes the rate back to a dash."""
+        window = self.open_window()
+        window._live_sent = None  # nothing to log; this test is about the bar
+        token = self.arm(window)
+        result = {"cloud": self.cloud(), "status": "preview",
+                  "warning": "", "result": {"points": [{}] * 40,
+                                            "counts": {},
+                                            "matching": {"traced": 7,
+                                                         "fitted": 7,
+                                                         "matched": 7}}}
+        window._on_live_reconstructed(token, result, 0.2)
+        self.assertEqual(window._live_fps.text(), "3D: —")
+        time.sleep(0.05)
+        window._on_live_reconstructed(token, result, 0.2)
+        self.assertRegex(window._live_fps.text(), r"^3D: \d+\.\d/s$")
+        window._clear_live_view()
+        self.assertEqual(window._live_fps.text(), "3D: —")
+
     def test_a_clean_result_logs_no_frames(self):
         import pika_debug_log
         window = self.open_window()
@@ -3434,7 +3570,7 @@ class PikaLiveReconstructionTests(WindowTestCase):
         window._debug_log = pika_debug_log.LiveDebugLog(root=log_dir)
         periods = [(np.full((6, 8), 10, np.uint8),
                     np.full((6, 8), 60, np.uint8))]
-        window._live_sent = (periods, None, "some/cal.json")
+        window._live_sent = (periods, None, "some/cal.json", None)
         token = self.arm(window)
         window._on_live_reconstructed(
             token, {"cloud": self.cloud(), "status": "preview",
@@ -3445,6 +3581,8 @@ class PikaLiveReconstructionTests(WindowTestCase):
                                             "matched": 7}}}, 0.2)
         session = window._debug_log.session_dir
         self.assertEqual(list(session.glob("frames-*")), [])
+        line = json.loads((session / "log.jsonl").read_text().strip())
+        self.assertIsNone(line["tape_mm"])
         self.assertEqual(len((session / "log.jsonl").read_text().splitlines()),
                          1)
 
@@ -3571,6 +3709,81 @@ class PikaLiveReconstructionTests(WindowTestCase):
                     "warning": "Nothing reconstructed: no reason given"}, 0.1)
         self.assertIsNone(gauge.distance_mm)
         self.assertEqual(gauge.zone, "idle")
+
+
+class PikaTapeFieldTests(unittest.TestCase):
+    """The live window's tape field: the one number the live walk is
+    allowed to carry that the reconstruction must never invent (BENCH-02).
+    Blank is no reading; anything that is not a finite positive millimetre
+    figure is refused, not guessed."""
+
+    def test_the_tape_field_reads_what_a_tape_could_have_said(self):
+        from PyQt6.QtWidgets import QApplication
+        from panels import CameraPanel
+        QApplication.instance() or QApplication([])
+        panel = CameraPanel()
+        panel.pika_tape.setText("")
+        self.assertIsNone(panel.pika_tape_mm())
+        panel.pika_tape.setText("200")
+        self.assertEqual(panel.pika_tape_mm(), 200.0)
+        panel.pika_tape.setText("  200.5 ")
+        self.assertEqual(panel.pika_tape_mm(), 200.5)
+        panel.pika_tape.setText("twenty")
+        self.assertIsNone(panel.pika_tape_mm())
+        panel.pika_tape.setText("-200")
+        self.assertIsNone(panel.pika_tape_mm())
+
+    def test_the_worker_carries_the_reading_through_to_the_engine(self):
+        # The worker's distance_mm is the field's reading, passed whole to
+        # the preview, which passes it to the engine: one wire, end to end.
+        from app import LiveReconstructWorker
+        worker = LiveReconstructWorker()
+        seen = {}
+
+        def fake_preview(periods, calibration_path, **kwargs):
+            seen.update(kwargs)
+            return {"cloud": None, "status": "preview", "result": {}}
+
+        with mock.patch("pika_preview.preview_for_periods", fake_preview):
+            worker.reconstruct(1, [], "some/cal.json", None, 200.0)
+        self.assertEqual(seen.get("distance_mm"), 200.0)
+
+
+class MessagePanelStabilityTests(unittest.TestCase):
+    """The bench report was the left panel's text box resizing over and over
+    as messages arrived: a word-wrapped QLabel's size hint grows with its
+    text, and in a form that re-sizes the column on every message. The message
+    boxes are fixed-height now, so the panel's height — and the column — must
+    not move whatever the messages say."""
+
+    def test_a_longer_message_never_moves_the_panel(self):
+        from PyQt6.QtWidgets import QApplication
+        from panels import CameraPanel
+        QApplication.instance() or QApplication([])
+        panel = CameraPanel()
+        panel.resize(300, 900)
+        panel.show()
+        QApplication.processEvents()
+        long_msg = (
+            "no traced position came back inside the calibration's supported "
+            "range (2797 behind-asymptote, 1 row-untraced); this scene traced "
+            "the same ranks as the calibration (7 lines) and the target is "
+            "outside the 110-390 mm the calibration was fitted for, so "
+            "nothing is placed")
+        heights = lambda: (panel.pika_live_status_box.height(),
+                           panel.pika_alternation_box.height(),
+                           panel.pika_status_box.height(),
+                           panel.sizeHint().height())
+        before = heights()
+        panel.pika_live_status.setText(long_msg)
+        panel.pika_alternation.setText(
+            "the two halves differ, the stamps were 1234 us apart, slots "
+            "3340 and 3084, both labelled by the device")
+        QApplication.processEvents()
+        self.assertEqual(heights(), before)
+        panel.pika_live_status.setText("")
+        QApplication.processEvents()
+        self.assertEqual(heights(), before)
 
 
 if __name__ == "__main__":

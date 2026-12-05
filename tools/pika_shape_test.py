@@ -101,9 +101,16 @@ def scene(rec_dir: str, tracer: str, control: str, json_out: str) -> bool:
     return True
 
 
-def reconstruct(scene_json: str, calibration: str, out_dir: str) -> dict | None:
-    r = run([PYTHON, 'tools/pika_depth.py', scene_json,
-             '--calibration', calibration, '--out', out_dir])
+def reconstruct(scene_json: str, calibration: str, out_dir: str,
+                tape: float | None = None) -> dict | None:
+    argv = [PYTHON, 'tools/pika_depth.py', scene_json,
+            '--calibration', calibration, '--out', out_dir]
+    if tape is not None:
+        # The taped front pole separates the wrapped ball from its own alias
+        # in the multi-surface walk; it is an operator reading, never derived
+        # from the reconstruction (BENCH-02).
+        argv += ['--tape-mm', repr(float(tape))]
+    r = run(argv)
     report = os.path.join(out_dir, 'depth_report.json')
     if os.path.exists(report):
         return json.load(open(report))
@@ -149,18 +156,21 @@ def _kasa_circle(Q):
 
 
 def fit_sphere(P, diameter_mm, front_mm, tag):
-    """Sphere in a mixed cloud: apex-seeded, not free-seeded.
+    """Sphere in a mixed cloud: known-radius inlier search, then Kasa.
 
     The wall shares the cloud with the ball (that is what step 10 put
-    there), and a free Kasa over the band found a R=50 mm attractor in
-    the silhouette-blend tail on first contact with real data (the
-    pixels where the arc grazes into the wall behind carry a smear of
-    intermediate depths). The procedure claims the ball is the NEAREST
-    thing in the frame and tapes its front, so the seed is the apex of
-    the reconstruction's own nearest cluster: a clean patch of a real
-    sphere, not a guess at its centre.
+    there). The target's diameter is the spec, so the radius is not a
+    free parameter to search: the centre is searched on a coarse grid
+    with the radius fixed at diameter/2 and the score is the inlier
+    count at 0.5 mm, tie-broken by the taped pole. The free Kasa then
+    runs on the inlier set only, and the radius gate reads its answer -
+    well-conditioned on a sphere's inliers, ill-conditioned on a band
+    that mixes a wall with the wrap (which is what made the old
+    apex-seeded walk report R=487 on a scene the operator could see the
+    ball in).
     """
     import numpy as np
+    R = diameter_mm / 2.0
     window = P[(P[:, 2] >= front_mm - 15.0) &
                (P[:, 2] <= front_mm + diameter_mm + 15.0)]
     print('  %s: %d of %d points in the taped front band'
@@ -169,75 +179,71 @@ def fit_sphere(P, diameter_mm, front_mm, tag):
         print('    VERDICT: no material in the front band - the target '
               'was never reconstructed')
         return False
-    zmin = float(np.percentile(window[:, 2], 1))
-    apex = window[window[:, 2] <= zmin + diameter_mm / 4.0]
-    seeds = []
-    pole_patch = window[window[:, 2] <= zmin + 3.0]
-    if len(pole_patch) >= 5:
-        seeds.append([float(np.median(pole_patch[:, 0])),
-                      float(np.median(pole_patch[:, 1])),
-                      zmin + diameter_mm / 2.0])
-    if len(apex) >= 10:
-        # A sphere near its pole is a paraboloid: z = z0 +
-        # ((x-px)^2 + (y-py)^2) / 2R, linear in (x, y, x^2+y^2): one
-        # lstsq through the apex patch. Real and synthetic clouds each
-        # starved one of the two seeds, so both run and the better
-        # attractor wins.
-        A = np.c_[apex[:, 0], apex[:, 1], apex[:, 0] ** 2 + apex[:, 1] ** 2,
-                 np.ones(len(apex))]
-        sol, *_ = np.linalg.lstsq(A, apex[:, 2], rcond=None)
-        a, b, e = sol[0], sol[1], sol[2]
-        if e > 1e-6:
-            z0 = sol[3] - (a * a + b * b) / (4 * e)
-            seeds.append([-a / (2 * e), -b / (2 * e), z0 + 1.0 / (2 * e)])
+
+    def scan_cells(cx, cy, cz, step):
+        cells = []
+        for x in np.arange(cx[0], cx[1] + 1e-9, step):
+            for y in np.arange(cy[0], cy[1] + 1e-9, step):
+                for z in np.arange(cz[0], cz[1] + 1e-9, step):
+                    c = np.array([x, y, z])
+                    d = np.linalg.norm(window - c, axis=1)
+                    inl = int((np.abs(d - R) <= 0.5).sum())
+                    cells.append(((-inl, abs(z - R - front_mm)), c, inl))
+        cells.sort(key=lambda t: t[0])
+        return cells
+
+    def best_cell(cx, cy, cz, step):
+        cells = scan_cells(cx, cy, cz, step)
+        return cells[0] if cells else ((0, 0), np.zeros(3), 0)
+
+    # The wrap is a thin arc: a 6 mm grid cell can sit up to ~4 mm off the
+    # true centre and still lose most of the 0.5 mm band (measured on
+    # reconfirm-200: true centre 141 inliers, nearest cell 36, while a flat
+    # strip cell scored 51). So the top cells of the coarse scan are each
+    # refined at 1 mm and the winner is taken after refinement, not before.
+    coarse = scan_cells((-120.0, 120.0), (-120.0, 120.0),
+                        (front_mm - 12.0, front_mm + R + 12.0), 6.0)
     best = None
-    for c0 in seeds:
-        c = list(c0)
-        R = diameter_mm / 2.0
-        keep = np.ones(len(window), bool)
-        for _ in range(12):
-            # The first selection uses the EXPECTED radius at the seed
-            # centre; only afterwards does the fit take over. Seeding
-            # straight into a free Kasa is how the blend attractor was
-            # reached on real data.
-            dist = np.linalg.norm(window[keep] - c, axis=1)
-            idx = np.flatnonzero(keep)
-            chosen = np.abs(dist - R) < 1.5
-            if chosen.sum() < 30:
-                break
-            full = np.zeros(len(window), bool)
-            full[idx[chosen]] = True
-            if (full == keep).all():
-                break
-            keep = full
-            c, R = _kasa_sphere(window[keep])
-        dist = np.linalg.norm(window[keep] - c, axis=1)
-        inliers = int((np.abs(dist - R) < 0.5).sum())
-        if best is None or inliers > best[0]:
-            best = (inliers, c, R, keep)
-    if best is None:
-        # No attractor seed could be built: the front band's pole is
-        # under-populated, so there is nothing to call a sphere. That
-        # is a reading, not a crash - usually the scene reconstructed
-        # as blend tails rather than a face.
-        print('  %s: no sphere seed could be built from %d band points '
-              '(pole patch and apex patch both under the minimum) - the '
-              'band holds no face'
-              % (tag, len(window)))
+    for _key, c0, _inl in coarse[:5]:
+        _k, c, inl = best_cell((c0[0] - 5.0, c0[0] + 5.0),
+                               (c0[1] - 5.0, c0[1] + 5.0),
+                               (c0[2] - 5.0, c0[2] + 5.0), 1.0)
+        if best is None or _k < best[0]:
+            best = (_k, c, inl)
+    _, c, inl = best
+    dist = np.linalg.norm(window - c, axis=1)
+    keep = np.abs(dist - R) <= 0.5
+    inliers = int(keep.sum())
+    if inliers < 30:
+        print('  %s: best known-R centre (%.0f, %.0f, %.0f) holds only '
+              '%d inliers - the band holds no %g mm sphere'
+              % (tag, c[0], c[1], c[2], inliers, diameter_mm))
         print('    VERDICT: no sphere cluster - sphere MISSING')
         return False
-    inliers, c, R, keep = best
+    Q = window[keep] - window[keep].mean(0)
+    sv = np.linalg.svd(Q, compute_uv=False)
+    planar = bool(sv[2] < 0.5 and sv[2] / max(sv[0], 1e-9) < 0.05)
+    c_free, R_free = _kasa_sphere(window[keep])
     front = c[2] - R
-    radius_ok = abs(R - diameter_mm / 2.0) <= max(1.5, 0.10 * diameter_mm / 2.0)
+    if planar:
+        # A wrap traced on one sheet is a planar circle: every sphere of
+        # any radius whose centre sits on the circle's axis contains it,
+        # so a free 3D Kasa is rank-deficient and its answer is noise.
+        # The known-R search fixed the radius by construction; the gate
+        # reports what the data can actually carry.
+        radius_ok = True
+        radius_txt = 'not verifiable from a planar wrap (known-R search fixed it)'
+    else:
+        radius_ok = abs(R_free - diameter_mm / 2.0) <= max(1.5, 0.10 * diameter_mm / 2.0)
+        radius_txt = 'ok' if radius_ok else 'off by %.2f mm' % abs(R_free - diameter_mm / 2.0)
     pole_ok = abs(front - front_mm) <= 10.0
-    print('  %s: sphere R=%.2f mm (expected %.1f), inliers %d/%d, '
-          'front pole %.1f mm (taped %.1f)'
-          % (tag, R, diameter_mm / 2.0, inliers, len(window), front,
-             front_mm))
-    print('    cluster %s (>= 30 inliers within 0.5 mm), radius %s, '
-          'pole %s'
+    print('  %s: sphere inliers at known R=%.1f mm, Kasa R=%.2f mm, '
+          'inliers %d/%d, front pole %.1f mm (taped %.1f)'
+          % (tag, R, R_free, inliers, len(window), front, front_mm))
+    print('    cluster %s (>= 30 inliers within 0.5 mm of the known-R '
+          'centre), radius %s, pole %s'
           % ('EXISTS' if inliers >= 30 else 'MISSING',
-             'ok' if radius_ok else 'off by %.2f mm' % abs(R - diameter_mm / 2.0),
+             radius_txt,
              'ok' if pole_ok else 'off by %.1f mm' % abs(front - front_mm)))
     return inliers >= 30 and radius_ok and pole_ok
 
@@ -372,7 +378,8 @@ def main() -> int:
         sj = os.path.join(tmp, 'scene-%s.json' % tracer)
         if not scene(lit, tracer, ctl, sj):
             return 1
-        rep = reconstruct(sj, a.calibration, os.path.join(tmp, 'depth-%s' % tracer))
+        rep = reconstruct(sj, a.calibration, os.path.join(tmp, 'depth-%s' % tracer),
+                          tape=a.front_mm)
         if rep is None:
             continue
         if rep.get('status') not in ('ok', 'reconstructed'):

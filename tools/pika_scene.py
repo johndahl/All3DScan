@@ -727,8 +727,18 @@ def profile_sweep(patterns, level, multiples=PROFILE_SWEEP,
 def measure_pattern(pattern, lit, min_signal=DEFAULT_MIN_SIGNAL,
                     saturated_at=SATURATED_AT,
                     min_prominence=MIN_LINE_PROMINENCE,
-                    min_separation=MIN_LINE_SEPARATION):
-    """Every line in one already-subtracted observation."""
+                    min_separation=MIN_LINE_SEPARATION,
+                    along_columns=False):
+    """Every line in one already-subtracted observation.
+
+    With `along_columns` the lines run along columns and the measurement
+    profiles them there; the prototype reads them through a transposed
+    view, which is free, and the Rust mirror has the same flag for the
+    same measurements without the copy.
+    """
+    if along_columns:
+        pattern = pattern.T
+        lit = lit.T
     centers = line_centers(row_profile(pattern, min_signal=min_signal),
                            min_prominence=min_prominence,
                            min_separation=min_separation)
@@ -2115,6 +2125,15 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
             'uncompressed frames, or the subtraction is a subtraction of entropy'
             % recording['fourcc'])
     found, rejects, summary = observations(recording)
+    # The two buffers of a period are labelled lit/ambient by level split. On a
+    # dual-camera run that split is a mislabel: the two buffers are the two IR
+    # cameras (bench07: tags 3084/3340 strictly interleaved), so the difference
+    # is camera-against-camera and the control mean is the standing offset
+    # between them. A per-tag pairing was tried and reverted (2026-12-06):
+    # differencing each frame against its own tag's control mean exposes the
+    # mislabeled-tag frames' other-camera content to the tracer, and the walk's
+    # per-camera fit then refuses on mixed line axes. The period difference is
+    # kept until the scene carries a per-frame content gate; see progress.md.
     labelled = [o for o in found if 'lit' in o]
     lit_frames, patterns = [], []
     for observation in labelled:
@@ -2385,6 +2404,23 @@ def summarize_patterns(patterns, lit_frames, width, height, *, meta,
     }
     result.update(meta)
     return result
+
+
+def tape_reading_from(text):
+    """The operator's tape reading as text, typed as read, or None.
+
+    Blank is no reading at all. Anything that is not a finite positive
+    number of millimetres is not a reading a tape could have said, and is
+    refused as None rather than guessed at (BENCH-02). The live window's
+    tape field is the caller this was written for; any future typed input
+    shares the one rule.
+    """
+    if text is None:
+        return None
+    text = str(text).strip()
+    if not text:
+        return None
+    return _usable_distance(text)
 
 
 def _usable_distance(distance):

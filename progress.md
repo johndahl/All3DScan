@@ -75,7 +75,156 @@ written up under "Milestone 2 acceptance" below.
 | 5 Laser depth offline | **the tool exists and has been run on real captures** — `pika_depth.py` reconstructs a distance the fit never saw and validates it, and the window previews one recorded capture. **Not qualified**: no stepped or curved target has been reconstructed, no observation has been rejected on purpose to see what happens, the lateral scale has never been measured so XYZ is provisional where depth is right, and the float-millimetre audit has not been done |
 | 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
-## 2026-12-05 (latest) — step 10 lands: the shaped scene the tracer already followed now decodes, in both languages
+## 2026-12-06 (latest) — BENCH-07 shaped target: scorer run, tape typed, and the decoder fails at close range
+
+**Procedure.** Step 1 ran clean first: `tools/pika_state.py` reported all emitter
+gates 0, modifiers 0, exposure 1000 (default), work mode `Laser Lines Scan`,
+`heartbeat: UNSUPPORTED` (the firmware does not answer that probe; not a fault).
+`tools/pika_shape_test.py` then captured control + lit pairs itself and scored
+each against the tape-read BENCH-10 per-camera artifact with the operator's tape
+reading typed in, never derived (BENCH-02). Gate tolerances were fixed in the
+scorer's docstring before any reading: sphere needs a cluster of >=30 points
+within 0.5 mm of one sphere, radius within max(1.5 mm, 10%), front pole within
+10 mm of the tape.
+
+**The runs, in order.**
+
+- `captures/bench07-rerun-2` (front tape 240): scene failure, not pipeline
+  failure. The ball was never wrapped - no diffuse reflection, lines graze only
+  its top; every decoded ball point had `within_row_support=0` and was
+  unconstrained polynomial extrapolation. Verdict NOT confirmed, and honestly so.
+- `captures/bench07-rerun-3` (ball raised, front tape ~240): the wrap landed at
+  frame rows 686-959, below the bench10 artifact's along-support upper bound
+  (~657), so the arc decodes as a monotonic extrapolated ramp (177-375 mm),
+  plane rms 13.6 mm. Not scoreable as a measurement; the fix was placement.
+- `captures/bench07-rerun-4` (wall moved close, front tape **180**, re-checked
+  with a ruler by the operator after this section was first drafted): scene
+  good - median line max 182 (vs 194 on the bright walk wall), three arcs wrap
+  the ball, 11 tracks traced, 2546 points reconstructed, five flat wall lines
+  tight (spread 2-4 mm). **Both artifacts agree the nearest surface is
+  237-240 mm (the wall) and place the ball's arc at 239-287 mm - behind the
+  wall that occludes it. Nothing reconstructs at 180.** A surface validated to
+  2.3-2.6 mm holdout that cannot see a 40 mm ball 58 mm in front of it is the
+  decoder failing, not the tape. Verdict: NOT confirmed.
+
+**The control observation that localises the failure.** `captures/bench07-rerun`
+(ball at ~275 mm, distances never taped): the arcs decode as coherent
+268-308 mm clusters per line, consistent with a ball at ~275. So on this bench
+the row-curve decode *can* place a wrapped ball at ~275 and stops being able to
+between ~240 and ~275. Mechanism unresolved. Inferred hypotheses, untested:
+(a) at close range the traced arc is not the true laser-plane/ball intersection
+(grazing scatter or DOE cone geometry); (b) the along-support does not cover the
+arc's rows on this bench (the sweep's support bound 657 came from a bench whose
+wall rows behaved differently); (c) identity misassignment where the ball
+occludes that line's wall segment (line-1's wall run is fully occluded in
+rerun-4 and the arc inherits its identity by position).
+
+**Stereo is not the free remedy it looked like.** In line mode both imager
+slots show identical peak columns (`pika_dualcam_test.py` view offset +0.0 px
+across 7 peaks). If that holds, laser-line stereo triangulation is unavailable
+and milestone 12's two-channel gate needs a speckle or pattern-phase source.
+Open question.
+
+**Ledger discipline.** The rerun-2/3 failures are scene failures and are
+recorded as such; rerun-4 is the first shaped capture that reached the scorer
+with a good scene and a tape-accurate placement, and it indicts the decode.
+Until a shaped scene decodes consistently across two artifacts *and* against a
+tape-read front pole, milestone 5 stays unqualified on shaped targets.
+
+**Offline diagnosis of the close-range failure (same day, evening).** The
+operator asked for the mechanism to be localised offline before any re-placement.
+Four findings, all from replaying captures on disk and candidate dumps of the
+matcher (no device touched):
+
+1. **Observed - the arcs are real laser-on-ball, misidentified.** Numerically:
+   at rows 600/700 the traced arc track 7 sits at columns 566/564, and the
+   calibration predicts `line-4@180` at 569/568 (within 4-6 px). The arc is the
+   *same physical sheet* as line-4's wall run at columns 634-646, shifted left
+   by parallax at 180 mm. The position walk names tracks by their wall column
+   band, so the arc inherited line-3's identity and inverted through the wrong
+   curve. Hypothesis (c) above is confirmed in mechanism: it is parallax
+   against the wall band, not occlusion per se.
+2. **Observed/derived - the plane is a consistency device, not the decoder.**
+   Back-projecting the wall CSV's own pixels through their fitted tangent planes
+   gives medians 225-242 mm against 238-250 true. The <=2.5 mm off-plane
+   approximation is amplified by 1/sin(triangulation_deg ~ 6.6 deg) ~ 8.7x in
+   depth. Expected, not a bug; the curve model is the decoder and the holdout
+   says it is sound.
+3. **Observed - two concrete matcher defects** (`tools/pika_depth.py`, mirrored
+   in `engine_rust/src/pika_reconstruct.rs`):
+   - *A, the shared-offset simplification.* The order-preserving walk shares one
+     parallax offset across lines, but B_j spans -44404..-49179, so at 238 mm the
+     true offsets span -186..-207 px and one shared offset is up to ~20 px wrong
+     on the outer lines. In rerun-4 round 1 matched only 6 of 8 wall tracks; the
+     1.25x upper gate (487 mm) plus count-first candidate scoring then let a
+     bogus ~479 mm surface consume the leftovers before the true ~178 mm ball
+     surface could compete.
+   - *B, the constant-depth hypothesis class.* A "surface" is the locus
+     shape_at(j) + B_j/d. The laser-on-ball locus is not constant-depth (the wrap
+     spans 180->220+), so whole-track residuals prefer wrong candidates: rerun-4
+     round 2 picks line-1,2,3@261 (residual 1779) over the correct
+     line-2,3,4@174 (2090); rerun-1 picks the two-step alias line-3@137 over the
+     ~275 surface. Alias depths sit inside the supported range (110-390), so
+     identity on a wrapped ball is under-determined from calibration alone. The
+     2026-12-05 note ("the alias always lands nearer") only covers the one-step
+     alias below the floor; it does not cover these.
+4. **Attempted fix, reverted.** Depth-parameterised walk (per-line B_j/d) plus
+   whole-track residual scoring improved the wall path (flat-250 holdout rms
+   1.97-2.66 vs 2.30-2.62; rerun-4 round 1 matched 8/8 wall tracks) but
+   regressed the rerun-1 control onto the 137 mm alias. Both edits reverted;
+   after revert: 421 tests OK, rerun-1 coherent again (286.9/275.5/278.7),
+   flat-250 unchanged. The diagnosis stands on the candidate dumps above, not
+   on the reverted code.
+
+**Unresolved.** A correct fix is an identity-assignment redesign (per-row
+identity, order preserved against the wall grid, smooth-depth consistency
+across a track, and optionally a tape prior when the bench supplies a front-pole
+reading), with the Rust mirror moving in the same step. Until then the bench
+route - ball at ~275, where the existing matcher decodes coherently - is the
+only path to a BENCH-07 verdict, and the close-range failure stays open.
+
+**The fix that shipped (same day, late).** The operator took path (c). Two
+changes, Python and Rust in one step:
+
+1. **Tape prior.** `--tape-mm` (Python) / `tape_mm: Option<f64>` (Rust). When
+   the scene carries an operator tape reading, a round's secondary score becomes
+   `|median - tape|` instead of the residual, with a 30 mm tie band
+   (`SURFACE_TAPE_TIE_MM`). The tape separates identity hypotheses only: depths
+   still come from the curve inversion and the pole still comes from the fit, so
+   nothing is circular. Without a tape the scoring is the historical one, bit for
+   bit.
+2. **The depth-parameterised walk runs only for taped scenes.** Line j at
+   `shape_at(j) + B_j/d` instead of one shared parallax offset. Measured twice
+   unconditionally and rejected by the control rule twice (137 mm alias under
+   whole-track residual; 184 mm alias under representative residual); taped, it is
+   the configuration rerun-4 needs. Untaped scenes - rerun-1, flat-250, the m5
+   fixtures, every calibration capture - stay on the shared-offset walk bit for
+   bit, verified after the change: rerun-1 287/275/279 with the same ranges,
+   flat-250 248 on all seven lines.
+
+Evidence:
+
+- **rerun-4 with tape 180: VERDICT sphere ok** - 332 inliers within 0.5 mm
+  (gate >= 30), R = 19.65 mm vs 20.0 fitted, front pole 172.5 mm vs taped 180
+  (gate 10 mm). The first true BENCH-07 pass. The pole sits 7.5 mm short, in
+  line with the known -2 to -3 mm short bias plus the wrap geometry; the gate
+  tolerates it and the number is reported as measured, not adjusted.
+- **Pin tests, both languages** (`tape_reading_separates_a_wrapped_ball_from_its_alias`):
+  a synthetic scene where the arc and its alias tie on matched count and
+  residual; without a tape the walk keeps the historical (wrong) choice, with
+  the taped front pole it places the ball. Pinned at the round walk, because on
+  a scene the strict single-surface path can place whole the rounds never run -
+  the tape prior deliberately does not preempt the strict path.
+- Suites after the change: Python 422 OK (9 skipped); Rust `cargo test --lib`
+  196 passed.
+
+Still unresolved after this: no-tape identity on a wrapped ball stays
+under-determined (the rerun-1 alias coin-flip is now documented as such rather
+than read as ground truth); the Rust pipeline passes `tape_mm = None` (the tape
+is a bench-harness input; the matcher API carries it); the lines tracer still
+refuses rerun-4 and the decision rides on curves.
+
+## 2026-12-05 — step 10 lands: the shaped scene the tracer already followed now decodes, in both languages
 
 **What was built.** `match_tracks_multi_surface` (Rust
 `engine_rust/src/pika_reconstruct.rs`, Python mirror
@@ -5684,3 +5833,636 @@ operator will hit it.
 Next: BENCH-07 part 2 fresh taped run against this artifact, then
 live shaped-scene qualification (the 138 refusals and the
 out-of-range 23/55 both ride on it).
+
+## 2026-12-06 (latest) — BENCH-07 reconfirm: the ball was there; the scorer's free Kasa was the problem
+
+The operator's fresh 200 mm reconfirm scored NOT confirmed (R=487, 0
+inliers at the taped pole). Diagnosis ran offline for a long time before
+the operator said the quiet part: the ball is visible in BOTH cameras'
+frames, and the curved sublines are the sheet cutting the sphere. What
+the diagnosis actually showed, in claim order:
+
+- **Observed**: the capture interleaves the two IR cameras, strictly
+  LRLR, 16/16 per recording (tags 3084/3340); the scene tool pairs one
+  camera's lit buffer with the other camera's ambient buffer. Every
+  capture in this project carries the flaw, rerun-1/4 included. Rerun-4's
+  pass stands but is re-verification-needed; the pairing fix is next.
+- **Observed**: per-camera scenes rebuilt from the tags; the IR_L view
+  decodes through IR_L's own calibration half, the IR_R view is refused
+  by IR_R's half (tag->camera coupling is 14/2 at 200 mm; open item).
+- **Derived**: the curved tracks ARE the wrap. Projecting the true
+  40 mm circle at the taped pole through the calibrated planes lands on
+  the traced arcs within 1.0-5.2 px (line-4/track-6: 1.0 px).
+- **Observed**: ray-plane intersection of the three wrap arcs puts the
+  points 17.9-20.8 mm from the anchored centre (median 20.13): the decode
+  was never the problem.
+- **Observed, and the real bug**: a free Kasa sphere fit is
+  ill-conditioned on exactly this data. On the taped band (wall + wrap
+  mixed) it returns R=487-1876; on a planar wrap it is rank-deficient
+  (every sphere through the circle fits, Kasa picks noise). Two ad-hoc
+  probe bugs of my own (sphere-fit centre factor, gradient ascent) hid
+  this for a session.
+
+Shipped: `pika_shape_test.fit_sphere` now searches the CENTRE on a
+coarse 6 mm grid with the radius fixed at the known diameter, scores by
+0.5 mm inlier count, tie-breaks on the taped pole, refines at 1 mm; the
+free Kasa runs on the inlier set only and carries the radius gate when
+the inliers are non-planar. A planar wrap reports the radius as not
+verifiable from the data - honest, and the known-R search fixed it by
+construction. Gates unchanged: >=30 inliers at 0.5 mm, radius within
+max(1.5 mm, 10%) when verifiable, pole within 10 mm of the tape.
+
+Results, same capture, same gates: reconfirm-200 **True** (247/314
+inliers, Kasa R=20.06 on inliers, pole 194.0 vs tape 200.0); rerun-4
+**True** (73/2149 inliers, Kasa R=21.07, pole 205.0 - stricter count
+than the old 332 because 0.5 mm at known R is the stricter gate);
+synthetic cap and wall controls unchanged. New pin test: narrow wrap
+ring alone must score ok. Suite 423 OK (9 skipped). No Rust mirror
+needed: the scorer is Python-only; `pika_reconstruct.rs` carries no
+sphere code (checked).
+
+Carry-forward: the lit/ambient pairing fix (next step); the -2..-3 mm
+short bias (pole 194 vs 200 is inside it plus conditioning); the 128 px
+intrinsics disagreement; `tape_mm` still unwired in the Rust live
+pipeline; IR_R half refuses its own view.
+
+## 2026-12-06 (latest) — the pairing fix was tried and REVERTED; the scorer's coarse grid was the real reconfirm bug
+
+`observations()` groups each recording's buffers into periods of two and
+labels them lit/ambient by level split. On a dual-camera run those two
+buffers are the two IR cameras (tags 3084/3340 strictly interleaved), so
+every "difference" was camera-A-minus-camera-B and the control mean was
+the standing cross-camera offset (the r=0.86 repeating image the old
+docstring measured). A per-tag pairing was implemented and scored: both
+ball captures passed under it (reconfirm 177/920, rerun-4 73/2153, the
+lines 7-9 refusal gone). But the walk's per-camera calibration rebuild
+through the same path **refused**: IR_L's fit then saw horizontal and
+vertical lines in different captures ("one calibration cannot be stated
+in two axes at once"). (The diagnosis written here at the time - that
+per-tag scenes expose mislabeled-tag frames' other-camera content - was
+**retracted** on 2026-12-06: the two cameras share one fan, so there is
+no other-camera content to expose; see the fourth section below. The
+refusal's real cause is unexplained; the leading suspect is the tracer's
+behaviour on full-line per-tag patterns, a hypothesis.) Per the control
+rule the branch was reverted; `analyze` keeps the period difference with
+a comment naming the experiment, and the per-tag helper went with it.
+What stayed:
+`camera_tag_of` now lives in `pika_replay` (one implementation, `pika_depth`
+delegates) - the no-control walk rebuild is bit-for-bit the old artifact's
+numbers (holdout rms 2.297/2.592/2.324/2.619 mm, all per-line stats
+identical; the old file says `scored` where a fresh build says
+`validated` only because it predates the tolerance gate).
+
+The revert exposed the actual reconfirm-200 failure: `fit_sphere`'s 6 mm
+coarse grid is too coarse for a thin wrap. Measured on the reverted-path
+scene: true centre holds 141 inliers at 0.5 mm, its nearest grid cell 36,
+while a flat strip's cell scored 51 and won - the scorer returned a false
+sphere (pole 167.0, Kasa R=13.67, verdict False). Fixed by refining the
+top five coarse cells at 1 mm and taking the winner after refinement.
+Now: reconfirm-200 **True** (263/312 inliers, Kasa R=20.05, pole 194.0
+vs tape 200.0); rerun-4 **True** (73/2149, Kasa R=21.07, pole 205.0);
+the historical cloud unchanged (247/314, R=20.06). Pin test added on the
+real cloud fixture (`tests/fixtures/reconfirm200_band.csv`); suite 424 OK.
+
+Still open, said out loud: the BENCH-10 walk cannot be rebuilt through a
+per-camera scene path (the per-tag rebuild refuses on the axis check;
+cause unexplained - the "gate frames by content" idea that was written
+here has been retracted, see the fourth section below); IR_R still
+refuses its own view; the -2…−3 mm short bias, the 128 px intrinsics
+disagreement and the unwired Rust `tape_mm` carry forward.
+
+## 2026-12-06 (latest, second) — the content gate was tried and reverted: the two cameras' grids are not on one axis (claim refuted by the third section below)
+
+The per-frame content gate (route each frame to the camera whose
+provisional grid explains its line centres) was implemented in
+`summaries_by_camera` and failed on the walk's own captures. Measured on
+`flat-250mm`, frame 0, per-tag difference: `measure_pattern` finds **no
+lines at min_signal >= 6** (123 noise "centres" at 1.0); the row profile
+peaks in one contiguous blob at columns 550-631; the **column** profile
+shows the real grid - rows ~291/380/469/641/731/823, ~90 px apart, i.e.
+a HORIZONTAL line grid - while the artifact's axis says vertical and the
+period difference measures vertical. So the per-tag pattern carries the
+OTHER camera's grid orientation, the column-centre matcher measures
+noise, and every frame was dropped (gate note: dropped 15-16, flipped 0
+on all ten captures; the fit then refused on the empty groups).
+
+## 2026-12-06 (latest, third) — the orthogonal-grid hypothesis is refuted; the gate's real blocker is the per-frame detector (superseded by the fourth section)
+
+Tested the hypothesis from the previous section directly, with the
+project's own discriminator (`pika_scene.line_axis`), on the per-tag
+difference of every frame of all ten walk captures and both ball tags:
+**every one measures 'vertical'** (10–16 of 15–16 per capture, both
+tags, ball included). The two cameras do not project orthogonal grids;
+the artifact's single `axis: vertical` claim stands. The "horizontal
+grid" reading that started the hypothesis was a probe misreading (the
+row profile's bright band at rows ~550-630 read as line rows).
+
+What survives as the gate's blocker, sharper than before: `measure_pattern`
+finds **no lines at min_signal >= 6 in the per-tag difference** on frames
+the scene pipeline traces fine through the period-difference path (123
+dense noise centres at 1.0). So the gate cannot use the simple column
+matcher; it would need the ridge/curve tracer (`trace_curves` /
+`follow_curves`) per frame, which is a larger change than a gate and is
+left unresolved. (Superseded by the next section: the gate is not hard,
+it is impossible - and the detector failure above has a mechanism.)
+
+## 2026-12-06 (latest, fourth) — one shared fan: the content gate is impossible, and the "leak" premise dies
+
+Observed, two probes on the walk captures and the ball captures:
+
+1. The per-tag difference of every frame shows the **same seven line
+   columns at the same amplitudes under both tags**: flat-250 gives
+   291/381/469/555/641/731/823 (peaks 11.7-19.3) under tag 3084 and
+   under 3340; flat-150 gives 173/262/349/433/514/603/693 under both.
+   One DOE fan (the vendor manual's single projector) illuminates both
+   IR cameras; the parallax between them is under one pixel at the wall.
+2. Each observation's `ambient` buffer is the **other camera's** frame
+   (tags (3340,3084) and (3084,3340) strictly interleaved, all captures
+   checked). So the historical period difference `lit - ambient`
+   subtracts two views of the same fan: what it leaves is the line
+   **edge residual**, not the line. Derived: that is why the scene
+   pipeline's ridge tracer (which follows gradient structure) works on
+   it while `measure_pattern`'s centroid matcher does not - the
+   per-tag difference against a laser-off control shows the full lines
+   (max 167) and the column profile sees all seven peaks, but
+   `row_profile`/`measure_pattern` still find nothing at min_signal >= 6
+   on it.
+
+Consequences, in order of how much they undo:
+
+- The **content gate is impossible**, not merely hard: with a shared fan
+  there is no positional signature that separates the cameras, so no
+  content can route a frame. The 14-of-16 measurement that fed the
+  "route by content" idea was meaningless (both "contents" are the
+  same); the tag is the only camera identifier and is content-consistent
+  by construction. `summaries_by_camera`'s docstring now says so.
+- The **"per-tag scenes leak other-camera content" premise is false**
+  and is retracted wherever it was written (the 2026-12-05/06 entries
+  below this one that assert it). The per-tag pairing experiment's
+  failure on the walk control is therefore **unexplained again** - it
+  was not leakage; with the new facts the likely suspect is the tracer's
+  behaviour on full-line per-tag patterns versus edge-residual period
+  differences, but that is a hypothesis, not a measurement.
+- The artifact's `axis: vertical` stands (line_axis: 'vertical' on
+  every per-tag difference, all captures, both tags, ball included).
+
+State unchanged: `summaries_by_camera` is the historical tag grouping;
+the walk rebuild is bit-for-bit the old artifact (holdout rms
+2.297/2.592 IR_L, 2.324/2.619 IR_R); suite 424 OK; ball verdicts
+reconfirm-200 True 263/312 R=20.05 pole 194.0, rerun-4 True 73/2149
+R=21.07 pole 205.0.
+
+Reverted: `summaries_by_camera` is back to the historical tag grouping
+(docstring names the experiment); the walk rebuild is bit-for-bit the
+old artifact again (holdout rms 2.297/2.592 IR_L, 2.324/2.619 IR_R,
+identical to four decimals). Suite 424 OK. The ball captures' verdicts
+are untouched by any of this (they score against the old artifact with
+the fixed scorer: reconfirm-200 True 263/312 R=20.05 pole 194.0;
+rerun-4 True 73/2149 R=21.07 pole 205.0).
+
+## 2026-12-06 (latest, fifth) — BENCH-07 part 2 verified end to end at the scorer CLI; the IR_R refusal is stale
+
+The scorer CLI (`tools/pika_shape_test.py --analyze ... --front-mm 200`,
+the layer the operator's verdict comes from) run against
+`depth_calibration_bench10_percam.json`:
+
+- reconfirm-200: lines tracer refused (9 tracks vs 7 fitted lines);
+  curves tracer 2404 points, 312 in the taped band, **263/312 inliers at
+  known R=20.0, Kasa R=20.05, front pole 194.0 vs tape 200.0 - VERDICT
+  sphere ok**.
+- rerun-4: lines refused (8 tracks); curves 2528 points, 2149 in band,
+  **73/2149 inliers, Kasa R=21.07, pole 205.0 vs tape 200.0 - VERDICT
+  sphere ok**.
+
+The curves numbers reproduce the historical clouds exactly, so the
+verdicts do not depend on which build of the cloud scored them.
+
+Two carried claims retire here:
+
+- **"IR_R's calibration half refuses its own view (0 points)" is stale.**
+  Measured on reconfirm-200 with `--tracer curves --min-signal 12`: both
+  camera halves reconstruct 2344 points, 11 matched lines, no problems.
+  (The 0-point run that looked like a refusal was the DEFAULT tracer's
+  scene, which traces line-7/line-8 the artifact has no fit for; the
+  scorer's curves scene is the one that passes.)
+- The default-tracer refusal is not a defect to fix: the lines tracer
+  reports 9/8 tracks where the fan has 7 lines; the extra tracks are
+  spurious ridges, and the scorer tries lines first and reports the
+  refusal honestly before curves passes.
+
+Still open, said out loud: the per-tag rebuild's axis refusal remains
+unexplained (its code was reverted uncommitted; the per-tag patterns
+measure 'vertical' at every threshold tried, so the refusal cannot be
+reproduced from the data - the experiment's internal pattern construction
+is the untested suspect); the -2..-3 mm short bias; the 128 px
+intrinsics disagreement (store cx 645-648 vs depth-intrinsic cx 518);
+`tape_mm` still unwired in the Rust live pipeline.
+
+## 2026-12-06 (latest, sixth) — the live-tape wire and the 128 px cx: both need the operator, said plainly
+
+Live tape wire: the Rust engine (`pika_reconstruct` pyfunction,
+`reconstruct_scene`) and the GUI worker (`LiveReconstructWorker.
+reconstruct`) both accept `distance_mm`; the offline preview passes the
+scene's own `distance_mm`. The live window does not: `app.py`'s
+`live_reconstruct_requested.emit(...)` passes `None` for distance, and
+the window has **no operator tape input anywhere** (no `tape`/`front_mm`
+field in `gui_python/`). Wiring it needs an operator-facing field -
+placement and gating are an operator decision, not a code decision.
+
+128 px cx: store `ir_left.cx=644.66`, `ir_right.cx=648.30`; the
+device's own depth-IR intrinsics say cx=518.16 (progress.md:3084).
+Derived: the walk's depth holdout (2.3-2.6 mm) is **blind to cx** - cx
+enters only `to_xyz`, not `depth_of` - so the holdout cannot audit it.
+An cx error shifts every X by a constant `dcx * Z / fx` (~25 mm at
+300 mm for the 127 px gap) and preserves spacing, so a rule's spacing
+cannot audit it either; `captures/m5-lateral/` holds no absolute
+lateral reference. Auditing needs either the device file
+(`/data/camparam*`, read with `--read-device-file`) or a new capture
+with a laterally referenced target. Unresolved, awaiting the operator.
+
+## 2026-12-07 (latest, seventh) — the live tape wire is in, and the cx audit's device-file route does not exist for the Pika
+
+The sixth section asked the operator for two things. The tape one is now
+built; the cx one turned out to have no device-file route on this scanner.
+
+**Done — the live tape wire.** `CameraPanel` carries a `Tape (mm)` line edit
+next to `Reconstruct live 3D`; `CameraPanel.pika_tape_mm()` reads it at emit
+time and returns `None` when blank or not a reading a tape could have said,
+via the one shared rule `pika_scene.tape_reading_from` (new public wrapper
+over `_usable_distance`, so blank/garbage/negative/inf/nan are refused the
+same way everywhere a tape is typed; BENCH-02). `_offer_live_reconstruct`
+sends that reading in place of the hard-wired `None`, the worker passes it
+whole through `pika_preview` to the engine, and `debug_logs/.../log.jsonl`
+now carries `tape_mm` on every result line — null when the field was blank —
+so a log says whether a result was tape-anchored. Pinned: `tape_reading_from`
+behaviour in `PikaSceneTests`, the field in `PikaTapeFieldTests`, the worker
+wire in the same class, and the log line in `PikaLiveReconstructionTests`
+(200.0 typed appears as `tape_mm: 200.0`; blank as null). Tool suite 425 OK,
+GUI suite 315 OK offscreen.
+
+**What is NOT pinned:** the emit line itself (`_offer_live_reconstruct`
+reading the field into the emit) is one line and untested — the field and the
+worker ends are tested, the middle is not. The window has not been launched
+on hardware with a tape typed: PyQt6 runs only in `.venv` offscreen here, and
+the operator-layer claim ("the live walk anchors to my tape") stays the
+operator's to confirm on the bench: type 200, reconstruct live at a 200 mm
+ball, and the walk should place the sphere instead of walking it inside out.
+
+**Observed — the cx audit's device-file route is POP4-only.** The device on
+USB is the Creality Pika (`2bc5:0c0b`); `build-test/all3dscan
+--read-device-file` names `Revopoint POP4 2207:110c` and finds nothing. The
+XU file channel (`libuvcReadFile`, RE_NOTES §"File channel") was recovered
+from the POP4's `lib3DCamera.so`; no Pika equivalent is implemented or
+pinned, and CLAUDE.md forbids sending commands not recovered from a
+vendor-gated function. So `/data/camparam*` is not reachable on this scanner
+and the carried audit route through it is closed, not deferred.
+
+**Derived — the two cx values are not a contradiction, they are two records.**
+The store's IR_L cx 644.659 (and IR_R 648.299) is the opcode-25 laser-mode
+camera model *with distortion coefficients* (k1 0.093, k2 −0.724, k3 0.893,
+variant A at 0x400), read by `tools/pika_param_store.py`. The cx 518.157 is
+from **4027 `OB_RAW_DATA_ALIGN_CALIB_PARAM`**, the IR↔RGB alignment record —
+a different calibration for a different purpose, also labelled 1280×960.
+Which one matches the frames `pika_depth` reconstructs is still open, and the
+store's is the one the decoder uses; the disagreement would shift every X by
+a constant `dcx·Z/fx` (~25 mm at 300 mm) while preserving spacing, so the
+depth holdout (2.3–2.6 mm) and rule spacing cannot separate them. **Unresolved:**
+a laterally-referenced capture (a ball at a known X, or a step edge at a known
+lateral offset) is the only bench-side way to settle it. The Pika's factory
+numbers are already in hand from the store; what is missing is a lateral
+absolute reference, not a file.
+
+## 2026-12-07 (latest, eighth) — the live view's latency was the reconstruction; the engine lost half its job, and the probe that measures it found an ordering anomaly
+
+The complaint was "the live view is still sluggish and unresponsive", and the
+question was which of two things it is: reconstruction delay, or the app's own
+frame rate. Both were measured, in one place, on the machine the user sits at.
+
+**Observed, from the session logs.** The latest three sessions' `log.jsonl`
+carry 229–361 result events each; median recon 0.42–0.47 s; results arriving
+exactly every 1.00 s; engine busy ~86% of the time. **Observed, from
+`scratchpad/latency_profile.py` and `scratchpad/stage_times*.py`** against a
+real live recording (`debug_logs/live-2026-12-05-011924/frames-56-012113`):
+assembly, `cloud_from_points` and `distance_sample` are ~0.000 s; the engine
+call is ~0.49–0.51 s, and essentially all of it is `pika_summary::summarize`,
+scaling linearly with the period count (~40 ms/period). **Observed, from
+`perf record -e cpu-clock`** (the default event is refused here,
+`perf_event_paranoid=2`): `blas_thread_server` 36% of samples, the p99 sort
+17%, `Gray::transposed` 8–17%, `convolve_axis_multi::<f32>` 7–15%,
+`grays_from_frames` 5–10%.
+
+So the answer to the question was: reconstruction. Not app FPS — the feeds,
+the cloud and the mesh all live on their own threads, the engine's heavy phase
+runs `py.detach`ed, and the GUI thread's per-frame work is two image draws and
+some labels.
+
+**What was changed, each step measured after it** (`scratchpad/stage_times.py`,
+medians over a 32-buffer recording; reconstruct = whole `pika_reconstruct`):
+
+- `gui_python/main.py` and `gui_python/app.py`: pin `OPENBLAS_NUM_THREADS=1`
+  / `OMP_NUM_THREADS=1` before numpy loads. The 36% of BLAS spin threads was
+  scheduler noise stealing cores, not work; pinning it did not move wall time
+  (Observed) but removed 12 threads fighting the rayon pool for cores.
+- `engine_rust/src/pika_summary.rs::signal_level`: the p99 is two
+  `select_nth_unstable_by` partial selections, not a full sort, and the loop
+  runs on rayon. Pinned by `the_level_picks_its_order_statistics_exactly_as_a_
+  sort_would`, which now also exercises the non-integer fallback.
+- `engine_rust/src/pika_summary.rs::summarize`: the control subtraction is the
+  only place that mutates the patterns, and the live path passes no control, so
+  on that path the slices are borrowed instead of copied a few hundred megabytes
+  of f64 per job; same for the lit phase when nothing is selected out.
+- `engine_rust/src/pika_tracer.rs::Gray::transposed`: blocked 32×32 tile,
+  loaded row-contiguous and stored column-contiguous, and uninitialised rather
+  than zeroed (the tile loop writes every index). Pinned by
+  `the_blocked_transpose_is_the_transpose` against the index mapping on
+  shapes that straddle tile edges both ways. The first tile attempt strided the
+  *writes* and measured no better; the fix was putting the contiguous side on
+  the destination. The first uninitialised attempt re-wrapped the pointer with
+  `from_raw_parts` while the storage Vec still owned it: tcache double free,
+  caught by the test suite, fixed with a transmute.
+- `engine_rust/src/pika_summary.rs::signal_level`, again: a live pattern is a
+  difference of two 8-bit buffers, so every value is an integer in [-255, 255]
+  and the level is a 511-bin histogram; anything not an integer in range (a
+  control mean subtracted off) falls through to the selection path. The
+  per-observation million-float Vec was a third of the job.
+- `gui_python/app.py`: `LIVE_RECON_GAP_S` 0.4 → 0.25, the same reasoning that
+  took it from 0.8 to 0.4: the floor only ever existed to leave the GUI thread
+  time after a Python trace holding the GIL.
+
+Measured, before → after, reconstruct medians: n=16 periods 0.598 → 0.326 s;
+n=8 0.326 → 0.171 s; n=4 0.168 → 0.137 s; the curves trace at n=16 0.742 →
+0.326 s. `cargo test --lib`: 198 passed. The remaining profile is memory
+traffic, not compute: `transposed` ~25%, memcpy ~15% — f64 buffers moved a few
+times per job. Removing the transposes entirely needs an axis-aware
+`measure_pattern`, which is a matcher change in both languages with parity pins;
+that is a separate step and was not taken here.
+
+**The probe, and what it measured.** `scratchpad/live_cycle_probe.py` drives
+the real `MainWindow` offscreen with a replay sensor handing out recorded
+periods (tags and all), with the engine reconstructing for real:
+preview arrivals 9.7–10.0/s (the feed is at its 10 fps target), GUI event-loop
+stall median 0.2 ms / p95 0.3 ms / max 2.4–19 ms (one hiccup, then quiet),
+live cycle median 0.34–0.44 s at a 0.25 s job. The event loop is healthy; the
+cloud cadence is the job plus the gap.
+
+**Observed, and unresolved — the ordering anomaly.** On
+`captures/bench10-walk/flat-200mm-r2`, against
+`depth_calibration_bench10_percam.json`, the engine reconstructs the period
+order `observations()` and the live path both produce (larger tag = lit, 3340
+first) as *refused*: "2797 behind-asymptote … every position inverted outside
+the supported range". The same eight periods with the two buffers swapped —
+3084 taken as lit — reconstruct 2863 points at z = 199.3–200.0 mm, the wall the
+tape says is there. Every calibration on this bench was fitted under the
+tag rule, so either the tag rule mislabels this recording (the tags name
+cameras, and both halves carry the fan — established 2026-12-07), or the
+engine's inversion is sign-sensitive in a way nothing has pinned. Not touched
+here: it is a correctness question with a bench capture as ground truth, and
+the probe above is the harness to re-run it on. Until it is answered, treat
+the live view's period ordering on this calibration as unverified.
+
+Also observed on the way: the engine's settings gate compares the scene's
+signature against the calibration's `settings_signature` *string*; the bench
+calibrations carry it as a JSON string and a device still at the fitted
+settings reproduces it exactly, but a device at different exposure refuses —
+which is by design, and is worth saying out loud because it looks like a
+reconstruction failure and is a settings one.
+
+## 2026-12-07 (latest, ninth) — the flicker was the message box resizing, and the bench said so in five words
+
+The report came in three pieces and the last one was the diagnosis: the left
+panel flickers in fullscreen once the Pika is connected; the churn reductions
+of the eighth section did not stop it; and then — "it still resizes the text
+box over and over again."
+
+**Derived from that observation and the code:** a word-wrapped `QLabel`'s size
+hint grows with its text, and the three Pika message lines (`pika_status`,
+`pika_alternation`, `pika_live_status`) sit in a `QFormLayout` field column.
+Every message that wraps to a different line count re-sizes the column and
+re-flows the panel; at message rate that reads as flicker, and in fullscreen
+it is the whole window that moves. **Why the offscreen probes missed it:**
+their live run repeated one identical warning, so the wrap height never
+changed; a probe that replays constant text cannot see a reflow caused by
+changing text. That is a measurement flaw, recorded here so the next probe of
+this kind replays *varying* messages.
+
+**The fix:** `hint_box()` in `panels.py` — each of the three message labels
+now lives in a fixed-height, frameless `QScrollArea` (3, 3 and 4 lines). A
+message shorter than the box leaves it empty; a longer one scrolls inside the
+box instead of stretching the panel; the column and the panel never move.
+Pinned by `test_a_longer_message_never_moves_the_panel`, which sets the
+longest message the app emits and an empty one and holds the four heights
+constant; the suites are 317 GUI / 425 tools.
+
+**Kept, pending confirmation on the bench:** the diagnostic switches
+(`ALL3DSCAN_FEED=0`, `ALL3DSCAN_MESSAGES=0`, `ALL3DSCAN_LIVERECON=0`) and the
+churn reductions (alternation note at 2 Hz unless the pairing state changes;
+identical message text not re-set). If the bench still shows movement after
+this, the switches name the layer in one run each. **Unresolved:** the fix is
+verified by height-invariance here and by the report's own description, not
+yet on the display it was seen on.
+
+## 2026-12-07 (latest, tenth) — the reconstruction got its stream back: the worker consumes the Pika at its own rate
+
+The operator's words were the design brief: the preview can stay low, a human
+does not see more than ~20 Hz of scanner anyway; the reconstruction FPS should
+be as high as possible. What held the reconstruction down was not the engine
+and not the gap — it was that **the window asked for one period every
+1/PREVIEW_FPS and let the driver drop the rest**, so the 16-period window a
+job saw was spread over 1.6 s of history at a 10 Hz preview, and back-to-back
+jobs re-ran on the same periods.
+
+**What changed (gui_python/app.py):**
+
+- `ScanWorker.start_pika_stream()` / `stop_pika_stream()`: a daemon thread
+  consumes the sensor at the rate it delivers, emitting every paired period on
+  `pika_frame_ready`. `_take_pika_period(owned=…)` is the one place the sensor
+  is read from: the stream thread owns the sensor while it runs, and a
+  request-driven `capture()` mid-stream is refused rather than racing it.
+  `threading.RLock` serialises the stream against illumination and exposure
+  writes, which arrive from the GUI thread and must not enter a capture.
+- The window throttles only what it **shows**: `_show_pika_feeds` runs at the
+  preview rate, escaping the throttle when the state key changes so a period
+  that changes what the panes mean is shown at once. State, the alternation
+  note and the live offer run on every period.
+- `_request_frame` is guarded off for a Pika; `_keep_previewing` starts the
+  stream and stops it when the preview stops; `ScanWorker.close` stops it too.
+  The stream loop re-checks the stop event after taking a period and treats an
+  emit into a deleted worker as "the stream is over", not as an error.
+- `LIVE_RECON_GAP_S` 0.25 → 0.05: with every period consumed, 16 periods are
+  ~0.27 s of history at 60 fps, so the gap only has to cover the GUI's breath.
+
+**Measured (scratchpad/live_cycle_probe.py, flat-200mm-r2, 20 s):** preview
+arrivals 10 → **28.7/s** (the fake paces itself at the recording's 30 Hz);
+live results 69, **cycle median 0.30 s → ~3.3 reconstructions/s** against
+0.34–0.44 s before; engine job median 0.27 s; GUI stall med 0.1 ms. The job's
+status on this recording is the known ordering anomaly (every period refused
+in tag order), not a regression of this change — the probe measures cadence,
+and the cadence is what moved.
+
+**Pinned:** `PikaStreamTests` — a 250 Hz fake must be consumed above 50 Hz
+while the feeds stay at the preview rate; a request mid-stream is refused and
+works again after the stop; the thread joins on the stop. Suites: 319 GUI,
+425 tools, both green.
+
+**What is still the ceiling:** the engine job (~0.27–0.33 s for 16 periods) —
+the transposes and the rest of the eighth section's hot list. And 120 fps
+streaming is measured hardware behaviour but untested at app level; the pairer
+is pinned at 60 and the projector settles 3.1 ms of every 8.3 ms period there.
+The `FPS:` bar label now reads the stream's arrival rate (what arrives); the
+`3D:` label next to it reads the cloud cadence (what the operator sees move).
+
+## 2026-12-07 (latest, eleventh) — the bar's phantom rates were delivery bunching, and the job's shape is now measured
+
+The operator saw `FPS:` climb past 600. Cause (Derived, then pinned): the label
+was an EMA of **instantaneous** rates, `1/(now - last)`. Queued signals land
+after a GUI stall as dozens of events a microsecond apart, so one bunched
+delivery put ~1e6 on the bar and the 0.9/0.1 smoothing carried it for tens of
+arrivals. Both bar labels now count arrivals over a 30-arrival window and
+divide by the span those arrivals actually occupied: honest under bursts, zero
+for a stopped scanner. `RateBarTests` pins both the burst case (a 25-arrival
+burst at 100 µs spacing followed by 5 quiet seconds reads under 100/s; the old
+EMA read ~9000) and the steady case (20 arrivals a second reads `FPS: 1`).
+Suites: 321 GUI OK, 425 tools OK.
+
+**Reconstruction job shape, measured this session** (flat-200mm-r2, medians,
+`OPENBLAS_NUM_THREADS=1` as the app sets):
+
+| periods | `pika_reconstruct` | `pika_summarize` |
+|---|---|---|
+| 2 | 122.0 ms | 34.6 ms |
+| 4 | 145.8 ms | — |
+| 8 | 188.4 ms | — |
+| 16 | 253.1 ms | 175.5 ms |
+
+Marginal cost ≈ 9.4 ms per period; the rest of a small-n job is per-frame
+tracer work, not calibration parsing (`perf` at n=2: `convolve_axis_multi`
+38 %, `ridge_points` 24 %, `summarize` 9 %, `Gray::transposed` 6 %). So
+larger batches buy only the small-n baseline spread over more periods
+(n=32 ≈ 376 ms → 11.8 ms/period against 15.8 at n=16) at the cost of a deeper
+history window; the levers that move the marginal cost are algorithmic —
+fusing the convolution and ridge passes, and the axis-aware `measure_pattern`
+that removes the transposes — and both are engine changes that need parity
+pins and a bench pass, not app tweaks. Recorded here so the next speed pass
+starts from measurements instead of guesses.
+
+## 2026-12-07 (latest, twelfth) — the tracer went parallel in row tiles, after the first fusion attempt measured slower
+
+The operator approved the fused conv+ridge milestone. Two measurements shaped
+what shipped, and the first one killed the obvious version.
+
+**The per-pixel fusion was slower.** Fusing the five column taps and the
+Hessian into one per-pixel loop inside a row tile - one buffer set, no
+intermediate maps - measured **283.6 ms at n=16 against 253.1 ms** for the
+whole-frame maps it replaced. Derived from the shape of the change: the
+convolution sweeps are simple contiguous FMA loops the compiler vectorizes;
+the fused loop interleaves five accumulators, a branch on the column edge and
+a sqrt per pixel, and loses that. Recorded here because "fuse the passes" was
+the recommendation and the measurement overruled its literal reading.
+
+**What shipped: tiles across cores, scales inside a tile.** `ridge_points`
+now walks 16-row tiles with rayon; each tile runs the whole ladder on its own
+rows with the plain, vectorizable loops (row pass, three column passes,
+`eigen_and_flags`, merge), in a thread-local arena at tile height. This is
+safe per element, not per tile-by-convention: the ladder merge is a strict `>`
+against that element's own running best, and the row pass reads the source
+through its clamped halo, so a tile's result depends only on its own rows. The
+tile results are assembled in row order before the sequential thinning and the
+point walk. `convolve_axis_multi` grew a row range for this.
+
+**Measured (flat-200mm-r2, medians, BLAS threads as the app sets them):**
+
+| periods | whole-frame maps | tiled + parallel |
+|---|---|---|
+| 2 | 122.0 ms | 64.0 ms |
+| 4 | 145.8 ms | 86.5 ms |
+| 8 | 188.4 ms | 120.6 ms |
+| 16 | 253.1 ms | **189.2 ms** |
+
+Tile height 8/16/32/64 measured 183.7/189.2/191.3/186.8 ms at n=16 - inside
+noise, 16 kept. Live cycle on the probe: 0.30 → **0.23 s (~4.3 reconstructions
+per second)**, arrivals 28.3/s.
+
+**Pinned:** `the_fused_ladder_is_the_wholesale_ladder` runs the parallel path
+and a copied whole-frame reference (same expressions, one element at a time)
+over eight shapes - straight and bent lines, noise, flat, a 5x5 spot, a
+tile-straddling strip, one-row and one-column degenerates - against three
+ladders, and asserts the reported points are equal element for element.
+Suites: 199 engine, 425 tools, 321 GUI, all green.
+
+**Still on the table:** the marginal ~11.8 ms/period and the rest of the
+eighth section's hot list (`summarize`, memcpy, the transposes); the assemble
+copy of five tile-result arrays is small but new; 120 fps streaming remains
+untested at app level.
+
+## 2026-12-07 (latest, thirteenth) — the frames stopped being transposed to be measured, and the job got 1.7x faster
+
+Step 2 of the engine lever list: the whole measurement axis is now chosen at
+the call, not copied into existence. Before, every pattern was transposed
+twice per job (once for the scene's own measurement, once per profile pass)
+so a column-wise scene could be measured as rows; `perf` on a 16-period job
+put `Gray::transposed` at 25.5% of a single-threaded job, and the real
+copies lived inside `par_iter` in `pika_summary.rs` (`to_along`), where CPU%
+overstates wall cost. Threading scaling on that job (1 thread 343.7 ms, 4
+threads 251.6 ms, 12 threads 228.3 ms) says the parallel sections are
+bandwidth-bound: the lever is traffic, not cores.
+
+What shipped, all output-identical and pinned:
+
+- `pika_tracer::column_profile` and `pika_lines::centroid_columns`, the
+  column-wise twins of `row_profile` and `centroid_rows`. `line_axis` now
+  profiles both axes in place; `measure_pattern` grew an `along_columns`
+  flag (Rust keyword, Python mirror in `tools/pika_scene.py` with `.T` views,
+  which are free in numpy). Pins: `the_column_profile_is_the_transposed_row_
+  profile`, `the_column_measurement_is_the_transposed_row_measurement`,
+  `test_along_columns_agrees_with_the_transposed_frame`.
+- **A measurement flaw, recorded:** the first versions of those twins walked
+  column-at-a-time, strided, and more than doubled the job (n=8 245.9 ms
+  against 123.2 before). Rewritten row-major with per-column accumulators and
+  the first-maximum tie rule preserved; then they were faster than the
+  transpose they replaced.
+- `pika_summary` lost `to_along` entirely: measurement, the profiles report
+  and `profile_sweep` all profile the axis in place. memcpy fell 6.4% -> 1.9%
+  in the profile.
+- The clip guard (`lit_guard`) is built lazily: only the band tracer reads it,
+  and the live path traces curves; the sequential max over every lit frame was
+  inside the summarize body of a job that never used it. Where it is built it
+  folds across cores (a max is exact and order-free).
+- `grays_from_frames` copies across cores, but only for 8+ frames: a 2-frame
+  job measured slower with the pool than without (58.5 -> 71.1 ms), so the
+  parallel path is gated and the sequential one kept below it.
+- The two profile maps (`summarize`'s and `profile_sweep`'s) compute per-pattern
+  profiles with `par_iter().collect()` (order-preserving) and still sum in
+  pattern order, so the sums are bit-identical.
+
+Measured, `flat-200mm-r2`, medians of 5, `OPENBLAS_NUM_THREADS=1`:
+
+| periods | session start | after step 2 |
+|---|---|---|
+| 2  | 122.0 ms | 59.1 ms |
+| 4  | 145.8 ms | 73.1 ms |
+| 8  | 188.4 ms | 105.4 ms |
+| 16 | 253.1 ms | 152.6 ms |
+
+1.66x at n=16. Live cycle re-measured after: 89 results in 20 s, cycle median
+0.23 s, GUI stall med 0.2 ms / p95 2.3 ms - unchanged in cadence, because the
+cadence is job time plus the 0.05 s gap and the job is no longer the whole
+story (busy 413/506 offers).
+
+**A probe flaw, recorded too:** `scratchpad/live_cycle_probe.py` reported 11
+live results against 87 for the same command, and it was not the engine. The
+window's USB presence poll (`_check_pop4_present`, app.py) drops a session
+whose scanner is gone from the bus - correct on a bench with a Pika, fatal for
+a replay on this hardware-less dev box, ~2 s in. The stack trace named
+`_on_sensor_lost -> _clear_pika -> _stop_live` at offer 51. The probe now
+stops `window._presence` before starting the stream; the app is untouched,
+because on the operator's bench the device is present and the poll is right.
+Lesson: a replay probe must neutralize hardware-presence logic or it measures
+its own bench.
+
+**Still on the table:** the rest of the hot list (signal_level's two reads per
+pixel, the convolutions inside the tiles, `summarize`'s body); `Gray` is f64
+and every pass re-reads it - switching it to f32 would halve that traffic,
+which is the remaining big lever, but it is a precision change, not an
+output-identical one, and needs its own parity pins and an operator decision;
+the assemble copy of five tile-result arrays; 120 fps streaming untested at
+app level.

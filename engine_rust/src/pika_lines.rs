@@ -29,7 +29,7 @@
 //!   weighted centroid near the predicted position, with rows refused
 //!   (and the refusal counted) when the window is empty, ties with a
 //!   rival peak, or sits on clipped pixels of the lit frame.
-use crate::pika_tracer::{line_axis, row_profile, Gray};
+use crate::pika_tracer::{column_profile, line_axis, row_profile, Gray};
 
 // The prototype's constants, carried because they are bench-tuned
 // behaviour, not implementation detail: MIN_LINE_PROMINENCE and
@@ -239,6 +239,77 @@ pub fn centroid_rows(
     out
 }
 
+/// Sub-pixel along-axis position in each across-axis index inside one
+/// window: [`centroid_rows`] with the axes exchanged, for scenes whose
+/// lines run along columns. Same order and same tie rule (a strict `>`
+/// keeps the first maximum, which is numpy argmax's tie), so the
+/// measurements are the transposed frame's measurements.
+pub fn centroid_columns(
+    pattern: &Gray,
+    lit: &Gray,
+    window: (isize, isize),
+    min_signal: f64,
+    saturated_at: f64,
+) -> CentroidRows {
+    let mut out = CentroidRows::default();
+    let first = window.0.max(0) as usize;
+    let last = (window.1 + 1).max(0) as usize;
+    let last = pattern.cols.min(last);
+    if last <= first {
+        return out;
+    }
+    let height = last - first;
+    let mut best = vec![f64::NEG_INFINITY; pattern.rows];
+    let mut peak_at = vec![0usize; pattern.rows];
+    // Row-major inside the window: each row is one contiguous slice, and
+    // within a row the columns run ascending, so the first maximum per
+    // row is the same one the transposed frame's argmax keeps. (The
+    // column-at-a-time traversal read the frame strided and missed cache
+    // on every pixel - measured 2026-12-07.)
+    for row in 0..pattern.rows {
+        let values = &pattern.values[row * pattern.cols..(row + 1) * pattern.cols];
+        for column in first..last {
+            let value = values[column];
+            if value > best[row] {
+                best[row] = value;
+                peak_at[row] = column - first;
+            }
+        }
+    }
+    for row in 0..pattern.rows {
+        let value = best[row];
+        if value <= min_signal {
+            continue;
+        }
+        let peak = peak_at[row];
+        if lit.at(row, first + peak) >= saturated_at {
+            // A clipped peak is flat: the parabola through it is
+            // whatever the clip left behind, not where the line is.
+            out.saturated.push(row);
+            continue;
+        }
+        if peak == 0 || peak == height - 1 {
+            // No wing to fit through: the peak is a window edge, so the
+            // line leaves the band and this row says nothing.
+            continue;
+        }
+        let left = pattern.at(row, first + peak - 1);
+        let right = pattern.at(row, first + peak + 1);
+        let denominator = left - 2.0 * value + right;
+        let mut offset = if denominator == 0.0 {
+            0.0
+        } else {
+            0.5 * (left - right) / denominator
+        };
+        if !(-1.0..=1.0).contains(&offset) {
+            offset = 0.0;
+        }
+        out.columns.push(row);
+        out.rows.push(first as f64 + peak as f64 + offset);
+    }
+    out
+}
+
 /// One line found in one observation: what the aggregation and the
 /// summary read. Field-for-field the prototype's measurement dict.
 #[derive(Clone, Debug, PartialEq)]
@@ -265,34 +336,61 @@ pub fn measure_pattern(
     saturated_at: f64,
     min_prominence: f64,
     min_separation: usize,
+    along_columns: bool,
 ) -> Vec<MeasuredLine> {
+    // `along_columns` profiles the axis the lines run along directly;
+    // it replaced the caller's transpose-or-clone of every frame into
+    // work orientation (32 full-frame copies a job, 13% of a
+    // single-threaded job, perf 2026-12-07). The measurements are the
+    // transposed frame's: same values, same order, same ties.
     let centers = line_centers(
-        &row_profile(pattern, min_signal),
+        &(if along_columns {
+            column_profile(pattern, min_signal)
+        } else {
+            row_profile(pattern, min_signal)
+        }),
         MIN_COLUMNS_PER_ROW,
         min_prominence,
         min_separation,
     );
+    let across_extent = if along_columns { pattern.cols } else { pattern.rows };
     let mut measured = Vec::new();
     for index in 0..centers.len() {
         let window = line_window(&centers, index);
-        // Clamped here rather than inside centroid_rows: the peak signal
-        // is read off the same window, and a center near row 0 gives a
+        // Clamped here rather than inside the centroid: the peak signal
+        // is read off the same window, and a center near 0 gives a
         // window whose lower half is off the frame.
         let window = (
             window.0.max(0),
-            window.1.min(pattern.rows as isize - 1),
+            window.1.min(across_extent as isize - 1),
         );
-        let found = centroid_rows(pattern, lit, window, min_signal, saturated_at);
+        let found = if along_columns {
+            centroid_columns(pattern, lit, window, min_signal, saturated_at)
+        } else {
+            centroid_rows(pattern, lit, window, min_signal, saturated_at)
+        };
         if found.rows.is_empty() {
             continue;
         }
         let first = window.0.max(0) as usize;
-        let last = window.1.min(pattern.rows as isize - 1) as usize;
+        let last = window.1.min(across_extent as isize - 1) as usize;
         let mut peak_signal = f64::NEG_INFINITY;
-        for row in first..=last {
-            for value in &pattern.values[row * pattern.cols..(row + 1) * pattern.cols] {
-                if *value > peak_signal {
-                    peak_signal = *value;
+        if along_columns {
+            for row in 0..pattern.rows {
+                let values =
+                    &pattern.values[row * pattern.cols..(row + 1) * pattern.cols];
+                for value in &values[first..=last] {
+                    if *value > peak_signal {
+                        peak_signal = *value;
+                    }
+                }
+            }
+        } else {
+            for row in first..=last {
+                for value in &pattern.values[row * pattern.cols..(row + 1) * pattern.cols] {
+                    if *value > peak_signal {
+                        peak_signal = *value;
+                    }
                 }
             }
         }
@@ -570,24 +668,33 @@ pub fn trace_lines(
         .map(|a| a.to_string())
         .unwrap_or_else(|| line_axis(values, min_signal, AXIS_CONTRAST_MARGIN));
     // In `work` the lines always run along it: `along` is a row of work,
-    // `across` is a position within that row.
-    let work = if axis == "vertical" {
-        values.clone()
+    // `across` is a position within that row. A vertical-axis frame needs
+    // no copy at all; the horizontal case transposes once into a local
+    // that outlives the borrows below.
+    let work_owned;
+    let work: &Gray = if axis == "vertical" {
+        values
     } else {
-        values.transposed()
+        work_owned = values.transposed();
+        &work_owned
     };
-    let lit_work = lit.map(|frame| {
-        debug_assert_eq!(
-            (frame.rows, frame.cols),
-            (values.rows, values.cols),
-            "the lit frame and the frame being traced must be the same shape"
-        );
-        if axis == "vertical" {
-            frame.clone()
-        } else {
-            frame.transposed()
+    let lit_work_owned;
+    let lit_work: Option<&Gray> = match lit {
+        None => None,
+        Some(frame) => {
+            debug_assert_eq!(
+                (frame.rows, frame.cols),
+                (values.rows, values.cols),
+                "the lit frame and the frame being traced must be the same shape"
+            );
+            if axis == "vertical" {
+                Some(frame)
+            } else {
+                lit_work_owned = frame.transposed();
+                Some(&lit_work_owned)
+            }
         }
-    });
+    };
     let extent = work.rows;
     let band = band.unwrap_or_else(|| TRACE_BAND.min(extent / 4).max(4));
 
@@ -673,7 +780,7 @@ pub fn trace_lines(
         start = stop;
     }
 
-    let finished = finish_tracks(&work, &tracks, min_signal, band, min_span, row_step, extent, lit_work.as_ref(), saturated_at);
+    let finished = finish_tracks(&work, &tracks, min_signal, band, min_span, row_step, extent, lit_work, saturated_at);
     (finished, axis)
 }
 
@@ -935,6 +1042,38 @@ mod tests {
     }
 
     #[test]
+    fn the_column_measurement_is_the_transposed_row_measurement() {
+        // measure_pattern grew an axis flag so its caller no longer has
+        // to transpose every frame into work orientation; the flag's
+        // measurement has to be the transposed frame's, field for field,
+        // on a frame whose lines run along columns.
+        let (rows, cols) = (64, 96);
+        let values: Vec<f64> = (0..rows * cols)
+            .map(|i| {
+                let c = i % cols;
+                let mut v = 0.0;
+                for k in 0..7 {
+                    let d = (c as f64 - (8.0 + 12.0 * k as f64)).abs();
+                    if d < 2.5 {
+                        v = (2.5 - d) * 40.0;
+                    }
+                }
+                v
+            })
+            .collect();
+        let pattern = Gray::new(rows, cols, values);
+        let lit = Gray::new(rows, cols, vec![200.0; rows * cols]);
+        let by_column = measure_pattern(&pattern, &lit, 1.0, SATURATED_AT,
+                                        MIN_LINE_PROMINENCE, MIN_LINE_SEPARATION, true);
+        let pt = pattern.transposed();
+        let lt = lit.transposed();
+        let by_row = measure_pattern(&pt, &lt, 1.0, SATURATED_AT,
+                                     MIN_LINE_PROMINENCE, MIN_LINE_SEPARATION, false);
+        assert!(!by_column.is_empty(), "the vertical lines must measure");
+        assert_eq!(by_column, by_row);
+    }
+
+    #[test]
     fn measure_pattern_reports_every_line_with_its_window() {
         // measure_pattern works in the orientation the row-profiling
         // finder needs: lines running across it, one row profile per
@@ -953,7 +1092,7 @@ mod tests {
             }
             frame
         };
-        let lines = measure_pattern(&pattern, &lit, 1.0, SATURATED_AT, MIN_LINE_PROMINENCE, MIN_LINE_SEPARATION);
+        let lines = measure_pattern(&pattern, &lit, 1.0, SATURATED_AT, MIN_LINE_PROMINENCE, MIN_LINE_SEPARATION, false);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].center, 20);
         assert_eq!(lines[1].center, 60);

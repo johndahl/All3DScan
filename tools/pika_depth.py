@@ -111,7 +111,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pika_replay import load_recording  # noqa: E402
+from pika_replay import load_recording, camera_tag_of as _camera_tag_of  # noqa: E402
 # The private names are deliberate: "are these runs one experiment" is a
 # question with one answer, and a second implementation of it in a second tool
 # is how the two start disagreeing about which captures are comparable.
@@ -1201,6 +1201,15 @@ def match_tracks_to_lines(tracks, lines, range_mm, distance_mm=None):
     best = None
     for anchor in range(len(ordered)):
         first_across, first_along, _track = representatives[0]
+        # NOTE (2026-12-06): a depth-parameterised walk (line j at
+        # shape_at(j) + B_j/d) was measured here: it fixed the
+        # shared-offset wall round on bench07-rerun-4 (8/8 tracks) and
+        # improved the flat-250 holdout, but unconditionally it changed
+        # the no-tape alias rerun-1 lands on (275 -> 184, both aliases
+        # of an untaped scene). It therefore runs only inside
+        # _walk_one_surface for scenes that carry a tape reading; the
+        # strict walk and every untaped scene stay on this historical
+        # walk bit-for-bit. Diagnosis stays in progress.md.
         offset = first_across - shape_at(ordered[anchor], first_along)
         if not math.isfinite(offset) or offset == 0.0:
             continue
@@ -1255,12 +1264,24 @@ SURFACE_RANGE_SLACK = 1.25
 SURFACE_RESIDUAL_TIE_PX = 5.0
 MAX_SURFACE_ROUNDS = 5
 
+# When the scene carries an operator tape reading, a round's candidates are
+# separated by |median - tape| instead of by residual: the constant-depth
+# surface hypothesis cannot tell a wrapped ball's arc from its own alias
+# (the locus is not constant-depth, and the alias sits inside the supported
+# range - bench07-rerun-4, 2026-12-06), but the tape reading says where the
+# foreground object is.  The tie band is the wrap's half-spread plus the
+# calibration's own error, not a fudge: two candidates within it are not
+# separated by the tape either.
+SURFACE_TAPE_TIE_MM = 30.0
 
-def _walk_one_surface(tracks, ordered, tolerance, gate, prior):
+
+def _walk_one_surface(tracks, ordered, tolerance, gate, prior, tape_mm=None):
     """One order-preserving walk over the still-undecoded tracks at one
-    shared offset, gated to `gate` depths. `prior` is the depth
-    interval already decoded in this scene; it only separates
-    candidate surfaces whose residuals tie."""
+    shared distance (line j at shape_at(j) + B_j/d), gated to `gate`
+    depths. `prior` is the depth interval already decoded in this scene;
+    it only separates candidates that the secondary score ties. `tape_mm`
+    is the operator tape reading for the scene, when there is one, and
+    replaces the residual as the secondary score when present."""
     representatives = []
     for index, track in enumerate(tracks):
         point = _track_representative(track)
@@ -1275,19 +1296,38 @@ def _walk_one_surface(tracks, ordered, tolerance, gate, prior):
         offset = first_across - shape_at(ordered[anchor], first_along)
         if not math.isfinite(offset) or offset == 0.0:
             continue
+        # The depth-parameterised prediction (line j at shape_at(j) +
+        # B_j/d) runs only for scenes that carry a tape reading: it is
+        # the configuration the taped bench procedure needs
+        # (bench07-rerun-4, 2026-12-06 - the shared-offset walk drops
+        # the arc tracks there), and without a tape the identity of a
+        # wrapped ball is under-determined anyway, so every untaped
+        # control stays on the historical shared-offset walk
+        # bit-for-bit (rerun-1, flat-250, the m5 fixtures).
+        parameterised = tape_mm is not None and math.isfinite(tape_mm)
+        distance = None
+        if parameterised:
+            distance = ordered[anchor]['coefficients'][1] / offset
+            if not math.isfinite(distance) or distance <= 0.0:
+                continue
         index = anchor
         matched = {}
         residual = 0.0
         implied = []
         for across, along, track_index in representatives:
-            while (index < len(ordered)
-                   and shape_at(ordered[index], along) + offset < across - tolerance):
+            if parameterised:
+                def pred(j, along=along, distance=distance):
+                    return (shape_at(ordered[j], along)
+                            + ordered[j]['coefficients'][1] / distance)
+            else:
+                def pred(j, along=along, offset=offset):
+                    return shape_at(ordered[j], along) + offset
+            while index < len(ordered) and pred(index) < across - tolerance:
                 index += 1
-            if (index < len(ordered)
-                    and abs(shape_at(ordered[index], along) + offset - across)
-                    <= tolerance):
-                residual += abs(shape_at(ordered[index], along) + offset - across)
-                implied.append(ordered[index]['coefficients'][1] / offset)
+            if index < len(ordered) and abs(pred(index) - across) <= tolerance:
+                residual += abs(pred(index) - across)
+                implied.append(distance if parameterised
+                               else ordered[index]['coefficients'][1] / offset)
                 matched[track_index] = ordered[index]['identity']
                 index += 1
         if not implied:
@@ -1296,6 +1336,12 @@ def _walk_one_surface(tracks, ordered, tolerance, gate, prior):
         median = implied[len(implied) // 2]
         if not gate[0] <= median <= gate[1]:
             continue
+        if tape_mm is not None and math.isfinite(tape_mm):
+            secondary = abs(median - tape_mm)
+            tie = SURFACE_TAPE_TIE_MM
+        else:
+            secondary = residual
+            tie = SURFACE_RESIDUAL_TIE_PX
 
         def gap(candidate_median):
             if prior is None:
@@ -1307,7 +1353,7 @@ def _walk_one_surface(tracks, ordered, tolerance, gate, prior):
                 return candidate_median - high
             return 0.0
 
-        candidate = (len(matched), residual, median, matched)
+        candidate = (len(matched), secondary, median, matched)
         if best is None:
             best = candidate
             continue
@@ -1315,7 +1361,7 @@ def _walk_one_surface(tracks, ordered, tolerance, gate, prior):
             if candidate[0] > best[0]:
                 best = candidate
             continue
-        if abs(candidate[1] - best[1]) > SURFACE_RESIDUAL_TIE_PX:
+        if abs(candidate[1] - best[1]) > tie:
             if candidate[1] < best[1]:
                 best = candidate
             continue
@@ -1324,14 +1370,18 @@ def _walk_one_surface(tracks, ordered, tolerance, gate, prior):
     return best
 
 
-def match_tracks_multi_surface(tracks, lines, range_mm, distance_mm=None):
+def match_tracks_multi_surface(tracks, lines, range_mm, distance_mm=None,
+                               tape_mm=None):
     """Match every track that can be matched, surfaces one round at a
     time. Returns a full [(track, identity)] assignment only when
     every track with a representative got one identity, so a
     single-surface scene takes exactly the historical path
     (match_tracks_to_lines, unchanged) and every refusal and
     rank-fallback path is what it was before. Returns None when some
-    track could not be placed by any surface."""
+    track could not be placed by any surface. `tape_mm` is the
+    operator tape reading, when the scene carries one: it separates
+    rounds whose candidates the residual cannot (a wrapped ball and
+    its alias), and does nothing else."""
     strict = match_tracks_to_lines(tracks, lines, range_mm, distance_mm)
     if (strict is not None
             and all(identity is not None for _track, identity in strict)):
@@ -1358,7 +1408,8 @@ def match_tracks_multi_surface(tracks, lines, range_mm, distance_mm=None):
         prior = None
         if surfaces:
             prior = (min(surfaces), max(surfaces))
-        round_result = _walk_one_surface(remaining, ordered, tolerance, gate, prior)
+        round_result = _walk_one_surface(remaining, ordered, tolerance, gate,
+                                         prior, tape_mm)
         if round_result is None:
             return None
         matched, _residual, median, assignment = round_result
@@ -1485,15 +1536,12 @@ def camera_tag_of(entry):
     400 mm), so a per-camera fit uses it to name a fan group, not to
     decide which camera a live scene came from - there the lines'
     positions do the deciding, against the fitted cameras.
+
+    The implementation lives in pika_replay so the scene tool can read the
+    same tag without importing this module back (pika_depth imports
+    pika_scene; pika_scene must not import pika_depth).
     """
-    tags = {}
-    for record in (entry.get('metadata') or {}).get('records') or []:
-        fields = record.get('fields') or []
-        if len(fields) > 1 and isinstance(fields[1], int):
-            tags[fields[1]] = tags.get(fields[1], 0) + 1
-    if not tags:
-        return None
-    return max(sorted(tags), key=lambda tag: tags[tag])
+    return _camera_tag_of(entry)
 
 
 def load_store_intrinsics(path):
@@ -1543,12 +1591,23 @@ def summaries_by_camera(paths, control=None, min_signal=None,
     (`observation_select`), and named from the tag; a tag the device
     does not know gets a name that says so out loud.
 
-    The tag tracks frame content imperfectly at distance (measured at
-    200 mm: 14 of 16 tagged frames carried the content the fit
-    assigns to that camera, 2 carried the other's). The least-squares
-    fit absorbs a minority of mislabeled frames; a live scene is
-    routed by content against the fitted cameras, not by tag. The
+    The two IR cameras share one DOE fan: measured on the walk captures,
+    the per-tag difference shows the SAME seven line columns at the SAME
+    amplitudes under both tags (flat-250: 291/381/469/555/641/731/823
+    under each; flat-150 likewise), i.e. under one pixel of parallax.
+    The tag is therefore the only camera identifier, and the content
+    cannot contradict it: per-tag grouping is content-consistent by
+    construction. The earlier idea of routing frames by content against
+    the fitted cameras (and the 14-of-16 measurement that fed it) is
+    dead - with a shared fan there is nothing for content to route. The
     notes report per capture how many observations each camera got.
+
+    A per-frame content gate was tried and reverted (2026-12-06): with
+    the shared fan it is impossible in principle (no positional
+    signature separates the cameras), and the orthogonal-grid hypothesis
+    it started from was refuted by line_axis ('vertical' on every
+    per-tag difference of all ten walk captures and both ball tags). See
+    progress.md.
     """
     by_camera = {}
     notes = []
@@ -1689,7 +1748,7 @@ def build_camera_calibration(by_camera, notes, holdout_mm=None,
     return calibration
 
 
-def reconstruct(summary, calibration, distance_mm=None):
+def reconstruct(summary, calibration, distance_mm=None, tape_mm=None):
     """One scene summary put through a calibration, per camera when the
     calibration knows the cameras.
 
@@ -1709,11 +1768,13 @@ def reconstruct(summary, calibration, distance_mm=None):
     """
     cameras = calibration.get('cameras') or []
     if not cameras:
-        return _reconstruct_single_camera(summary, calibration, distance_mm)
+        return _reconstruct_single_camera(summary, calibration, distance_mm,
+                                          tape_mm)
     best = None
     for camera in cameras:
         single = _camera_sub_calibration(calibration, camera)
-        result = _reconstruct_single_camera(summary, single, distance_mm)
+        result = _reconstruct_single_camera(summary, single, distance_mm,
+                                            tape_mm)
         matched = (result.get('matching') or {}).get('matched', 0)
         key = (len(result.get('points') or []), matched)
         if best is None or key > best[0]:
@@ -1754,7 +1815,8 @@ def _camera_sub_calibration(calibration, camera):
     }
 
 
-def _reconstruct_single_camera(summary, calibration, distance_mm=None):
+def _reconstruct_single_camera(summary, calibration, distance_mm=None,
+                               tape_mm=None):
     """One scene summary's traced positions, put through one calibration.
 
     Returns {'status', 'points', 'rejected', 'counts', 'problems'}. A whole
@@ -1803,7 +1865,8 @@ def _reconstruct_single_camera(summary, calibration, distance_mm=None):
     # decoding - and never as a blanket fallback for a shifted rank.
     tracks = list(summary.get('tracks') or [])
     limits = supported_range(calibration)
-    assignment = match_tracks_multi_surface(tracks, lines, limits, distance_mm)
+    assignment = match_tracks_multi_surface(tracks, lines, limits, distance_mm,
+                                            tape_mm)
     if assignment is None:
         # Partial credit for the refusal text: the single-surface
         # walk's partial assignment is what the old message named.
@@ -2695,6 +2758,12 @@ def main(argv=None):
     ap.add_argument('--distance-mm', type=float,
                     help='the tape distance of the target, to score a '
                          'reconstruction against')
+    ap.add_argument('--tape-mm', type=float, default=None,
+                    help='the operator tape reading for the scene, when it is '
+                         'the front pole of a foreground object rather than the '
+                         'single surface of a flat target: separates multi-'
+                         'surface rounds the residual cannot (a wrapped ball '
+                         'and its alias) and does nothing else')
     ap.add_argument('--intrinsics',
                     help='a pika_calibration.py manifest to read the depth '
                          'intrinsics (property 4027) from')
@@ -2822,7 +2891,8 @@ def reconstruct_main(args):
     distance = _usable_distance(args.distance_mm
                                 if args.distance_mm is not None
                                 else summary.get('distance_mm'))
-    result = reconstruct(summary, calibration, distance_mm=distance)
+    result = reconstruct(summary, calibration, distance_mm=distance,
+                         tape_mm=args.tape_mm)
     if args.out:
         if not os.path.isdir(args.out):
             os.makedirs(args.out)

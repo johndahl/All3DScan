@@ -37,7 +37,9 @@ use crate::pika_lines::{
     DEFAULT_MIN_SIGNAL, MIN_COLUMNS_PER_ROW, MIN_LINE_SEPARATION, TRACE_AMBIGUOUS_RATIO,
     TRACE_MAX_JUMP, TRACE_MIN_SPAN, TRACE_ROW_STEP, TRACE_SEARCH,
 };
-use crate::pika_tracer::{line_axis, row_profile, trace_curves, CurveTrack, Gray};
+use rayon::prelude::*;
+
+use crate::pika_tracer::{column_profile, line_axis, row_profile, trace_curves, CurveTrack, Gray};
 
 /// The threshold is this times the scene's 99th percentile. Chosen on
 /// the bench: high enough to ignore the flood, low enough to keep the
@@ -79,25 +81,97 @@ fn percentile_linear(sorted: &[f64], q: f64) -> f64 {
 /// difference of 230 no matter how dim the scene is, so including them
 /// sets the level from the clip rather than from the scene.
 pub fn signal_level(patterns: &[Gray], lit_frames: &[Gray], saturated_at: f64) -> Option<f64> {
-    let mut levels = Vec::new();
-    for (index, pattern) in patterns.iter().enumerate() {
-        let lit = lit_frames.get(index);
-        let mut usable: Vec<f64> = pattern
-            .values
-            .iter()
-            .enumerate()
-            .filter(|(at, value)| {
-                **value < saturated_at
-                    && lit.map_or(true, |frame| frame.values[*at] < saturated_at)
-            })
-            .map(|(_, value)| *value)
-            .collect();
-        if usable.is_empty() {
-            continue;
-        }
-        usable.sort_by(|a, b| a.total_cmp(b));
-        levels.push(percentile_linear(&usable, 99.0));
-    }
+    // One observation's level is independent of the others, so the
+    // collection and selection run on every core (measured 2026-12-07:
+    // this loop, with the transpose and the measure, was most of a live
+    // job). The levels keep observation order and the mean sums them in
+    // that order, so the number is bit-for-bit the sequential one.
+    let levels: Vec<f64> = patterns
+        .par_iter()
+        .enumerate()
+        .filter_map(|(index, pattern)| {
+            let lit = lit_frames.get(index);
+            // A live pattern is the difference of two 8-bit buffers, so
+            // every value is an integer in [-255, 255] and the level is a
+            // 511-bin histogram instead of a million floats gathered into
+            // a Vec per observation (measured 2026-12-07: that Vec and
+            // its selection were a third of the live job). Anything not
+            // an integer in range - a control mean subtracted off, say -
+            // falls through to the selection path, exact for any values.
+            // The selection is by two partial selections, not a full sort:
+            // the sort was over a million floats per observation and was
+            // the second hottest thing in a live reconstruction (measured
+            // 2026-12-07, 17% of samples across its two recursive halves).
+            let mut counts = [0u64; 511];
+            let mut total = 0u64;
+            let mut integral = true;
+            for (at, value) in pattern.values.iter().enumerate() {
+                if *value >= saturated_at {
+                    continue;
+                }
+                if lit.is_some_and(|frame| frame.values[at] >= saturated_at) {
+                    continue;
+                }
+                if value.fract() != 0.0 || *value < -255.0 || *value > 255.0 {
+                    integral = false;
+                    break;
+                }
+                counts[(*value as i64 + 255) as usize] += 1;
+                total += 1;
+            }
+            if integral && total > 0 {
+                let rank = 99.0 / 100.0 * (total as f64 - 1.0);
+                let lower = rank.floor() as u64;
+                let upper = rank.ceil() as u64;
+                let mut acc = 0u64;
+                let mut lo = f64::NAN;
+                let mut hi = f64::NAN;
+                for (bin, count) in counts.iter().enumerate() {
+                    if *count == 0 {
+                        continue;
+                    }
+                    let start = acc;
+                    acc += count;
+                    if lo.is_nan() && start <= lower && lower < acc {
+                        lo = bin as f64 - 255.0;
+                    }
+                    if hi.is_nan() && start <= upper && upper < acc {
+                        hi = bin as f64 - 255.0;
+                    }
+                    if !lo.is_nan() && !hi.is_nan() {
+                        break;
+                    }
+                }
+                return Some(lo + (hi - lo) * (rank - lower as f64));
+            }
+            let mut usable: Vec<f64> = pattern
+                .values
+                .iter()
+                .enumerate()
+                .filter(|(at, value)| {
+                    **value < saturated_at
+                        && lit.map_or(true, |frame| frame.values[*at] < saturated_at)
+                })
+                .map(|(_, value)| *value)
+                .collect();
+            if usable.is_empty() {
+                return None;
+            }
+            let rank = 99.0 / 100.0 * (usable.len() as f64 - 1.0);
+            let lower = rank.floor() as usize;
+            let upper = rank.ceil() as usize;
+            usable.select_nth_unstable_by(lower, |a, b| a.total_cmp(b));
+            let lo = usable[lower];
+            let hi = if upper == lower {
+                lo
+            } else {
+                let rest = &mut usable[lower..];
+                rest.select_nth_unstable_by(upper - lower, |a, b| a.total_cmp(b));
+                rest[upper - lower]
+            };
+            Some(lo + (hi - lo) * (rank - lower as f64))
+        })
+        .collect();
     if levels.is_empty() {
         return None;
     }
@@ -129,7 +203,8 @@ pub struct SweepRow {
 /// a count that holds across the sweep is a property of the scene, and
 /// a count that runs from nineteen to three is a property of the knob.
 pub fn profile_sweep(
-    along_patterns: &[Gray],
+    patterns: &[Gray],
+    along_columns: bool,
     level: Option<f64>,
     min_prominence: f64,
     min_separation: usize,
@@ -137,9 +212,15 @@ pub fn profile_sweep(
     let mut swept = Vec::new();
     for multiple in PROFILE_SWEEP {
         let threshold = threshold_from_level(level, multiple);
-        let profiles: Vec<Vec<f64>> = along_patterns
-            .iter()
-            .map(|pattern| row_profile(pattern, threshold))
+        let profiles: Vec<Vec<f64>> = patterns
+            .par_iter()
+            .map(|pattern| {
+                if along_columns {
+                    column_profile(pattern, threshold)
+                } else {
+                    row_profile(pattern, threshold)
+                }
+            })
             .collect();
         if profiles.is_empty() {
             break;
@@ -1028,20 +1109,34 @@ pub fn summarize(
         lit_frames.len(),
         "an observation needs the lit buffer its difference came from"
     );
-    let mut patterns: Vec<Gray> = patterns.to_vec();
+    // The control subtraction is the only place that mutates the
+    // patterns, and the live path passes no control - so on that path
+    // the slices are borrowed, not copied. The copies were a few
+    // hundred megabytes of f64 per job, which on 2026-12-07 measured
+    // as half of the live job's memory traffic.
     let mut control = ControlNote::default();
-    if let Some(control_mean) = control_mean {
-        if !patterns.is_empty() {
-            let mean = mean_pattern(&patterns, height, width);
-            control.correlation = correlation(&mean, control_mean);
-            for pattern in patterns.iter_mut() {
-                for (value, standing) in pattern.values.iter_mut().zip(&control_mean.values) {
+    let owned_patterns: Option<Vec<Gray>>;
+    let patterns: &[Gray] = if let Some(mean) = control_mean {
+        if patterns.is_empty() {
+            owned_patterns = None;
+            patterns
+        } else {
+            let mut owned = patterns.to_vec();
+            let pattern_mean = mean_pattern(&owned, height, width);
+            control.correlation = correlation(&pattern_mean, mean);
+            for pattern in owned.iter_mut() {
+                for (value, standing) in pattern.values.iter_mut().zip(&mean.values) {
                     *value -= standing;
                 }
             }
-            control.pattern_mean_after = Some(mean_of_means(&patterns));
+            control.pattern_mean_after = Some(mean_of_means(&owned));
+            owned_patterns = Some(owned);
+            owned_patterns.as_deref().unwrap()
         }
-    }
+    } else {
+        owned_patterns = None;
+        patterns
+    };
     let level = signal_level(&patterns, lit_frames, saturated_at);
     let threshold = match min_signal {
         None => threshold_from_level(level, SIGNAL_OVER_P99),
@@ -1053,17 +1148,19 @@ pub fn summarize(
     // profiled along the wrong axis the count that comes back is the
     // profile's own texture (measured at 192=0: 107 where seven run).
     let axis = line_axis(&full_mean, threshold, 1.5);
-    let to_along = |frame: &Gray| -> Gray {
-        if axis == "vertical" { frame.transposed() } else { frame.clone() }
-    };
-    let along_patterns: Vec<Gray> = patterns.iter().map(to_along).collect();
-    let along_lit: Vec<Gray> = lit_frames.iter().map(to_along).collect();
-
-    let measured: Vec<Vec<MeasuredLine>> = along_patterns
-        .iter()
-        .zip(along_lit.iter())
+    // The measurement and the profile reports below profile the axis the
+    // lines run along; passing the axis to them removed the per-frame
+    // transpose-or-clone that put every frame into work orientation:
+    // 32 full-frame copies a job, 13% of a single-threaded job (perf
+    // 2026-12-07). The column profile counts the same values in the same
+    // order, so the measurements are the transposed frame's.
+    let along_columns = axis == "vertical";
+    let measured: Vec<Vec<MeasuredLine>> = patterns
+        .par_iter()
+        .zip(lit_frames.par_iter())
         .map(|(pattern, lit)| {
-            measure_pattern(pattern, lit, threshold, saturated_at, min_prominence, min_separation)
+            measure_pattern(pattern, lit, threshold, saturated_at, min_prominence,
+                            min_separation, along_columns)
         })
         .collect();
     // Which fan each observation shows, before anything is merged. A
@@ -1110,15 +1207,20 @@ pub fn summarize(
     // fans" is the two IR cameras alternating frames, each showing its
     // own view of one DOE fan; averaging across them would average two
     // viewpoints of one pattern - still exactly as wrong.)
+    let owned_lit: Option<Vec<Gray>>;
     let phase_patterns: Vec<Gray> = if selecting {
         keep.iter().map(|&index| patterns[index].clone()).collect()
     } else {
-        patterns.clone()
+        patterns.to_vec()
     };
-    let phase_lit: Vec<Gray> = if selecting {
-        keep.iter().map(|&index| lit_frames[index].clone()).collect()
+    // As above: with nothing selected out, the lit phase is the lit
+    // frames themselves, borrowed.
+    let phase_lit: &[Gray] = if selecting {
+        owned_lit = Some(keep.iter().map(|&index| lit_frames[index].clone()).collect());
+        owned_lit.as_deref().unwrap()
     } else {
-        lit_frames.to_vec()
+        owned_lit = None;
+        lit_frames
     };
     let phase_pattern: Gray =
         if selecting { mean_pattern(&phase_patterns, height, width) } else { full_mean.clone() };
@@ -1132,12 +1234,40 @@ pub fn summarize(
         // put at each position, not the mean: one clipped observation
         // contaminates that position's mean, and the mean is what is
         // being traced.
-        let lit_guard = if phase_lit.is_empty() {
-            None
-        } else {
+        // The clip guard - the brightest lit pixel any observation put
+        // at each position, not the mean: one clipped observation
+        // contaminates that position's mean, and the mean is what is
+        // being traced. Built lazily: only the band tracer reads it, and
+        // the live path traces curves (measured 2026-12-07: the
+        // sequential scan over every lit frame sat inside the summarize
+        // body of a curves job that never used it).
+        let build_lit_guard = || -> Option<Gray> {
+            if phase_lit.is_empty() {
+                return None;
+            }
             let mut guard = phase_lit[0].clone();
-            for frame in &phase_lit[1..] {
-                for (guard_value, value) in guard.values.iter_mut().zip(&frame.values) {
+            // A max is exact and order-free, so the fold runs across
+            // cores instead of scanning every lit frame on one.
+            let folds: Vec<Gray> = phase_lit[1..]
+                .par_iter()
+                .fold(
+                    || phase_lit[1].clone(),
+                    |mut acc, frame| {
+                        for (guard_value, value) in
+                            acc.values.iter_mut().zip(&frame.values)
+                        {
+                            if *value > *guard_value {
+                                *guard_value = *value;
+                            }
+                        }
+                        acc
+                    },
+                )
+                .collect();
+            for fold in &folds {
+                for (guard_value, value) in
+                    guard.values.iter_mut().zip(&fold.values)
+                {
                     if *value > *guard_value {
                         *guard_value = *value;
                     }
@@ -1161,6 +1291,7 @@ pub fn summarize(
                 tracks.push((SummaryTrack::Curve(Box::new(curve)), repeat));
             }
         } else {
+            let lit_guard = build_lit_guard();
             let (bands, _track_axis) = trace_lines(
                 &phase_pattern,
                 threshold,
@@ -1189,9 +1320,15 @@ pub fn summarize(
 
     // The shape of the profile, which is what says whether this scene
     // is a set of separated lines at all.
-    let profiles: Vec<Vec<f64>> = along_patterns
-        .iter()
-        .map(|pattern| row_profile(pattern, threshold))
+    let profiles: Vec<Vec<f64>> = patterns
+        .par_iter()
+        .map(|pattern| {
+            if along_columns {
+                column_profile(pattern, threshold)
+            } else {
+                row_profile(pattern, threshold)
+            }
+        })
         .collect();
     let profile = if profiles.is_empty() {
         // The prototype's fallback is height-length even for a
@@ -1211,7 +1348,7 @@ pub fn summarize(
         profile
     };
     let shape = pattern_shape(&full_mean, threshold, width);
-    let sweep = profile_sweep(&along_patterns, level, min_prominence, min_separation);
+    let sweep = profile_sweep(&patterns, along_columns, level, min_prominence, min_separation);
 
     // The fans the observations fit, and which one was summarised. The
     // rounding is the report's: a fan pitch of 87.543 px says nothing a
@@ -1340,6 +1477,46 @@ mod tests {
         };
         let level = signal_level(std::slice::from_ref(&pattern), std::slice::from_ref(&lit), 250.0);
         assert_eq!(level, Some(10.0), "the clip set the level");
+    }
+
+    #[test]
+    fn the_level_picks_its_order_statistics_exactly_as_a_sort_would() {
+        // The partial selection is an optimisation over the full sort, so
+        // on ties, clips and single-pixel patterns it must return the
+        // same number the sorted reference percentile does.
+        let mut state = 0x243F_6A88_1234_5678u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as u64
+        };
+        for (rows, cols) in [(1, 1), (2, 3), (37, 41)] {
+            let mut pattern = gray(rows, cols, 0.0);
+            for value in pattern.values.iter_mut() {
+                let roll = next() % 100;
+                *value = if roll == 0 {
+                    252.0 // clipped: filtered out of the level
+                } else if roll < 30 {
+                    roll as f64 // ties, deliberately
+                } else if roll < 40 {
+                    (roll % 7) as f64 / 2.0 // not an integer: the fallback
+                } else {
+                    (roll % 7) as f64
+                };
+            }
+            let usable: Vec<f64> = pattern
+                .values
+                .iter()
+                .copied()
+                .filter(|value| *value < 250.0)
+                .collect();
+            let mut sorted = usable.clone();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let level = signal_level(std::slice::from_ref(&pattern), &[gray(rows, cols, 0.0)], 250.0);
+            let want = percentile_linear(&sorted, 99.0);
+            assert!((level.unwrap() - want).abs() < 1e-12, "{rows}x{cols}: {level:?} vs {want:?}");
+        }
     }
 
     #[test]

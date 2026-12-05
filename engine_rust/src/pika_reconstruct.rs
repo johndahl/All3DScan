@@ -735,6 +735,15 @@ pub const SURFACE_RANGE_SLACK: f64 = 1.25;
 /// stereo gate (Milestone 12 item 7) can.
 pub const SURFACE_RESIDUAL_TIE_PX: f64 = 5.0;
 
+/// When the scene carries an operator tape reading, a round's candidates
+/// are separated by |median - tape| instead of by residual: the
+/// constant-depth surface hypothesis cannot tell a wrapped ball's arc
+/// from its own alias (the locus is not constant-depth, and the alias
+/// sits inside the supported range - bench07-rerun-4, 2026-12-06), but
+/// the tape reading says where the foreground object is. The tie band
+/// is the wrap's half-spread plus the calibration's own error.
+pub const SURFACE_TAPE_TIE_MM: f64 = 30.0;
+
 /// Surfaces one scene may be built from before the decode gives up.
 /// Bench scenes so far: wall + desk + ball = 3.
 pub const MAX_SURFACE_ROUNDS: usize = 5;
@@ -744,7 +753,9 @@ pub const MAX_SURFACE_ROUNDS: usize = 5;
 /// that offset implies.
 struct SurfaceRound {
     matched: usize,
-    residual: f64,
+    /// The score the round's candidates are separated by: residual,
+    /// or |median - tape| when the scene carries a tape reading.
+    secondary: f64,
     median: f64,
     assignment: BTreeMap<usize, String>,
 }
@@ -774,6 +785,7 @@ fn walk_one_surface(
     tolerance: f64,
     gate: (f64, f64),
     prior: Option<(f64, f64)>,
+    tape_mm: Option<f64>,
 ) -> Option<SurfaceRound> {
     let mut representatives: Vec<(f64, f64, usize)> = Vec::new();
     for (index, track) in tracks {
@@ -787,25 +799,50 @@ fn walk_one_surface(
     let mut best: Option<SurfaceRound> = None;
     for anchor in 0..ordered.len() {
         let (first_across, first_along, _) = representatives[0];
+        // The depth-parameterised prediction (line j at shape_at(j) +
+        // B_j/d) runs only for scenes that carry a tape reading: it is
+        // the configuration the taped bench procedure needs
+        // (bench07-rerun-4, 2026-12-06 - the shared-offset walk drops
+        // the arc tracks there), and without a tape the identity of a
+        // wrapped ball is under-determined anyway, so every untaped
+        // control stays on the historical shared-offset walk
+        // bit-for-bit (rerun-1, flat-250, the m5 fixtures).
         let offset = first_across - shape_at(ordered[anchor], first_along);
         if !offset.is_finite() || offset == 0.0 {
             continue;
         }
+        let parameterised = matches!(tape_mm, Some(t) if t.is_finite());
+        let distance = if parameterised {
+            let d = ordered[anchor].coefficients[1] / offset;
+            if !d.is_finite() || d <= 0.0 {
+                continue;
+            }
+            d
+        } else {
+            0.0
+        };
         let mut index = anchor;
         let mut assignment: BTreeMap<usize, String> = BTreeMap::new();
         let mut residual = 0.0f64;
         let mut implied: Vec<f64> = Vec::new();
         for (across, along, track_index) in &representatives {
-            while index < ordered.len()
-                && shape_at(ordered[index], *along) + offset < *across - tolerance
-            {
+            let pred = |j: usize| -> f64 {
+                if parameterised {
+                    shape_at(ordered[j], *along) + ordered[j].coefficients[1] / distance
+                } else {
+                    shape_at(ordered[j], *along) + offset
+                }
+            };
+            while index < ordered.len() && pred(index) < *across - tolerance {
                 index += 1;
             }
-            if index < ordered.len()
-                && (shape_at(ordered[index], *along) + offset - *across).abs() <= tolerance
-            {
-                residual += (shape_at(ordered[index], *along) + offset - *across).abs();
-                implied.push(ordered[index].coefficients[1] / offset);
+            if index < ordered.len() && (pred(index) - *across).abs() <= tolerance {
+                residual += (pred(index) - *across).abs();
+                if parameterised {
+                    implied.push(distance);
+                } else {
+                    implied.push(ordered[index].coefficients[1] / offset);
+                }
                 assignment.insert(*track_index, ordered[index].identity.clone());
                 index += 1;
             }
@@ -818,9 +855,13 @@ fn walk_one_surface(
         if !(gate.0 <= median && median <= gate.1) {
             continue;
         }
+        let (secondary, tie) = match tape_mm {
+            Some(t) if t.is_finite() => ((median - t).abs(), SURFACE_TAPE_TIE_MM),
+            _ => (residual, SURFACE_RESIDUAL_TIE_PX),
+        };
         let candidate = SurfaceRound {
             matched: assignment.len(),
-            residual,
+            secondary,
             median,
             assignment,
         };
@@ -829,8 +870,8 @@ fn walk_one_surface(
             Some(current) => {
                 if candidate.matched != current.matched {
                     candidate.matched > current.matched
-                } else if (candidate.residual - current.residual).abs() > SURFACE_RESIDUAL_TIE_PX {
-                    candidate.residual < current.residual
+                } else if (candidate.secondary - current.secondary).abs() > tie {
+                    candidate.secondary < current.secondary
                 } else {
                     surface_prior_gap(candidate.median, prior)
                         < surface_prior_gap(current.median, prior)
@@ -854,6 +895,7 @@ pub fn match_tracks_multi_surface(
     lines: &[LineFit],
     range_mm: (f64, f64),
     distance_mm: Option<f64>,
+    tape_mm: Option<f64>,
 ) -> Option<Vec<(usize, Option<String>)>> {
     // One surface at the depth the scene already claims (or the plain
     // anchor walk): the whole historical path, unchanged, for every
@@ -894,7 +936,8 @@ pub fn match_tracks_multi_surface(
                 surfaces.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
             ))
         };
-        let round = walk_one_surface(&remaining, &ordered, tolerance, gate, prior)?;
+        let round = walk_one_surface(&remaining, &ordered, tolerance, gate, prior,
+                                     tape_mm)?;
         for (index, identity) in &round.assignment {
             decoded.insert(*index, identity.clone());
         }
@@ -1144,7 +1187,7 @@ pub fn reconstruct(
     // problem instead of crashing, which is the better failure for a
     // file the tools did not write.
     let matcher = limits.and_then(|limits| {
-        match_tracks_multi_surface(&tracks, &calibration.lines, limits, distance_mm).or_else(|| {
+        match_tracks_multi_surface(&tracks, &calibration.lines, limits, distance_mm, None).or_else(|| {
             // Partial credit for the refusal text: the single-surface
             // walk's partial assignment is what the old message named.
             match_tracks_to_lines(&tracks, &calibration.lines, limits, distance_mm)
@@ -1550,7 +1593,7 @@ mod tests {
         ];
         let limits = range_from_distances(&calibration.distances).unwrap();
         let assignment =
-            match_tracks_multi_surface(&tracks, &calibration.lines, limits, None)
+            match_tracks_multi_surface(&tracks, &calibration.lines, limits, None, None)
                 .expect("three surfaces");
         let named: BTreeMap<usize, String> = assignment
             .iter()
@@ -1648,6 +1691,49 @@ mod tests {
     }
 
     #[test]
+    fn tape_reading_separates_a_wrapped_ball_from_its_alias() {
+        // bench07-rerun-4, 2026-12-06: a wrapped ball's arc and its own
+        // alias tie on matched count and residual, and the tie falls to
+        // the first candidate (the alias); the operator tape reading is
+        // what separates them. Without a tape the walk keeps the
+        // historical (wrong) choice; with the taped front pole it places
+        // the ball.
+        let lines = vec![
+            line("line-0", 400.0, -44000.0, (0.0, 999.0)),
+            line("line-1", 488.0, -46000.0, (0.0, 999.0)),
+            line("line-2", 576.0, -48000.0, (0.0, 999.0)),
+            line("line-3", 664.0, -50000.0, (0.0, 999.0)),
+        ];
+        let tracks = vec![track(0, 400.0, 337.0), track(1, 400.0, 418.4)];
+        let limits = (110.0, 487.5);
+        // Pin the round walk itself: on a scene the strict single-surface
+        // path can also place whole, the rounds never run, so the tape
+        // prior is pinned at the walk it lives in.
+        let ordered = ordered_lines(&lines);
+        let refs: Vec<(usize, &TrackedLine)> =
+            tracks.iter().enumerate().collect();
+        let named = |round: Option<SurfaceRound>| -> Vec<String> {
+            round
+                .map(|round| {
+                    round
+                        .assignment
+                        .values()
+                        .cloned()
+                        .collect::<Vec<String>>()
+                })
+                .unwrap_or_default()
+        };
+        let without = walk_one_surface(&refs, &ordered, SURFACE_MATCH_TOLERANCE_PX,
+                                       limits, None, None);
+        assert_eq!(named(without), vec!["line-1".to_string(), "line-2".to_string()],
+                   "without a tape the alias wins on residual, as before");
+        let with = walk_one_surface(&refs, &ordered, SURFACE_MATCH_TOLERANCE_PX,
+                                    limits, None, Some(200.0));
+        assert_eq!(named(with), vec!["line-2".to_string(), "line-3".to_string()],
+                   "with the taped front pole the ball is placed");
+    }
+
+    #[test]
     fn a_single_surface_scene_never_sees_the_rounds() {
         // The rounds only run when the strict walk cannot place every
         // track. A scene it places must come back through the strict
@@ -1665,7 +1751,7 @@ mod tests {
         ];
         let limits = (180.0, 320.0);
         let strict = match_tracks_to_lines(&tracks, &lines, limits, None).unwrap();
-        let multi = match_tracks_multi_surface(&tracks, &lines, limits, None).unwrap();
+        let multi = match_tracks_multi_surface(&tracks, &lines, limits, None, None).unwrap();
         assert_eq!(strict, multi);
     }
 

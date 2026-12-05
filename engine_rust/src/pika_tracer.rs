@@ -25,6 +25,7 @@
 //! nearest-pixel sample, stable sorts on ties, and the median as the mean
 //! of the two middle values.
 
+use rayon::prelude::*;
 use std::cmp::Ordering;
 
 /// The Gaussian width the image is smoothed with before its second
@@ -110,11 +111,45 @@ impl Gray {
     /// pattern whose lines run left to right is put in the same orientation
     /// as one whose lines run top to bottom.
     pub fn transposed(&self) -> Gray {
-        let mut values = vec![0.0; self.values.len()];
-        for r in 0..self.rows {
-            for c in 0..self.cols {
-                values[c * self.rows + r] = self.at(r, c);
+        // Blocked, not the naive element walk: the naive loop writes one
+        // element per cache line and was a quarter of a live job
+        // (measured 2026-12-07). Each tile is loaded row by row (source
+        // contiguous) into L1 and stored column by column (destination
+        // contiguous), so neither side walks a cache line per element.
+        // The destination is uninitialised rather than zeroed: the tile
+        // loop writes every index exactly once, and vec![0.0; n] was
+        // memsetting the whole buffer just to overwrite it.
+        const TILE: usize = 32;
+        let len = self.values.len();
+        let mut storage: Vec<std::mem::MaybeUninit<f64>> = Vec::with_capacity(len);
+        let mut tile = [0.0f64; TILE * TILE];
+        let values: Vec<f64>;
+        // SAFETY: length set to match capacity, and every element is
+        // written by the tile loop below before `storage` is read or
+        // handed to Gray.
+        unsafe {
+            storage.set_len(len);
+            for r0 in (0..self.rows).step_by(TILE) {
+                let rh = TILE.min(self.rows - r0);
+                for c0 in (0..self.cols).step_by(TILE) {
+                    let cw = TILE.min(self.cols - c0);
+                    for r in 0..rh {
+                        let src = (r0 + r) * self.cols + c0;
+                        tile[r * TILE..r * TILE + cw]
+                            .copy_from_slice(&self.values[src..src + cw]);
+                    }
+                    for c in 0..cw {
+                        let base = (c0 + c) * self.rows + r0;
+                        for r in 0..rh {
+                            storage[base + r].write(tile[r * TILE + c]);
+                        }
+                    }
+                }
             }
+            // A transmute, not from_raw_parts: the storage Vec still
+            // owns the buffer, and re-wrapping the pointer would let
+            // both free it (measured the hard way: tcache double free).
+            values = std::mem::transmute(storage);
         }
         Gray {
             rows: self.cols,
@@ -389,20 +424,26 @@ fn convolve_axis_multi<T: Scalar>(
     kernels: &[&[T]],
     axis: usize,
     outs: &mut [&mut Vec<T>],
+    r0: usize,
+    r1: usize,
 ) {
     debug_assert!(!kernels.is_empty() && kernels.len() == outs.len());
+    debug_assert!(r0 <= r1 && r1 <= rows);
     let m = kernels[0].len();
     for kernel in kernels {
         debug_assert_eq!(kernel.len(), m);
     }
     let radius = (m - 1) / 2;
+    // Only the output rows of the range are written: the callers tile the
+    // rows so the maps stay in cache. Every output row's taps are exactly
+    // the whole-frame sweep's - same source rows, same clamps, same order.
     for out in outs.iter_mut() {
-        out.resize(rows * cols, T::ZERO);
+        out.resize((r1 - r0) * cols, T::ZERO);
     }
     if axis == 0 {
-        for r in 0..rows {
+        for r in r0..r1 {
             for (out, kernel) in outs.iter_mut().zip(kernels) {
-                let out_row = &mut out[r * cols..(r + 1) * cols];
+                let out_row = &mut out[(r - r0) * cols..(r - r0 + 1) * cols];
                 let source = (r as isize + (m - 1) as isize - radius as isize)
                     .clamp(0, rows as isize - 1) as usize;
                 let src = &data[source * cols..source * cols + cols];
@@ -416,7 +457,7 @@ fn convolve_axis_multi<T: Scalar>(
                 let src = &data[source * cols..source * cols + cols];
                 for (out, kernel) in outs.iter_mut().zip(kernels) {
                     let weight = kernel[k];
-                    let out_row = &mut out[r * cols..(r + 1) * cols];
+                    let out_row = &mut out[(r - r0) * cols..(r - r0 + 1) * cols];
                     for (o, s) in out_row.iter_mut().zip(src) {
                         *o += weight * *s;
                     }
@@ -424,10 +465,10 @@ fn convolve_axis_multi<T: Scalar>(
             }
         }
     } else if cols > 2 * radius {
-        for r in 0..rows {
+        for r in r0..r1 {
             let row = &data[r * cols..(r + 1) * cols];
             for (out, kernel) in outs.iter_mut().zip(kernels) {
-                let out_row = &mut out[r * cols..(r + 1) * cols];
+                let out_row = &mut out[(r - r0) * cols..(r - r0 + 1) * cols];
                 let shift = (m - 1) as isize - radius as isize;
                 let weight = kernel[0];
                 for c in radius..cols - radius {
@@ -438,14 +479,14 @@ fn convolve_axis_multi<T: Scalar>(
                 let shift = (m - 1 - k) as isize - radius as isize;
                 for (out, kernel) in outs.iter_mut().zip(kernels) {
                     let weight = kernel[k];
-                    let out_row = &mut out[r * cols..(r + 1) * cols];
+                    let out_row = &mut out[(r - r0) * cols..(r - r0 + 1) * cols];
                     for c in radius..cols - radius {
                         out_row[c] += weight * row[(c as isize + shift) as usize];
                     }
                 }
             }
             for (out, kernel) in outs.iter_mut().zip(kernels) {
-                let out_row = &mut out[r * cols..(r + 1) * cols];
+                let out_row = &mut out[(r - r0) * cols..(r - r0 + 1) * cols];
                 for c in 0..cols {
                     if c >= radius && c < cols - radius {
                         continue;
@@ -461,7 +502,7 @@ fn convolve_axis_multi<T: Scalar>(
             }
         }
     } else {
-        for r in 0..rows {
+        for r in r0..r1 {
             for c in 0..cols {
                 for (out, kernel) in outs.iter_mut().zip(kernels) {
                     let mut sum = T::ZERO;
@@ -470,7 +511,7 @@ fn convolve_axis_multi<T: Scalar>(
                             .clamp(0, cols as isize - 1) as usize;
                         sum += kernel[k] * data[r * cols + source];
                     }
-                    out[r * cols + c] = sum;
+                    out[(r - r0) * cols + c] = sum;
                 }
             }
         }
@@ -509,7 +550,11 @@ fn smooth_deriv_into<T: Scalar>(
 /// [`ridge_points`] reentrantly, so the single borrow per call is enough.
 #[derive(Default)]
 struct TracerScratch {
-    src: Vec<f32>,
+    // Row-tile-local maps: at the tile height below they live in cache
+    // inside the tile that wrote them, and the column passes and the
+    // Hessian read each of them there instead of streaming a whole-frame
+    // map through memory and back. One arena per thread: the ladder's
+    // tiles run in parallel, each in its own.
     rg: Vec<f32>,
     rg1: Vec<f32>,
     rg2: Vec<f32>,
@@ -518,7 +563,6 @@ struct TracerScratch {
     lxy: Vec<f32>,
     lx: Vec<f32>,
     ly: Vec<f32>,
-    tmp: Vec<f32>,
     strength: Vec<f32>,
     nx: Vec<f32>,
     ny: Vec<f32>,
@@ -530,6 +574,23 @@ struct TracerScratch {
     best_nx: Vec<f32>,
     best_ny: Vec<f32>,
 }
+
+/// One tile's finished ladder: its element range's running best and the
+/// keep flags after the finite pass. The caller assembles them in row
+/// order; the tiles themselves never see each other's elements.
+struct TileResult {
+    best: Vec<f32>,
+    best_offset: Vec<f32>,
+    best_nx: Vec<f32>,
+    best_ny: Vec<f32>,
+    keep: Vec<bool>,
+}
+
+/// Rows per ladder tile. Three maps of `RIDGE_TILE_ROWS x cols` f32 at the
+/// Pika's 1280 columns is ~245 kB, which is what the row pass writes and the
+/// fused column taps read inside the same tile; the whole-frame maps this
+/// replaced were nine buffers of 4.9 MB each. Measured 2026-12-07.
+const RIDGE_TILE_ROWS: usize = 16;
 
 thread_local! {
     static SCRATCH: std::cell::RefCell<TracerScratch> =
@@ -564,114 +625,157 @@ pub fn ridge_points(
     }
     let floor_norm = min_strength * sigma * sigma;
     let amp = amp_floor.unwrap_or(f64::NEG_INFINITY) as f32;
-    SCRATCH.with(|cell| {
-        let sc = &mut *cell.borrow_mut();
-        let n = rows * cols;
-        sc.src.resize(n, 0.0);
-        for (to, from) in sc.src.iter_mut().zip(image.values.iter()) {
-            *to = *from as f32;
-        }
-        sc.strength.resize(n, 0.0);
-        sc.nx.resize(n, 0.0);
-        sc.ny.resize(n, 0.0);
-        sc.offset.resize(n, 0.0);
-        sc.keep.resize(n, false);
-        sc.cur.resize(n, false);
-        sc.best.resize(n, f32::NEG_INFINITY);
-        // resize only fills *new* elements; the arena persists between
-        // frames, and the ladder merge compares against `best`, so it
-        // has to be re-poisoned every call.
-        sc.best.iter_mut().for_each(|v| *v = f32::NEG_INFINITY);
-        sc.best_offset.resize(n, 0.0);
-        sc.best_nx.resize(n, 0.0);
-        sc.best_ny.resize(n, 0.0);
-        for &scale in ladder {
-            let (g, g1, g2) = gaussian_derivatives(scale);
-            let g: Vec<f32> = g.iter().map(|v| *v as f32).collect();
-            let g1: Vec<f32> = g1.iter().map(|v| *v as f32).collect();
-            let g2: Vec<f32> = g2.iter().map(|v| *v as f32).collect();
-            // Five derivative maps from three sweeps: the row pass
-            // computes g, g1 and g2 of the source in one sweep; the
-            // column pass finishes lxx/lx off rg, lxy/ly off rg1 and
-            // lyy off rg2. Per output the taps run in the same order
-            // as the plain smooth_deriv path, so the maps are
-            // bit-identical to it.
-            convolve_axis_multi(&sc.src, rows, cols, &[&g, &g1, &g2], 0,
-                                &mut [&mut sc.rg, &mut sc.rg1, &mut sc.rg2]);
-            convolve_axis_multi(&sc.rg, rows, cols, &[&g2, &g1], 1,
-                                &mut [&mut sc.lxx, &mut sc.lx]);
-            convolve_axis_multi(&sc.rg1, rows, cols, &[&g1, &g], 1,
-                                &mut [&mut sc.lxy, &mut sc.ly]);
-            convolve_axis_multi(&sc.rg2, rows, cols, &[&g], 1,
-                                &mut [&mut sc.lyy]);
-            let TracerScratch {
-                src, rg: _, rg1: _, rg2: _, lxx, lyy, lxy, lx, ly, tmp: _,
-                strength, nx, ny, offset, keep, cur, best, best_offset, best_nx,
-                best_ny,
-            } = sc;
-            eigen_and_flags(
-                n,
-                floor_norm as f32,
-                (max_offset * scale / sigma) as f32,
-                (scale * scale) as f32,
-                amp,
-                src,
-                lxx,
-                lyy,
-                lxy,
-                lx,
-                ly,
-                strength,
-                nx,
-                ny,
-                offset,
-                cur,
-            );
-            // The ladder runs small sigma first and the merge is a strict
-            // >, so a tie keeps the narrower scale - as in the Python.
-            for i in 0..n {
-                if cur[i] && strength[i] > best[i] {
-                    best[i] = strength[i];
-                    best_offset[i] = offset[i];
-                    best_nx[i] = nx[i];
-                    best_ny[i] = ny[i];
-                    keep[i] = true;
+    let n = rows * cols;
+    let mut src = vec![0.0f32; n];
+    for (to, from) in src.iter_mut().zip(image.values.iter()) {
+        *to = *from as f32;
+    }
+    // Row tiles across cores, scales inside a tile: the ladder merge for
+    // one element is a strict > against that element's own running best,
+    // and the row pass reads the source through its clamped halo, so a
+    // tile's result depends only on its own rows and the tiles never
+    // interact. Each thread's maps live in its own thread-local arena at
+    // tile height: the whole-frame maps the pre-fusion version streamed
+    // through memory never exist, and the loops inside a tile are the
+    // plain whole-frame loops', which the compiler vectorizes.
+    let mut best = vec![f32::NEG_INFINITY; n];
+    let mut best_offset = vec![0.0f32; n];
+    let mut best_nx = vec![0.0f32; n];
+    let mut best_ny = vec![0.0f32; n];
+    let mut keep = vec![false; n];
+    let tile = RIDGE_TILE_ROWS.min(rows);
+    let tiles: Vec<usize> = (0..rows).step_by(tile).collect();
+    let results: Vec<TileResult> = tiles
+        .par_iter()
+        .map(|&r0| {
+            let r1 = (r0 + tile).min(rows);
+            let tn = (r1 - r0) * cols;
+            SCRATCH.with(|cell| {
+                let sc = &mut *cell.borrow_mut();
+                sc.rg.resize(tn, 0.0);
+                sc.rg1.resize(tn, 0.0);
+                sc.rg2.resize(tn, 0.0);
+                sc.lxx.resize(tn, 0.0);
+                sc.lx.resize(tn, 0.0);
+                sc.lxy.resize(tn, 0.0);
+                sc.ly.resize(tn, 0.0);
+                sc.lyy.resize(tn, 0.0);
+                sc.strength.resize(tn, 0.0);
+                sc.nx.resize(tn, 0.0);
+                sc.ny.resize(tn, 0.0);
+                sc.offset.resize(tn, 0.0);
+                sc.cur.resize(tn, false);
+                sc.best.resize(tn, f32::NEG_INFINITY);
+                // resize only fills *new* elements; the arena persists
+                // between frames and between tiles, and the merge compares
+                // against `best`, so it is re-poisoned here.
+                sc.best.iter_mut().for_each(|v| *v = f32::NEG_INFINITY);
+                sc.best_offset.resize(tn, 0.0);
+                sc.best_nx.resize(tn, 0.0);
+                sc.best_ny.resize(tn, 0.0);
+                sc.keep.resize(tn, false);
+                let TracerScratch {
+                    rg, rg1, rg2, lxx, lx, lxy, ly, lyy, strength, nx, ny,
+                    offset, cur, best, best_offset, best_nx, best_ny, keep,
+                } = sc;
+                for &scale in ladder {
+                    let (g, g1, g2) = gaussian_derivatives(scale);
+                    let g: Vec<f32> = g.iter().map(|v| *v as f32).collect();
+                    let g1: Vec<f32> = g1.iter().map(|v| *v as f32).collect();
+                    let g2: Vec<f32> = g2.iter().map(|v| *v as f32).collect();
+                    // The row pass for this tile's rows: g, g1 and g2 of
+                    // the source in one sweep; the column passes finish
+                    // the five derivative maps off them; the Hessian and
+                    // the merge run per element, in the plain path's order.
+                    convolve_axis_multi(&src, rows, cols, &[&g, &g1, &g2], 0,
+                                        &mut [rg, rg1, rg2], r0, r1);
+                    convolve_axis_multi(rg, r1 - r0, cols, &[&g2, &g1], 1,
+                                        &mut [lxx, lx], 0, r1 - r0);
+                    convolve_axis_multi(rg1, r1 - r0, cols, &[&g1, &g], 1,
+                                        &mut [lxy, ly], 0, r1 - r0);
+                    convolve_axis_multi(rg2, r1 - r0, cols, &[&g], 1,
+                                        &mut [lyy], 0, r1 - r0);
+                    eigen_and_flags(
+                        tn,
+                        floor_norm as f32,
+                        (max_offset * scale / sigma) as f32,
+                        (scale * scale) as f32,
+                        amp,
+                        &src[r0 * cols..r1 * cols],
+                        lxx,
+                        lyy,
+                        lxy,
+                        lx,
+                        ly,
+                        strength,
+                        nx,
+                        ny,
+                        offset,
+                        cur,
+                    );
+                    // The ladder runs small sigma first and the merge is a
+                    // strict >, so a tie keeps the narrower scale - as in
+                    // the Python.
+                    for i in 0..tn {
+                        if cur[i] && strength[i] > best[i] {
+                            best[i] = strength[i];
+                            best_offset[i] = offset[i];
+                            best_nx[i] = nx[i];
+                            best_ny[i] = ny[i];
+                            keep[i] = true;
+                        }
+                    }
                 }
-            }
-        }
-        // A pixel that failed every rung keeps best = -inf (the arena
-        // initializer) and must not keep a stale true from a previous
-        // frame at a smaller resize.
-        for i in 0..n {
-            sc.keep[i] = sc.best[i].is_finite();
-        }
-        // Thinning runs on the best-of-ladder strengths (normalized
-        // units, -inf where nothing won) along the winning scale's
-        // normal - which is what lets points that won at different
-        // scales still thin correctly across one wide line.
-        suppress(rows, cols, suppress_radius, &mut sc.keep, &sc.best_nx,
-                 &sc.best_ny, &sc.best);
+                // A pixel that failed every rung keeps best = -inf (the
+                // arena initializer) and must not keep a stale true.
+                for i in 0..tn {
+                    keep[i] = best[i].is_finite();
+                }
+                TileResult {
+                    best: best.clone(),
+                    best_offset: best_offset.clone(),
+                    best_nx: best_nx.clone(),
+                    best_ny: best_ny.clone(),
+                    keep: keep.clone(),
+                }
+            })
+        })
+        .collect();
+    let mut at = 0;
+    for res in &results {
+        let tn = res.best.len();
+        best[at..at + tn].copy_from_slice(&res.best);
+        best_offset[at..at + tn].copy_from_slice(&res.best_offset);
+        best_nx[at..at + tn].copy_from_slice(&res.best_nx);
+        best_ny[at..at + tn].copy_from_slice(&res.best_ny);
+        keep[at..at + tn].copy_from_slice(&res.keep);
+        at += tn;
+    }
+    // Thinning runs on the best-of-ladder strengths (normalized
+    // units, -inf where nothing won) along the winning scale's
+    // normal - which is what lets points that won at different
+    // scales still thin correctly across one wide line.
+    suppress(rows, cols, suppress_radius, &mut keep, &best_nx, &best_ny, &best);
 
-        let mut points = Vec::new();
-        for r in 0..rows {
-            for c in 0..cols {
-                let i = r * cols + c;
-                if !sc.keep[i] {
-                    continue;
-                }
-                let shift = sc.best_offset[i];
-                points.push(RidgePoint {
-                    row: (r as f32 + shift * sc.best_ny[i]) as f64,
-                    col: (c as f32 + shift * sc.best_nx[i]) as f64,
-                    // converted back to reference-sigma units
-                    strength: (sc.best[i] / (sigma * sigma) as f32) as f64,
-                    tx: -(sc.best_ny[i] as f64),
-                    ty: sc.best_nx[i] as f64,
-                });
+    let mut points = Vec::new();
+    for r in 0..rows {
+        for c in 0..cols {
+            let i = r * cols + c;
+            if !keep[i] {
+                continue;
             }
+            let shift = best_offset[i];
+            points.push(RidgePoint {
+                row: (r as f32 + shift * best_ny[i]) as f64,
+                col: (c as f32 + shift * best_nx[i]) as f64,
+                // converted back to reference-sigma units
+                strength: (best[i] / (sigma * sigma) as f32) as f64,
+                tx: -(best_ny[i] as f64),
+                ty: best_nx[i] as f64,
+            });
         }
-        points
-    })
+    }
+    points
 }
 
 /// Per-pixel Gaussian-Hessian eigen decomposition, Newton offsets and
@@ -679,6 +783,9 @@ pub fn ridge_points(
 /// references carry noalias to LLVM, which the fused loop needs to
 /// vectorize; reads back through the arena struct's fields do not, and
 /// cost ~4 ms/frame.
+/// The Hessian at one element range: same expressions, same order, one
+/// element at a time over the maps. The tiled ladder calls it per tile;
+/// the whole-frame reference in the tests calls it once over the frame.
 #[allow(clippy::too_many_arguments)]
 fn eigen_and_flags<T: Scalar>(
     n: usize,
@@ -1128,6 +1235,27 @@ pub fn row_profile(pattern: &Gray, min_signal: f64) -> Vec<f64> {
         .collect()
 }
 
+/// How many rows clear the threshold in each column: `row_profile` of the
+/// transposed pattern, computed in place. The transpose existed only to be
+/// profiled, and at 25% of a 16-period job it was the job's single largest
+/// cost (perf, 2026-12-07). Same counts, same order - rows ascending within
+/// a column, as the transposed sweep read them.
+pub fn column_profile(pattern: &Gray, min_signal: f64) -> Vec<f64> {
+    // Row-major with per-column counters: the column-at-a-time traversal
+    // reads the frame strided and missed cache on every pixel (measured
+    // 2026-12-07: it more than doubled a 16-period job).
+    let mut counts = vec![0f64; pattern.cols];
+    for row in 0..pattern.rows {
+        let values = &pattern.values[row * pattern.cols..(row + 1) * pattern.cols];
+        for (column, value) in values.iter().enumerate() {
+            if *value > min_signal {
+                counts[column] += 1.0;
+            }
+        }
+    }
+    counts
+}
+
 /// Which way the pattern's lines run: "horizontal" or "vertical", by
 /// which profile has structure, not which has more peaks.
 pub fn line_axis(pattern: &Gray, min_signal: f64, margin: f64) -> String {
@@ -1139,7 +1267,7 @@ pub fn line_axis(pattern: &Gray, min_signal: f64, margin: f64) -> String {
         max / (median(profile.clone()) + 1.0)
     };
     let rows = row_profile(pattern, min_signal);
-    let columns = row_profile(&pattern.transposed(), min_signal);
+    let columns = column_profile(pattern, min_signal);
     let (mut rows, mut columns) = (rows, columns);
     if contrast(&mut columns) > contrast(&mut rows) * margin {
         "vertical".to_string()
@@ -1166,10 +1294,14 @@ pub fn trace_curves(
     let axis = axis
         .map(|a| a.to_string())
         .unwrap_or_else(|| line_axis(values, min_signal, 1.5));
-    let work = if axis == "vertical" {
-        values.clone()
+    // As in `trace_lines`: a vertical-axis frame is used in place, the
+    // horizontal case transposes once into a local.
+    let work_owned;
+    let work: &Gray = if axis == "vertical" {
+        values
     } else {
-        values.transposed()
+        work_owned = values.transposed();
+        &work_owned
     };
     let extent = work.rows;
     let floor = RIDGE_MIN_STRENGTH;
@@ -1271,6 +1403,207 @@ pub const TRACE_ROW_STEP: usize = 4;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_blocked_transpose_is_the_transpose() {
+        // The tile rewrite must not change one element: against the index
+        // mapping itself, on shapes that straddle tile edges both ways.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f64
+        };
+        for (rows, cols) in [(1, 1), (1, 97), (97, 1), (33, 33), (96, 1280), (65, 63)] {
+            let values: Vec<f64> = (0..rows * cols).map(|_| next()).collect();
+            let image = Gray::new(rows, cols, values.clone());
+            let out = image.transposed();
+            assert_eq!((out.rows, out.cols), (cols, rows));
+            for r in 0..rows {
+                for c in 0..cols {
+                    assert_eq!(out.values[c * rows + r], values[r * cols + c],
+                               "at {rows}x{cols} {r},{c}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_column_profile_is_the_transposed_row_profile() {
+        // line_axis profiles both axes; the column profile replaced the
+        // transpose that existed only to be profiled (25% of a 16-period
+        // job, perf 2026-12-07), so it has to return the transposed
+        // sweep's counts exactly - thresholds that empty everything and
+        // everything, shapes one pixel wide both ways.
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f64
+        };
+        for (rows, cols) in [(1, 1), (1, 97), (97, 1), (33, 33), (96, 1280)] {
+            let values: Vec<f64> = (0..rows * cols).map(|_| next() * 4.0).collect();
+            let image = Gray::new(rows, cols, values);
+            for &min in &[0.0, 1.0, 2.0, 100.0] {
+                assert_eq!(column_profile(&image, min),
+                           row_profile(&image.transposed(), min),
+                           "at {rows}x{cols} min {min}");
+            }
+        }
+    }
+
+    /// The pre-fusion ladder: whole-frame derivative maps, a per-scale
+    /// Hessian sweep and a separate merge. The naive reference the tiled
+    /// fused pass in [`ridge_points`] is pinned against - same expressions,
+    /// same order, one element at a time over full-frame maps.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_ridge_points(
+        image: &Gray,
+        min_strength: f64,
+        sigma: f64,
+        max_offset: f64,
+        suppress_radius: usize,
+        amp_floor: Option<f64>,
+        ladder: &[f64],
+    ) -> Vec<RidgePoint> {
+        let (rows, cols) = (image.rows, image.cols);
+        if rows < 3 || cols < 3 {
+            return Vec::new();
+        }
+        let n = rows * cols;
+        let src: Vec<f32> = image.values.iter().map(|v| *v as f32).collect();
+        let mut best = vec![f32::NEG_INFINITY; n];
+        let mut best_offset = vec![0.0f32; n];
+        let mut best_nx = vec![0.0f32; n];
+        let mut best_ny = vec![0.0f32; n];
+        let mut keep = vec![false; n];
+        let amp = amp_floor.unwrap_or(f64::NEG_INFINITY) as f32;
+        for &scale in ladder {
+            let (g, g1, g2) = gaussian_derivatives(scale);
+            let g: Vec<f32> = g.iter().map(|v| *v as f32).collect();
+            let g1: Vec<f32> = g1.iter().map(|v| *v as f32).collect();
+            let g2: Vec<f32> = g2.iter().map(|v| *v as f32).collect();
+            let mut rg = Vec::new();
+            let mut rg1 = Vec::new();
+            let mut rg2 = Vec::new();
+            convolve_axis_multi(&src, rows, cols, &[&g, &g1, &g2], 0,
+                                &mut [&mut rg, &mut rg1, &mut rg2], 0, rows);
+            let mut lxx = Vec::new();
+            let mut lx = Vec::new();
+            let mut lxy = Vec::new();
+            let mut ly = Vec::new();
+            let mut lyy = Vec::new();
+            convolve_axis_multi(&rg, rows, cols, &[&g2, &g1], 1,
+                                &mut [&mut lxx, &mut lx], 0, rows);
+            convolve_axis_multi(&rg1, rows, cols, &[&g1, &g], 1,
+                                &mut [&mut lxy, &mut ly], 0, rows);
+            convolve_axis_multi(&rg2, rows, cols, &[&g], 1,
+                                &mut [&mut lyy], 0, rows);
+            let mut strength = vec![0.0f32; n];
+            let mut nx = vec![0.0f32; n];
+            let mut ny = vec![0.0f32; n];
+            let mut offset = vec![0.0f32; n];
+            let mut cur = vec![false; n];
+            eigen_and_flags(
+                n,
+                (min_strength * sigma * sigma) as f32,
+                (max_offset * scale / sigma) as f32,
+                (scale * scale) as f32,
+                amp,
+                &src,
+                &lxx,
+                &lyy,
+                &lxy,
+                &lx,
+                &ly,
+                &mut strength,
+                &mut nx,
+                &mut ny,
+                &mut offset,
+                &mut cur,
+            );
+            for i in 0..n {
+                if cur[i] && strength[i] > best[i] {
+                    best[i] = strength[i];
+                    best_offset[i] = offset[i];
+                    best_nx[i] = nx[i];
+                    best_ny[i] = ny[i];
+                    keep[i] = true;
+                }
+            }
+        }
+        for i in 0..n {
+            keep[i] = best[i].is_finite();
+        }
+        suppress(rows, cols, suppress_radius, &mut keep, &best_nx, &best_ny, &best);
+        let mut points = Vec::new();
+        for r in 0..rows {
+            for c in 0..cols {
+                let i = r * cols + c;
+                if !keep[i] {
+                    continue;
+                }
+                let shift = best_offset[i];
+                points.push(RidgePoint {
+                    row: (r as f32 + shift * best_ny[i]) as f64,
+                    col: (c as f32 + shift * best_nx[i]) as f64,
+                    strength: (best[i] / (sigma * sigma) as f32) as f64,
+                    tx: -(best_ny[i] as f64),
+                    ty: best_nx[i] as f64,
+                });
+            }
+        }
+        points
+    }
+
+    #[test]
+    fn the_fused_ladder_is_the_wholesale_ladder() {
+        // The tiled fused pass must not change one reported point: against
+        // the whole-frame reference on shapes that straddle tile edges both
+        // ways, the degenerate frames the clamps guard, and ladders that
+        // win at different scales.
+        let (line, _) = curve_image(|r| 48.0, 64, 96, 200.0, 1.5);
+        let (bend, _) = curve_image(|r| 48.0 + 20.0 * (r / 7.0).sin(), 64, 96, 200.0, 1.5);
+        let mut state = 0xD1B5_4A32_E192_ED03u64;
+        let noise_values: Vec<f64> = (0..48 * 64)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 40) as f64 / 16_777_216.0 * 255.0
+            })
+            .collect();
+        let noise = Gray::new(48, 64, noise_values);
+        let flat = Gray::new(32, 32, vec![128.0; 32 * 32]);
+        let mut spot = Gray::new(5, 5, vec![0.0; 25]);
+        for r in 0..5 {
+            spot.values[r * 5 + 2] = 255.0;
+        }
+        let strip = Gray::new(33, 64, vec![0.0; 33 * 64]);
+        let mut strip = strip;
+        for r in 0..33 {
+            strip.values[r * 64 + 31] = 220.0;
+        }
+        let cases = [
+            ("line", line),
+            ("bend", bend),
+            ("noise", noise),
+            ("flat", flat),
+            ("spot", spot),
+            ("strip", strip),
+            ("one-row", Gray::new(1, 16, vec![9.0; 16])),
+            ("one-col", Gray::new(16, 1, vec![9.0; 16])),
+        ];
+        for (name, image) in cases {
+            for ladder in [&RIDGE_SIGMA_LADDER[..], &[1.2][..], &[0.8, 2.4, 4.0][..]] {
+                let got = ridge_points(&image, 1.0, 2.0, 1.0, 2, Some(1.0), ladder);
+                let want = reference_ridge_points(&image, 1.0, 2.0, 1.0, 2, Some(1.0), ladder);
+                assert_eq!(got, want, "{name} at ladder {ladder:?}");
+            }
+        }
+    }
 
     /// The Python test fixture mirrored: a bright curve at column
     /// `center(row)` drawn with a soft profile, with the true column per

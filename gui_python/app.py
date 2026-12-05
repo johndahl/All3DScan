@@ -18,14 +18,32 @@ to STEP (rea_engine.py):
 import argparse
 import json
 import math
+import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
+
+# OpenBLAS spins one thread per core once numpy is imported, and in the
+# live window those spins take time from the reconstruction worker
+# (measured 2026-12-07: 36% of samples). Pinned to one thread here as well
+# as in main.py, because app.py is runnable on its own; see main.py.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+# Bench diagnostics for the fullscreen flicker report, named so they read as
+# what they are: ALL3DSCAN_FEED=0 stops the feed images being written, all
+# else keeps going; ALL3DSCAN_MESSAGES=0 (in panels.py) does the reverse; and
+# ALL3DSCAN_LIVERECON=0 stops live reconstruction jobs from being offered.
+# Whichever one stops the flicker on the machine that shows it is the layer
+# the fix belongs in. See the progress ledger.
+_FEED_UPDATES = os.environ.get("ALL3DSCAN_FEED", "1") != "0"
+_LIVE_RECON_JOBS = os.environ.get("ALL3DSCAN_LIVERECON", "1") != "0"
 
 import numpy as np
 from PyQt6.QtCore import (
@@ -178,6 +196,13 @@ class ScanWorker(QObject):
         # its own default until something does.
         self._pika_exposure: int | None = None
         self._since_exposure = 0  # frames since the last exposure write
+        # The Pika stream has its own consuming thread (start_pika_stream):
+        # the sensor is read at the rate it delivers, while illumination and
+        # exposure writes arrive from the GUI thread. One lock, because two
+        # threads inside one V4L2 capture is a race, not a speed-up.
+        self._sensor_lock = threading.RLock()
+        self._pika_stream_stop: threading.Event | None = None
+        self._pika_stream_thread: threading.Thread | None = None
 
     @pyqtSlot()
     def capture(self) -> None:
@@ -205,25 +230,28 @@ class ScanWorker(QObject):
             self._since_exposure += 1
             self.frame_ready.emit(frame, time.perf_counter() - start)
 
-    def _capture_pika(self) -> None:
+    def _take_pika_period(self, owned: bool = False) -> tuple:
         """One frame period of the Pika's depth camera: its two buffers in the
         order the driver gave them up, and the second minus the first. Nothing
         here is decoded into points or millimetres, because nothing decodes the
-        laser lines yet — which is why this is a preview and not a scan."""
+        laser lines yet — which is why this is a preview and not a scan.
+
+        Returns ("period", preview), ("miss", None) when the sensor gave
+        nothing in time, or ("error", exception): what each of those means is
+        the caller's choice of signal, because the request-driven path reports
+        a miss as a missed frame while the stream path treats one as "try
+        again" — the stream is live, a request is not."""
+        if (not owned and self._pika_stream_thread is not None
+                and self._pika_stream_thread.is_alive()):
+            return ("error", RuntimeError(
+                "the stream thread owns the sensor while it runs"))
         try:
-            first = self._sensor.capture()
+            with self._sensor_lock:
+                first = self._sensor.capture()
         except BaseException as exc:
-            if self._gone():
-                self._lost(describe(exc))
-            else:
-                self.failed.emit(describe(exc))
-            return
+            return ("error", exc)
         if first is None:
-            if self._gone():
-                self._lost(self._sensor.last_error or "the scanner disconnected")
-            else:
-                self.frame_missed.emit(self._sensor.last_error or "no frame came")
-            return
+            return ("miss", None)
         try:
             # capture() hands over the period's first buffer; its second and
             # their difference are read off the sensor, which keeps them for the
@@ -242,9 +270,85 @@ class ScanWorker(QObject):
                                   metadata_error=self._sensor.metadata_error,
                                   metadata_window_us=self._sensor.metadata_window_us)
         except BaseException as exc:  # an engine that cannot say what it paired
-            self.failed.emit(describe(exc))
+            return ("error", exc)
+        return ("period", preview)
+
+    def _capture_pika(self) -> None:
+        """The request-driven way to ask for one period: what a test or a
+        reconnect asks for when no stream is running."""
+        kind, value = self._take_pika_period()
+        if kind == "error":
+            if self._gone():
+                self._lost(describe(value))
+            else:
+                self.failed.emit(describe(value))
+        elif kind == "miss":
+            if self._gone():
+                self._lost(self._sensor.last_error or "the scanner disconnected")
+            else:
+                self.frame_missed.emit(self._sensor.last_error or "no frame came")
+        else:
+            self.pika_frame_ready.emit(value)
+
+    @pyqtSlot()
+    def start_pika_stream(self) -> None:
+        """Consumes the Pika's stream at the rate the sensor delivers it.
+
+        The window used to ask for one period every 1/PREVIEW_FPS seconds and
+        let the driver drop the rest, so the live reconstruction worked from a
+        window of periods spread over 1.6 s of history at a 10 Hz preview. This
+        loop reads every paired period and hands each to the window; the window
+        throttles what it *shows* to the preview rate and keeps all of them for
+        the reconstruction, which is what makes its cloud fresh instead of old.
+        Idempotent: asking again while it runs changes nothing."""
+        if not self._pika or self._sensor is self._mock or self._sensor is None:
             return
-        self.pika_frame_ready.emit(preview)
+        if (self._pika_stream_thread is not None
+                and self._pika_stream_thread.is_alive()):
+            return
+        stop = threading.Event()
+        self._pika_stream_stop = stop
+        self._pika_stream_thread = threading.Thread(
+            target=self._pika_stream_loop, args=(stop,),
+            name="pika-stream", daemon=True)
+        self._pika_stream_thread.start()
+
+    @pyqtSlot()
+    def stop_pika_stream(self) -> None:
+        """Asks the consuming thread to finish the period it is in and leave.
+        The sensor is only closed by close(), after the thread has gone."""
+        if self._pika_stream_stop is not None:
+            self._pika_stream_stop.set()
+
+    def _pika_stream_loop(self, stop: threading.Event) -> None:
+        while not stop.is_set():
+            if self._sensor is None or self._sensor is self._mock or not self._pika:
+                return
+            kind, value = self._take_pika_period(owned=True)
+            if kind == "error":
+                if self._gone():
+                    self._lost(describe(value))
+                else:
+                    self.failed.emit(describe(value))
+                return
+            if kind == "miss":
+                # Nothing came in time. The stream is live, so this is not a
+                # failure: try again, and only call it lost if the unit went.
+                if self._gone():
+                    self._lost(self._sensor.last_error or "the scanner disconnected")
+                    return
+                continue
+            if stop.is_set():
+                # Asked to leave while the period was being taken: the worker
+                # may be gone by the time this buffer is in hand, and an emit
+                # into a deleted object is a crash, not a frame.
+                return
+            try:
+                self.pika_frame_ready.emit(value)
+            except RuntimeError:
+                # The worker has gone between the check and the emit: nothing
+                # is left to receive the stream, so this is not an error.
+                return
 
     def _gone(self) -> bool:
         """Whether the scanner in use has unplugged or re-enumerated."""
@@ -322,7 +426,9 @@ class ScanWorker(QObject):
             if name == "set_exposure" and not self._pika:
                 self._write_exposure(*args)
             else:
-                getattr(self._sensor, name)(*args)
+                # The stream thread may be inside capture() on the same sensor.
+                with self._sensor_lock:
+                    getattr(self._sensor, name)(*args)
         except BaseException as exc:
             self.control_done.emit(name, describe(exc))
             return
@@ -335,7 +441,9 @@ class ScanWorker(QObject):
             # The unit's own answer is the only account of what its emitters
             # are doing. A write the firmware refused looks exactly like a
             # write it took from here, so the read-back follows every one.
-            self.sensor_changed.emit(self._pika_settings(self._sensor))
+            with self._sensor_lock:
+                settings = self._pika_settings(self._sensor)
+            self.sensor_changed.emit(settings)
 
     def _write_exposure(self, microseconds: int) -> None:
         """Sets the exposure, after letting enough frames pass since the last
@@ -449,6 +557,7 @@ class ScanWorker(QObject):
         out on the way out, which is the point of the hardware issue: a gate
         left lit stays lit, and the next program to have the unit would find
         it shining."""
+        self.stop_pika_stream()
         if self._sensor is not self._mock:
             try:
                 self._sensor.close()
@@ -788,12 +897,19 @@ class MainWindow(QMainWindow):
     #: starting: fewer than this rarely traces every line the calibration needs.
     LIVE_RECON_MIN_PERIODS = 4
     #: Seconds between reconstructions. The phase now runs in the engine off
-    #: the GIL (~0.3 s for a full window on this machine, measured), so this
-    #: is no longer the cost of a numpy trace holding the interpreter — it is
-    #: a floor that leaves the GUI thread time to draw each result and the
-    #: feeds time to paint. It was 0.8 s when the trace itself was ~0.5 s of
-    #: Python holding the GIL; that reason is gone, so the floor came down.
-    LIVE_RECON_GAP_S = 0.4
+    #: the GIL (~0.33 s for a full window on this machine, measured after the
+    #: 2026-12-07 engine pass), so this is no longer the cost of a numpy trace
+    #: holding the interpreter — it is a floor that leaves the GUI thread time
+    #: to draw each result and the feeds time to paint. It was 0.8 s when the
+    #: trace itself was ~0.5 s of Python holding the GIL; that reason is gone,
+    #: so the floor came down twice: 0.8 → 0.4 → 0.25, each step after a
+    #: measured cut in the job it follows.
+    # The gap between jobs used to be a quarter second because the window of
+    # periods a job saw was 1.6 s of history at a 10 Hz preview, so back-to-back
+    # jobs re-ran on the same periods. With the stream thread feeding every
+    # period, 16 periods are ~0.27 s of history at 60 fps and the gap only has
+    # to cover the GUI's breath, not the data's.
+    LIVE_RECON_GAP_S = 0.05
 
     TARGET_FPS = 30
     # Between scans the cameras stay live, so the scanner can be aimed and
@@ -912,6 +1028,11 @@ class MainWindow(QMainWindow):
         self._connection = QLabel()
         self.scan_state = QLabel(ScanState.IDLE.value)
         self._fps = QLabel("FPS: —")
+        self._live_fps = QLabel("3D: —")
+        self._live_fps.setToolTip(
+            "Live reconstructions per second — the cloud's own cadence, not the "
+            "frame feed's. The feed runs at its target rate while the engine is "
+            "busy; this is the rate the 3D view actually refreshes at.")
         self._points = QLabel("Points: —")
         self._tracking = QLabel("Tracking: —")
         self._tracking.setToolTip("Frames the fusion placed on the model, of those it was given")
@@ -919,15 +1040,30 @@ class MainWindow(QMainWindow):
         self._coverage.setToolTip("The share of the depth camera's pixels that got a distance")
         self.statusBar().addWidget(self._connection)
         self.statusBar().addWidget(self.scan_state)
-        for label in (self._fps, self._tracking, self._points, self._coverage):
+        for label in (self._fps, self._live_fps, self._tracking,
+                      self._points, self._coverage):
             self.statusBar().addPermanentWidget(label)
 
         self._state = ScanState.IDLE
         self._streaming = False
         self._in_flight = False
         self._requested_at = 0.0
-        self._last_arrival: float | None = None
+        # Arrivals over the window of recent arrival times, not between two
+        # of them: a bunched delivery (a queued backlog after a GUI stall)
+        # would otherwise put a number like 1e6 on the bar for seconds.
+        self._arrival_times: deque = deque(maxlen=30)
         self._rate = 0.0
+        # The cloud's own cadence, measured where clouds actually arrive: the
+        # feed's FPS says how often frames come, not how often the 3D view
+        # changes. The alternation line is throttled with the same eye: it is a
+        # readout of the pairing state, not a per-frame measurement, and
+        # repainting the left panel ten times a second for a number that moves
+        # in the microseconds is churn the compositor has to recomposite.
+        self._live_arrivals: deque = deque(maxlen=30)
+        self._live_rate = 0.0
+        self._pika_alt_key: tuple | None = None
+        self._pika_alt_at = 0.0
+        self._pika_feed_at = 0.0
         self.frames = 0
         self.last_frame = None
         self._scans = 0
@@ -1520,7 +1656,7 @@ class MainWindow(QMainWindow):
         self.last_frame = None
         self._shown_model = None
         self._rate = 0.0
-        self._last_arrival = None
+        self._arrival_times.clear()
         self.left.setCurrentWidget(self.camera_panel)
         self.viewport.set_stage(scanning=True)
         self.viewport.set_frame_count(0)
@@ -1541,6 +1677,11 @@ class MainWindow(QMainWindow):
                 and not self._tuning and not self._connecting)
 
     def _request_frame(self) -> None:
+        if self._pika:
+            # The stream thread consumes the Pika at the rate the sensor
+            # delivers; a request here would be a second reader of the same
+            # sensor, and the worker refuses one while the stream runs.
+            return
         if (self._streaming or self._previewing()) and not self._in_flight:
             self._in_flight = True
             self._requested_at = time.perf_counter()
@@ -1577,21 +1718,46 @@ class MainWindow(QMainWindow):
             self._next_frame.start(max(0, int(wait * 1000)))
 
     def _keep_previewing(self) -> None:
-        """Asks for the next preview frame, if the cameras are still live."""
+        """Asks for the next preview frame, if the cameras are still live.
+
+        The Pika is the exception: its stream is consumed by the worker's
+        stream thread at the sensor's own rate, started here and stopped when
+        the preview stops, so what this schedules for the Pika is nothing."""
         if self._previewing():
+            if self._pika:
+                self._worker.start_pika_stream()
+                return
             wait = 1.0 / self.PREVIEW_FPS - (time.perf_counter() - self._requested_at)
             self._next_frame.start(max(0, int(wait * 1000)))
+        elif self._pika:
+            self._worker.stop_pika_stream()
+
+    @staticmethod
+    def _window_rate(times: deque) -> float | None:
+        """Arrivals per second over the span the recent arrival times occupy.
+
+        The instantaneous rate between two arrivals is a lie whenever delivery
+        is bunched: queued signals land after a stall as dozens of events a
+        microsecond apart, and an EMA of those carries a phantom number on the
+        bar for seconds. Counting arrivals over the window they actually
+        occupied is honest under bursts and still reads zero for a stopped
+        scanner."""
+        if len(times) < 2:
+            return None
+        span = times[-1] - times[0]
+        if span <= 0.0:
+            return None
+        return (len(times) - 1) / span
 
     def _note_arrival(self) -> None:
         """Counts the frames arriving, from either scanner, in the same place
         on the bar. A scanner that has stopped sending looks the same as one
         that never started, and the number is what says otherwise."""
-        now = time.perf_counter()
-        if self._last_arrival is not None:
-            rate = 1.0 / max(now - self._last_arrival, 1e-6)
-            self._rate = rate if self._rate == 0 else 0.9 * self._rate + 0.1 * rate
+        self._arrival_times.append(time.perf_counter())
+        rate = self._window_rate(self._arrival_times)
+        if rate is not None:
+            self._rate = rate
             self._fps.setText(f"FPS: {self._rate:.0f}")
-        self._last_arrival = now
 
     def _on_pika_frame(self, shot: PikaPreview) -> None:
         """One frame period of the Pika's depth camera: its two buffers in the
@@ -1604,7 +1770,6 @@ class MainWindow(QMainWindow):
         self._missed = 0
         self._pika_shot = shot
         self._update_pika_order(shot)
-        self._show_pika_feeds()
         # Whether the two buffers differ at all is what says the difference feed
         # is something the scanner did and not the sensor's own noise, so it is
         # said next to the feed rather than left to be guessed at. Which of the
@@ -1623,7 +1788,28 @@ class MainWindow(QMainWindow):
                       metadata_error=shot.metadata_error,
                       metadata_window_us=shot.metadata_window_us)
         self._pika_state = period
-        self.camera_panel.show_pika_alternation(period)
+        # The note's content is the pairing state; the gap between the two
+        # stamps moves every period and is not worth a repaint for itself. Say
+        # the state when it changes, and the gap at most twice a second.
+        key = (period.get("levels_differ"), period.get("slots"),
+               period.get("slots_validated"), period.get("displayed_slots"),
+               period.get("metadata_error"), period.get("missing_buffers"),
+               period.get("errored_buffers"), period.get("pair_threshold_us"),
+               period.get("metadata_window_us"))
+        now = time.perf_counter()
+        # The feeds are shown at the preview rate, not the stream rate: a
+        # human does not see more than ~20 Hz of scanner, and every shown
+        # period is two 1280x960 images scaled and painted. The state key
+        # escapes the throttle, so a period that changes what the panes mean
+        # is shown at once however soon it follows the last.
+        if (key != self._pika_alt_key
+                or now - self._pika_feed_at >= 1.0 / self.PREVIEW_FPS):
+            self._pika_feed_at = now
+            self._show_pika_feeds()
+        if key != self._pika_alt_key or now - self._pika_alt_at >= 0.5:
+            self._pika_alt_key = key
+            self._pika_alt_at = now
+            self.camera_panel.show_pika_alternation(period)
         self._note_arrival()
         self._offer_live_reconstruct(shot)
         self._keep_previewing()
@@ -1631,6 +1817,8 @@ class MainWindow(QMainWindow):
     def _show_pika_feeds(self) -> None:
         """The two feeds the Pika is showing, put in a stable order rather than
         the order the buffers happened to arrive in."""
+        if not _FEED_UPDATES:  # bench diagnostic, see panels.py's note
+            return
         left, right, ordering = self._pika_display_images()
         if left is None:
             return
@@ -2069,6 +2257,8 @@ class MainWindow(QMainWindow):
         no order at all is skipped, not reversed. One job at a time: a
         period that arrives while one runs is kept for the next, never
         queued behind it."""
+        if not _LIVE_RECON_JOBS:  # bench diagnostic, see panels.py's note
+            return
         if not self._live_recon_active or self._live_calibration is None:
             return
         self._live_seen += 1
@@ -2087,12 +2277,15 @@ class MainWindow(QMainWindow):
         self._last_live_recon = now
         self._live_recon_busy = True
         self._live_token += 1
+        # The tape reading is read once per job, at the moment the job is
+        # sent: what the log says the job ran with is what it ran with.
+        tape = self.camera_panel.pika_tape_mm()
         self._live_sent = (list(self._live_periods),
                            list(self._live_period_slots),
-                           str(self._live_calibration))
+                           str(self._live_calibration), tape)
         self.live_reconstruct_requested.emit(
             self._live_token, list(self._live_periods), str(self._live_calibration),
-            self._live_illumination(), None)
+            self._live_illumination(), tape)
 
     def _note_live_rejected(self, shot, why_not: str) -> None:
         """Says, while still gathering, why the arriving periods are not being
@@ -2135,10 +2328,19 @@ class MainWindow(QMainWindow):
         self._live_recon_busy = False
         if token != self._live_token or not self._live_recon_active:
             return
+        # The cloud's cadence, from the arrivals the 3D view actually sees,
+        # over the window rather than between two: same burst problem.
+        self._live_arrivals.append(time.perf_counter())
+        rate = self._window_rate(self._live_arrivals)
+        if rate is not None:
+            self._live_rate = rate
+            self._live_fps.setText(f"3D: {self._live_rate:.1f}/s")
         if self._live_sent is not None:
-            sent_periods, sent_slots, sent_calibration = self._live_sent
+            sent_periods, sent_slots, sent_calibration, sent_tape = \
+                self._live_sent
             self._debug_log.log_result(sent_periods, sent_calibration,
-                                       preview, seconds, slots=sent_slots)
+                                       preview, seconds, slots=sent_slots,
+                                       tape=sent_tape)
         cloud = preview.get("cloud")
         if cloud is None:
             warning = preview.get("warning") or "Nothing reconstructed."
@@ -2205,7 +2407,7 @@ class MainWindow(QMainWindow):
         if token != self._live_token or not self._live_recon_active:
             return
         if self._live_sent is not None:
-            sent_periods, sent_slots, sent_calibration = self._live_sent
+            sent_periods, sent_slots, sent_calibration = self._live_sent[:3]
             self._debug_log.log_failure(sent_periods, sent_calibration, reason,
                                         slots=sent_slots)
         self.camera_panel.show_pika_live(f"reconstruction failed: {reason}")
@@ -2516,6 +2718,9 @@ class MainWindow(QMainWindow):
         self.viewport.gauge.set_depths(None)
         self.viewport.gauge.set_distances(None)
         self._fps.setText("FPS: —")
+        self._live_fps.setText("3D: —")
+        self._live_arrivals.clear()
+        self._live_rate = 0.0
 
     # Models and REA: fitting primitives to the selected model and exporting them.
 
@@ -3188,6 +3393,7 @@ class MainWindow(QMainWindow):
         self._pika = settings["kind"] == "pika"
         if self._pika:
             self._show_pika(settings)
+            self._keep_previewing()
             return
         self._clear_pika()
         if self._pop4:

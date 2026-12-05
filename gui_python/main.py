@@ -11,9 +11,19 @@ got and exits, so the whole pipeline can be checked without anyone clicking.
 """
 
 import argparse
+import os
 import sys
 import time
 import traceback
+
+# OpenBLAS starts one busy-waiting thread per core the moment numpy is
+# imported; between calls those threads spin, and in the live window they
+# take scheduler time from the worker thread doing the reconstruction
+# (measured 2026-12-07: 36% of all samples were `blas_thread_server`).
+# Nothing in the live path does matrix maths, so BLAS is pinned to a
+# single thread. This must run before numpy is first imported anywhere.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 # Imported up front so a missing numpy stops the app at launch, not in the worker.
 import numpy as np

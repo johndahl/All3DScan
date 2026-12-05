@@ -199,6 +199,27 @@ def exposure_slot(entry):
     return None if field is None else exposure_tag(field)
 
 
+def camera_tag_of(entry):
+    """The metadata camera tag of a buffered frame, or None.
+
+    The tag is the modal field 1 of the frame's UVCH records - 3084
+    or 3340 on this device. It says which IR camera took the frame;
+    at bench distances the tag tracks the frame's actual content only
+    imperfectly (measured: 16/0 at 150 mm, 14/2 at 200 mm, 12/4 at
+    400 mm), so a per-camera fit uses it to name a fan group, not to
+    decide which camera a live scene came from - there the lines'
+    positions do the deciding, against the fitted cameras.
+    """
+    tags = {}
+    for record in (entry.get('metadata') or {}).get('records') or []:
+        fields = record.get('fields') or []
+        if len(fields) > 1 and isinstance(fields[1], int):
+            tags[fields[1]] = tags.get(fields[1], 0) + 1
+    if not tags:
+        return None
+    return max(sorted(tags), key=lambda tag: tags[tag])
+
+
 def observations(recording, fps=None, label=True):
     """Map recorded buffers to (observations, rejects, summary).
 

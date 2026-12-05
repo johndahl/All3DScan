@@ -4504,6 +4504,22 @@ class PikaSceneTests(unittest.TestCase):
         self.assertTrue(self.scene._same_distance(200.0, 200))
         self.assertFalse(self.scene._same_distance(200.0, 200.5))
 
+    def test_the_tape_field_reads_what_a_tape_could_have_said(self):
+        # The live window's tape field is typed by hand like every other tape
+        # reading; blank is no reading, and anything that is not a finite
+        # positive millimetre figure is refused, not guessed (BENCH-02).
+        self.assertIsNone(self.scene.tape_reading_from(None))
+        self.assertIsNone(self.scene.tape_reading_from(""))
+        self.assertIsNone(self.scene.tape_reading_from("   "))
+        self.assertIsNone(self.scene.tape_reading_from("twenty"))
+        self.assertIsNone(self.scene.tape_reading_from("-200"))
+        self.assertIsNone(self.scene.tape_reading_from("0"))
+        self.assertIsNone(self.scene.tape_reading_from("nan"))
+        self.assertIsNone(self.scene.tape_reading_from("inf"))
+        self.assertEqual(self.scene.tape_reading_from("200"), 200.0)
+        self.assertEqual(self.scene.tape_reading_from("  200.5 "), 200.5)
+        self.assertEqual(self.scene.tape_reading_from("2e2"), 200.0)
+
     def test_a_fit_across_two_different_axes_is_refused(self):
         # A column and a row are not two readings of one quantity, and a fit
         # that pooled them would print a slope made of unrelated numbers.
@@ -7834,6 +7850,40 @@ class PikaDepthTests(unittest.TestCase):
         self.assertIsNone(self.depth.lateral_prediction(calibration, 0.0))
         self.assertIsNone(self.depth.lateral_prediction(calibration, "far"))
 
+    def test_a_tape_reading_separates_a_wrapped_ball_from_its_alias(self):
+        """bench07-rerun-4, 2026-12-06: the constant-depth surface
+        hypothesis cannot tell a wrapped ball's arc from its own alias -
+        they tie on matched count and the residual prefers the alias -
+        so a round's secondary score becomes |median - tape| when the
+        scene carries an operator tape reading, and stays the residual
+        when it does not. Pinned at the round walk because on a scene
+        the strict single-surface path can place whole the rounds never
+        run. Mirrored in engine_rust (same test name)."""
+        d = self.depth
+        lines = {"line-%d" % i: {"identity": "line-%d" % i, "identity_index": i,
+                                 "coefficients": [a, b, 0.0],
+                                 "along_centre": 500.0, "along_scale": 400.0,
+                                 "along_support": (0.0, 999.0)}
+                 for i, (a, b) in enumerate([(400.0, -44000.0),
+                                             (488.0, -46000.0),
+                                             (576.0, -48000.0),
+                                             (664.0, -50000.0)])}
+        tracks = [{"id": 0, "mid": 337.0, "mid_along": 400.0,
+                   "rows": [(400.0, 337.0), (410.0, 337.0)]},
+                  {"id": 1, "mid": 418.4, "mid_along": 400.0,
+                   "rows": [(400.0, 418.4), (410.0, 418.4)]}]
+        gate = (110.0, 487.5)
+        without = d._walk_one_surface(tracks, sorted(lines.values(),
+                                                     key=lambda l: l["identity_index"]),
+                                      20.0, gate, None)
+        self.assertEqual(list(without[3].values()), ["line-1", "line-2"],
+                         "without a tape the alias wins on residual, as before")
+        with_tape = d._walk_one_surface(tracks, sorted(lines.values(),
+                                                       key=lambda l: l["identity_index"]),
+                                        20.0, gate, None, 200.0)
+        self.assertEqual(list(with_tape[3].values()), ["line-2", "line-3"],
+                         "with the taped front pole the ball is placed")
+
 
 class PikaBenchLineAxisTests(unittest.TestCase):
     """Which axis a BENCH-01 reading is taken on, and what a warning is not.
@@ -8814,6 +8864,30 @@ class BandTracerRustParityTests(unittest.TestCase):
                                 "column %d: rust %s vs python %s"
                                 % (column, rust["profile"][column], row))
 
+    def test_along_columns_agrees_with_the_transposed_frame(self):
+        # The axis flag must not change a measurement: profiled along
+        # columns it is the transposed frame's measurement, in both
+        # implementations. (The flag replaced a per-frame transpose in the
+        # engine; this pins that the replacement is the transpose.)
+        python_column = self.scene.measure_pattern(self.pattern, self.lit,
+                                                   min_signal=1.0,
+                                                   along_columns=True)
+        python_row = self.scene.measure_pattern(self.pattern.T, self.lit.T,
+                                                min_signal=1.0)
+        rust_column = self.engine.pika_measure_pattern(self.pattern, self.lit,
+                                                       min_signal=1.0,
+                                                       along_columns=True)
+        self.assertEqual(python_column, python_row)
+        self.assertEqual(len(rust_column), len(python_column))
+        for rust, python in zip(rust_column, python_column):
+            self.assertEqual(rust["center"], python["center"])
+            self.assertEqual(list(rust["window"]), list(python["window"]))
+            self.assertEqual(rust["columns"], python["columns"])
+            self.assertEqual(rust["first_column"], python["first_column"])
+            self.assertEqual(rust["last_column"], python["last_column"])
+            self.assertLess(abs(rust["median_row"] - python["median_row"]), 0.01)
+            self.assertLess(abs(rust["peak_signal"] - python["peak_signal"]), 0.001)
+
     def test_trace_lines_agrees_on_tracks_and_refusal_counts(self):
         python_tracks, py_axis = self.scene.trace_lines(self.pattern,
                                                         min_signal=1.0, lit=self.lit)
@@ -9723,6 +9797,39 @@ class ShapeScoringTests(unittest.TestCase):
     def test_a_wall_alone_scores_no_cluster(self):
         self.assertFalse(self.shape.fit_sphere(self._wall(), 40.0, 175.0,
                                                'syn'))
+
+    def test_a_narrow_wrap_arc_alone_scores_ok(self):
+        # The 2026-12 reconfirm scene traced only the wrap: a thin ring of
+        # the sphere, not a full cap. A free Kasa over a band that mixes
+        # wall with such a ring is ill-conditioned; the known-R inlier
+        # search must still find it (this is the regression the shipped
+        # apex-seeded walk failed, reporting R=487 on a visible ball).
+        import numpy as np
+        c0 = np.array([0.0, 0.0, 195.0])
+        n = np.array([0.9977, 0.0114, -0.0661])
+        u = np.array([1.0, 0.0, 0.0])
+        u -= n * (u @ n)
+        u /= np.linalg.norm(u)
+        v = np.cross(n, u)
+        th = np.linspace(0, 2 * np.pi, 70, endpoint=False)
+        ring = c0 + 20.0 * (np.outer(np.cos(th), u)
+                            + np.outer(np.sin(th), v))
+        cloud = np.vstack([ring, self._wall()])
+        self.assertTrue(self.shape.fit_sphere(cloud, 40.0, 175.0, 'arc'))
+
+    def test_the_reconfirm_cloud_still_scores_ok(self):
+        # Real-capture pin (2026-12-06): the bench07 reconfirm-200 cloud,
+        # whose front band holds the thin wrap AND a flat strip. The 6 mm
+        # coarse grid alone let the strip's cell (51 inliers) beat the
+        # wrap's nearest cell (36, true centre 141) and the scorer returned
+        # a false sphere; the top-cell 1 mm refinement must still find the
+        # wrap (263 inliers, Kasa R 20.05, pole 194.0 vs tape 200.0).
+        import os
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            'fixtures', 'reconfirm200_band.csv')
+        cloud, missing = self.shape.load_points(path)
+        self.assertIsNone(missing)
+        self.assertTrue(self.shape.fit_sphere(cloud, 40.0, 200.0, 'reconf'))
 
     def test_cylinder_circle_fit_beats_the_mixed_cloud(self):
         import numpy as np

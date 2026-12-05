@@ -161,12 +161,14 @@ class LiveDebugLog:
             self.last_error = f"cannot write log.jsonl: {exc}"
 
     def log_result(self, periods, calibration_path, preview: dict,
-                   seconds: float, slots=None) -> None:
+                   seconds: float, slots=None, tape=None) -> None:
         """One live reconstruction came back (cloud or refusal).
 
         `periods` is exactly what was sent to the worker - the pairs are
         kept for the recording only if this result warned, but the counts
-        line is written whatever happened.
+        line is written whatever happened. `tape` is the operator tape
+        reading the job ran with, as read: null when the field was blank,
+        so a log line says whether a result was tape-anchored or not.
         """
         result = preview.get("result") or {}
         matching = result.get("matching") or {}
@@ -176,6 +178,7 @@ class LiveDebugLog:
             "seconds": round(float(seconds), 3),
             "status": preview.get("status"),
             "periods": len(periods),
+            "tape_mm": tape,
             "calibration": str(calibration_path),
             "calibration_status": (preview.get("calibration") or {}).get(
                 "status"),
