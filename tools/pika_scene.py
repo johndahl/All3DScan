@@ -2102,7 +2102,8 @@ def _control_difference(control, width, height):
 def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
             min_prominence=MIN_LINE_PROMINENCE,
             min_separation=MIN_LINE_SEPARATION, control=None, trace=True,
-            tracer='lines', fan_select=None, observation_select=None):
+            tracer='lines', fan_select=None, observation_select=None,
+            camera_bit=None):
     """The scene measurement for one recording.
 
     `min_signal` None means take it from the scene (`auto_signal`): the same
@@ -2114,6 +2115,20 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
     anything is measured, and the correlation between the two differences is
     reported - the number that says how much of this run's difference was never
     the projector.
+
+    `camera_bit` selects one IR camera's view out of a dual-camera period.
+    None (the default) keeps the historical merged measurement: the signed
+    period difference `bit1 - bit0`. On a two-camera run that difference is
+    camera-against-camera, and its positive half is the bit1 camera's lines
+    while its negative half is the bit0 camera's - the two cameras share the
+    DOE fan but sit a baseline apart, so their line sets land at different
+    columns and separate by the sign of the difference (measured on the
+    bench10 walk at 200 mm: bit1's seven lines at columns 249..776, bit0's at
+    523..1053, ~274 px apart, not the "under one pixel of parallax" an
+    earlier note claimed - see progress.md 2026-12-07). `camera_bit=1` hands
+    back the positive half with the bit1 frames; `camera_bit=0` the negative
+    half (sign-flipped) with the bit0 frames. Each is then an ordinary
+    single-camera pattern and goes through the same finder, tracer and fit.
     """
     negotiated = recording['negotiated']
     width, height = negotiated.get('width'), negotiated.get('height')
@@ -2141,8 +2156,20 @@ def analyze(recording, min_signal=None, saturated_at=SATURATED_AT,
                             dtype=np.uint8).reshape(height, width)
         ambient = np.frombuffer(buffer_of(recording, observation['ambient']),
                                 dtype=np.uint8).reshape(height, width)
-        lit_frames.append(lit)
-        patterns.append(pattern_difference(lit, ambient))
+        difference = pattern_difference(lit, ambient)
+        if camera_bit is None:
+            lit_frames.append(lit)
+            patterns.append(difference)
+        elif int(camera_bit) == 1:
+            # The bit1 camera's view: the part of the difference where bit1 is
+            # brighter than bit0. Its own frames ride along as the lit set.
+            lit_frames.append(lit)
+            patterns.append(np.clip(difference, 0, None))
+        else:
+            # The bit0 camera's view: where bit0 is brighter than bit1, flipped
+            # positive. The bit0 frames are this camera's lit set.
+            lit_frames.append(ambient)
+            patterns.append(np.clip(-difference, 0, None))
     control_mean = None
     control_note = None
     if control is not None:

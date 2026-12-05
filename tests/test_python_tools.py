@@ -3690,6 +3690,28 @@ class PikaSceneTests(unittest.TestCase):
         self.assertEqual(result["lines"][0]["peak_signal"], 30)
         self.assertAlmostEqual(result["lines"][0]["median_row"], 6.0, places=3)
 
+    def test_camera_bit_selects_one_cameras_view_out_of_a_period(self):
+        # On a two-camera run the signed period difference is camera-against-
+        # camera: the lit buffer (bit1) and the ambient buffer (bit0) are taken
+        # by different physical cameras. Its positive half is therefore the
+        # bit1 camera's lines and its negative half the bit0 camera's, so the
+        # sign of the difference is what separates them - not the frame tag,
+        # which is a noisy label (progress.md 2026-12-07). camera_bit picks one
+        # half out and hands back that camera's own frames with it.
+        recording = self.recording([(self.image([(8, 5, 30, 5)]),   # ambient = bit0
+                                    self.image([(4, 5, 30, 5)]))])  # lit     = bit1
+        right = self.scene.analyze(recording, camera_bit=1)
+        left = self.scene.analyze(recording, camera_bit=0)
+        self.assertEqual(len(right["lines"]), 1)
+        self.assertEqual(len(left["lines"]), 1)
+        self.assertAlmostEqual(right["lines"][0]["median_row"], 4.0, places=2)
+        self.assertAlmostEqual(left["lines"][0]["median_row"], 8.0, places=2)
+        # The default (no camera_bit) keeps the historical merged measurement:
+        # a positive threshold keeps the bit1 camera's line and drops bit0's.
+        merged = self.scene.analyze(recording)
+        self.assertEqual(len(merged["lines"]), 1)
+        self.assertAlmostEqual(merged["lines"][0]["median_row"], 4.0, places=2)
+
     def test_a_scene_brighter_than_the_pattern_does_not_hide_it(self):
         # A white card under room light sits far above the pattern's own levels;
         # the subtraction is what makes the line readable on top of it.

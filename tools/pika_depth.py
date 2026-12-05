@@ -1515,11 +1515,23 @@ def decode_line_identities(summaries):
     return decoded
 
 
-# The device's metadata camera tag (modal UVCH field 1) per IR camera,
-# as settled by the 2026-12-05 full-field disparity fit: tag 3084 is
-# the param store's IR_L, tag 3340 its IR_R. A capture whose frames
-# carry any other tag gets a name that says so out loud.
+# The device's metadata camera tag (modal UVCH field 1) per IR camera.
+# LEGACY: the tag is a noisy label - it flips within a capture and inverts
+# between captures at the same distance (progress.md 2026-12-07) - so it no
+# longer groups the per-camera fit; summaries_by_camera groups by exposure
+# bit (CAMERA_BITS) instead. Kept for the tag helper and old artifacts.
 CAMERA_TAGS = {3084: 'IR_L', 3340: 'IR_R'}
+
+# The exposure bit (UVCH field 4) per IR camera, and the store name each is
+# given in the per-camera fit. Every period carries one bit1 buffer and one
+# bit0 buffer, one per physical camera; the bit is exact where the tag is
+# not. Pinned by the cover test, not the tag: covering the left lens darkened
+# every bit0 buffer (bench08 stereo-400-covered-left), so bit0 is the left
+# camera. The bit->IR_L/IR_R store assignment still carries the scanner's-own-
+# view caveat from plan.md and is NOT yet pinned from content (ledger open
+# item); the two store intrinsics are within ~4 px of cx, so a swap moves
+# depth by well under the 2.3 mm holdout, but it should be pinned.
+CAMERA_BITS = {0: 'IR_L', 1: 'IR_R'}
 
 PER_CAMERA_MODEL = 'per-camera line fits: one `cameras` entry per IR '\
                    'camera, each the ordinary across/A+B/d+shape(t) fit '\
@@ -1580,34 +1592,35 @@ def summaries_by_camera(paths, control=None, min_signal=None,
                         min_prominence=None, tracer=None):
     """Per-camera scene summaries out of recording directories.
 
-    Grouping is by the frames' metadata camera tag (3084 = the store's
-    IR_L, 3340 its IR_R), not by pattern grid: the two cameras' grids
-    fold onto each other at some distances (measured on m4: at 300 mm
-    one grid absorbed both cameras' observations, tag agreement 0.667,
-    meaning the fan gate was matching one camera's lines onto the
-    other camera's grid up to half a pitch = 44 px off), so a grid is
-    not a camera and only the tag is. Each camera's summaries are then
-    measured and traced on that camera's frames alone
-    (`observation_select`), and named from the tag; a tag the device
-    does not know gets a name that says so out loud.
+    Grouping is by the exposure bit (UVCH field 4), not by the frame's
+    camera tag (field 1). The tag is a noisy label - measured across the
+    bench10 walk it flips within a capture and inverts between captures at
+    the same distance (progress.md 2026-12-07) - while the bit is exact:
+    every period carries one bit1 buffer and one bit0 buffer, and each is
+    one physical IR camera's exposure.
 
-    The two IR cameras share one DOE fan: measured on the walk captures,
-    the per-tag difference shows the SAME seven line columns at the SAME
-    amplitudes under both tags (flat-250: 291/381/469/555/641/731/823
-    under each; flat-150 likewise), i.e. under one pixel of parallax.
-    The tag is therefore the only camera identifier, and the content
-    cannot contradict it: per-tag grouping is content-consistent by
-    construction. The earlier idea of routing frames by content against
-    the fitted cameras (and the 14-of-16 measurement that fed it) is
-    dead - with a shared fan there is nothing for content to route. The
-    notes report per capture how many observations each camera got.
+    The two cameras share one DOE fan but sit a baseline apart, so a
+    period's signed difference `bit1 - bit0` is camera-against-camera: its
+    positive half is the bit1 camera's seven lines and its negative half is
+    the bit0 camera's, at different columns (bench10 walk at 200 mm: bit1
+    249..776, bit0 523..1053, ~274 px apart). `analyze(camera_bit=...)`
+    hands one half back as an ordinary single-camera pattern, so each camera
+    is measured and traced on its own lines alone, from every period - no
+    tag, no grid gate, nothing to mislabel.
 
-    A per-frame content gate was tried and reverted (2026-12-06): with
-    the shared fan it is impossible in principle (no positional
-    signature separates the cameras), and the orthogonal-grid hypothesis
-    it started from was refuted by line_axis ('vertical' on every
-    per-tag difference of all ten walk captures and both ball tags). See
-    progress.md.
+    This replaces the 2026-12-06 per-tag grouping, which read the positive
+    half of the difference for BOTH tags and so fit the same camera (bit1)
+    twice; that docstring's "shared fan, under one pixel of parallax, the
+    tag is the only camera identifier" was the misreading retracted in
+    progress.md 2026-12-07. The notes report per capture how many
+    observations each camera got.
+
+    The bit-to-store-camera name mapping (CAMERA_BITS) is pinned by the
+    cover test, not the tag: covering the left lens darkened every bit0
+    buffer (bench08 stereo-400-covered-left), so bit0 is the left camera.
+    Which store entry that is (IR_L vs IR_R) still carries the scanner's-own-
+    view caveat from plan.md and is NOT yet pinned from content; see the
+    ledger.
     """
     by_camera = {}
     notes = []
@@ -1621,12 +1634,11 @@ def summaries_by_camera(paths, control=None, min_signal=None,
     for path in paths:
         if not os.path.isdir(path):
             raise ValueError('%s is not a recording directory: a per-camera '
-                             'fit needs the frames and their camera tags, '
+                             'fit needs the frames and their exposure bits, '
                              'not a pre-baked scene.json' % path)
         recording = load_recording(path)
         found, _rejects, _grouping = observations(recording)
-        tagged = [entry for entry in found if entry.get('lit') is not None]
-        tags = [camera_tag_of(entry['lit']) for entry in tagged]
+        labelled = [entry for entry in found if entry.get('lit') is not None]
         # The tape distance lives in the capture's own scene.json (the
         # collect tool typed it there); a re-measurement does not
         # invent it, it carries it over.
@@ -1639,17 +1651,15 @@ def summaries_by_camera(paths, control=None, min_signal=None,
                 if recorded.get(key) is not None:
                     tape[key] = recorded[key]
         note = {'capture': str(path), 'cameras': {},
-                'observations': len(tags),
-                'untagged': sum(1 for tag in tags if tag is None)}
-        for tag in sorted(set(t for t in tags if t is not None)):
-            indices = [i for i, candidate in enumerate(tags)
-                       if candidate == tag]
-            name = CAMERA_TAGS.get(tag, 'slot-%d' % tag)
+                'observations': len(labelled)}
+        for camera_bit, name in sorted(CAMERA_BITS.items()):
+            if not labelled:
+                continue
             summary = analyze(recording, control=control,
-                              observation_select=indices, **options)
+                              camera_bit=camera_bit, **options)
             by_camera.setdefault(name, []).append(dict(summary, **tape))
-            note['cameras'][name] = {'observations': len(indices),
-                                     'tag': tag}
+            note['cameras'][name] = {'observations': len(labelled),
+                                     'bit': camera_bit}
         notes.append(note)
     return by_camera, notes
 

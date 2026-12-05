@@ -6588,3 +6588,80 @@ What is next, and what is not done:
   centroid profile; and the -2..-3 mm short bias and the 128 px cx disagreement
   (store cx 645-648 vs depth-intrinsic cx 518) recorded in the fifth section are
   untouched by this.
+
+## 2026-12-07 (latest, fifteenth) — the per-camera fit is regrouped by the sign of the period difference, and the 250 mm holdout answers with a line split (fifteenth)
+
+The fourteenth section scoped the grouping fix and deliberately did not apply
+it. This is that fix applied, pinned, and then run - and what the refit said
+when it ran.
+
+### Observed
+
+- **`analyze` grew a `camera_bit` selector and `summaries_by_camera` groups by
+  the bit, not the tag.** `camera_bit=1` keeps the positive half of the signed
+  period difference (`clip(lit - ambient, 0)`, the bit1 camera's lines) and the
+  bit1 frames with it; `camera_bit=0` keeps the negative half
+  (`clip(ambient - lit, 0)`, the bit0 camera's lines) and hands back the
+  *ambient* buffers as that camera's lit frames, because bit0's lines ride in
+  the buffer the period calls "ambient". `camera_bit=None` (the default) is the
+  historical merged measurement, so every existing caller is untouched.
+- **On bench10-walk/flat-200mm the two cameras now get distinct line sets, seven
+  each, about 274 px apart.** IR_L (bit0, D-) centres
+  [523, 615, 704, 792, 879, 967, 1055]; IR_R (bit1, D+) centres
+  [247, 336, 424, 512, 595, 684, 775]. Both read set Q before; that was the
+  mislabel, not a measurement.
+- **A pin holds the split.** `PikaSceneTests.test_camera_bit_selects_one_cameras_view_out_of_a_period`
+  builds a period whose lit (bit1) buffer carries a line at row 4 and whose
+  ambient (bit0) buffer carries one at row 8, and requires `camera_bit=1` to
+  return row 4, `camera_bit=0` row 8, and the default to return row 4 (the
+  merged measurement under a positive threshold). The tools suite is 458 green.
+- **The bit-grouped refit of the bench10 walk REFUSED at the 250 mm holdout, and
+  the refusal is a line split, not a fit failure.** The fit distances
+  (150/200/300/350 mm) trace a clean seven lines per camera; the 250 mm holdout
+  traces eight for the bit0 camera - [470, 557, 562, 652, 741, 828, 916, 1005]
+  - where 557 and 562 are 5 px apart and `MIN_LINE_SEPARATION` is 4, so one
+  physical line is found twice. The bit1 camera is a clean seven at 250 mm
+  ([290, 380, 469, 557, 642, 731, 824]). The scene then "traced line-7, which
+  the calibration has no fit for", and the holdout gate refused it.
+
+### Derived
+
+- **The sign split is the camera split, confirmed at the pixel level and in the
+  summaries.** `pattern_difference(lit, ambient)` is `bit1 - bit0`, i.e.
+  camera-against-camera; its positive half is the bit1 camera's view and its
+  negative half the bit0 camera's. Clipping each half and pairing it with the
+  frames that camera actually exposed puts each camera through the ordinary
+  single-camera finder, tracer and fit.
+- **The 250 mm refusal is something the regroup exposed, not something it
+  caused.** The old tag-grouped IR_L was a set-Q subset, and set Q is clean at
+  250 mm, so the old fit never saw the split. Set P (the bit0 camera) has a
+  split line at 250 mm exactly where set Q's 557 line overlaps it: the two
+  cameras' bands cross there (set P [470-1005], set Q [290-824]). The D-
+  subtraction suppresses set Q's 557 line, but the finder still splits the
+  structure 5 px apart.
+- **The bit-to-IR_L/IR_R naming stays provisional.** bit0 = the left camera is
+  pinned by the cover run (covering the left lens darkened every bit0 buffer);
+  the bit-to-store-name assignment is not yet pinned from content, and the tag
+  cannot do it (fourteenth section).
+
+### Consequences
+
+- **The grouping fix is applied, pinned and suite-green; the per-camera
+  calibration now fits each camera's own view instead of one camera twice.**
+  This is the operator-visible change the fourteenth section deferred, and it
+  carries its own commit.
+- **The per-camera holdout refit is blocked on the 250 mm line split.** Before
+  it can score, one of three has to happen: raise the line separation for the
+  per-camera fit (the fan lines are ~88 px apart at 250 mm, far above the 4 px
+  floor, but the long-range sets converge), merge detections closer than half
+  the median line pitch, or let the holdout gate reject a phantom line per line
+  instead of refusing the whole scene. That is a line-finding decision, not a
+  grouping one, and it is left open rather than guessed at.
+- **The committed bench10 per-camera artifact is still the old tag-grouped
+  one** - "scored", but with both cameras on set Q, so its agreement was the
+  same geometry measured twice. It should be regenerated once the split is
+  resolved; until then it overstates what the per-camera fit proves.
+- **Unresolved, said out loud:** the 250 mm set-P line split (above); which bit
+  is the store's IR_L vs IR_R; the flat-350 collapse to one peak per bit (needs
+  the ridge tracer); and the -2..-3 mm short bias and 128 px cx disagreement,
+  untouched by any of this.
