@@ -496,6 +496,18 @@ Drive-down list, dependencies at the foot:
    coupling loosens with distance). Tag-based camera identity is
    safe only at short range; content-based grouping worked at all
    three and is what the fit used.
+   **Correction (2026-12-07, progress.md fourteenth): the tag is never
+   a camera key, at any range.** The coupling recorded above is
+   capture-specific, not distance-specific: m4/flat-150mm is 16/0 but
+   bench10-walk/flat-150mm - same nominal distance - is 10/6, and the
+   coupling direction inverts between 150 mm (bit0 with 3340) and
+   200 mm (bit0 with 3084). The reliable key is the exposure BIT
+   (field 4): the line set follows it with zero exceptions in every
+   (tag, bit) cell of every capture, and same-bit frames are
+   pixel-identical whatever the tag (MAD 0.19 vs 0.18 repeat noise).
+   The fit's tag-to-camera assignment was right for its captures because
+   the tag majority happened to align with the bit there; pin camera
+   identity by bit plus the store's column prediction, never by the tag.
 4. [x] **The across-column spread disagreement: CLOSED as a scratch
    measurement artifact, not a hardware one** (2026-12-05). The "model
    ~42 px vs measured ~9 px" pair was my own: the 42 came from a
@@ -520,7 +532,22 @@ Drive-down list, dependencies at the foot:
    the m4 repeats alternate camera tags, so no single camera has
    enough distances for fit plus holdout). That ceiling is a bench
    coverage gap, not a code gap: it falls to item 6, not to more
-   fitting. Store half: `resources/pika_stereo_store.json` +
+   fitting.
+   **Correction (2026-12-07, progress.md fourteenth): the grouping key
+   is wrong, and it is the root of the IR_L ceiling.** Group by the
+   exposure BIT, not the tag. Worse, `observations()` labels bit1
+   "lit" / bit0 "ambient" and `analyze` differences them
+   (camera-against-camera), so the per-camera fits are built from one
+   buffer per period (bit1) split by a noisy tag - the left camera's
+   (bit0) frames are discarded and each "per-camera" calibration is a
+   tag-split mixture. Grouped by bit, each camera has its own frame at
+   every distance the walk visited, so BOTH cameras get a fit and a
+   holdout; the ceiling is a grouping-key gap, fixed ahead of item 6's
+   z0 work. The fix is not local to `summaries_by_camera` - per-camera
+   analysis needs each buffer as an independent single-camera frame, so
+   it touches `observations()`, `analyze`'s difference, the artifact and
+   its tests, plus a refit; it gets its own commit with pins.
+   Store half: `resources/pika_stereo_store.json` +
    `pika_stereo.rs`. Tags still mislabel cameras at long range
    (item 3's consequence); live routing argues from content, and
    the per-camera FITS group by tag with that caveat recorded in
@@ -610,6 +637,12 @@ New consequence of item 3's measurement, for items 5 and 8: the fan
 phases belong one to each camera at 150-200 mm, but the tag-content
 decoupling at 400 mm means "which camera" must be argued from content
 (the phase itself), never from the slot tag, at long range.
+**Superseded (2026-12-07, progress.md fourteenth): the decoupling is not
+400-mm-specific.** The tag is unreliable at every range (its coupling to
+the bit inverts between captures and varies in tightness at the same
+distance); the content key is the exposure BIT (field 4), which routes
+every frame perfectly at 150/200/350/400 mm. "Which camera" is argued
+from the bit, never from the tag, at any range.
 
 ## Milestone 11 — GPU compute for the Pika pipeline (Vulkan-first)
 

@@ -280,6 +280,22 @@ records. Stated in order:
    of 11 complete periods held one of each; the order was dim-then-lit 9 times
    and lit-then-dim twice, which is why neither the level nor the tag is ever
    read off position in the pair.
+
+   **Correction (2026-12-07, progress.md fourteenth): in laser-line mode the
+   low bit identifies the CAMERA, not the exposure.** The two buffers of a
+   period are the two IR cameras' simultaneous views of the DOE fan (bit0 and
+   bit1), not a lit exposure and an ambient one. Measured: the line set follows
+   the bit with zero exceptions across 150/200/350/400 mm and both cover runs;
+   same-bit frames are pixel-identical whatever the camera tag (MAD 0.19
+   against 0.18 repeat noise); and on the fan captures both bits are patterned
+   at equal levels (flat-200: 16.7 vs 16.7, both with seven line peaks - an
+   ambient buffer would be dark and lineless). The "lit/ambient" reading was an
+   artifact of `laser1`, where the two cameras' levels happened to differ
+   (24.5 vs 29.96); this entry's own evidence - the bit splits every period even
+   in an unlit run where lit/ambient is meaningless - is explained by the bit
+   being the camera. The camera tag (field 1) is a noisy per-frame label whose
+   coupling to the bit inverts between captures and varies in tightness at the
+   same distance; it is not a camera key.
 5. **Metadata rides with the buffers and is correlated by its record clock**, not
    by any count: 30 to 38 records landed inside each of those 11 periods.
 6. **Nothing broken is repaired.** A buffer shorter than the negotiated frame

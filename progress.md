@@ -6466,3 +6466,125 @@ which is the remaining big lever, but it is a precision change, not an
 output-identical one, and needs its own parity pins and an operator decision;
 the assemble copy of five tile-result arrays; 120 fps streaming untested at
 app level.
+## 2026-12-07 (latest, fourteenth) — the bit is the camera: field 4 says which IR camera took the frame, field 1 is a noisy label, and the two line sets are the cameras' true stereo views (fourth section retracted)
+
+The A/B line-set question, reopened three times, is settled by measurement,
+and it reverses the 2026-12-06 fourth section. The exposure bit (the low bit
+of metadata field 4, the 50082/50083 state word) says which of the two IR
+cameras took a frame. The camera tag (field 1, 3084/3340) is a per-frame label
+whose coupling to the bit varies from capture to capture and inverts; it is not
+a camera key. The two line sets are the two cameras' own views of one DOE fan,
+separated by the stereo disparity of a 67.8 mm converged pair. The "one shared
+fan, parallax under one pixel, the content gate is impossible" conclusion is a
+tag-noise artifact and is retracted here.
+
+Observed, four measurements, all on captures already on disk (probes:
+`scratchpad/pertag_profile_probe.py`, `camera_offset_probe.py`,
+`perbuf_peaks.py`, `tag_slot_probe.py`):
+
+1. **The line set follows the bit in every (tag, bit) cell, zero exceptions.**
+   `pertag_profile_probe.py` groups each capture's frames by bit, by tag, and
+   by (tag, bit), and reads the centre-row column profile of each group.
+   flat-200mm: bit0 = [524, 616, 704, 792, 878, 965, 1053], bit1 = [248, 337,
+   423, 510, 596, 684, 775]; all four (tag, bit) cells carry the set their bit
+   dictates (tag3084-bit0 = bit0's set, tag3084-bit1 = bit1's set, likewise
+   tag3340). The same holds at stereo-200, flat-150mm and flat-350mm. But the
+   per-tag profile is not a clean set: flat-200's tag3084 pool is 12x bit0 +
+   4x bit1 and its profile smears both sets together ([248, 337, 423, 510,
+   524, 596, 616, 684]); flat-150's tag profiles degenerate to one peak each.
+   The fourth section's "the same seven columns under both tags" is this smear
+   - a mixture, not a shared fan.
+
+2. **Same-bit frames are the same camera view whatever the tag; different bits
+   are different views.** Pixel MAD on flat-200mm: same-bit cross-tag pairs
+   0.19, same-cell repeats 0.18 (identical images), cross-bit pairs 1.39 with a
+   max of 209 (genuinely distinct phases). Two cameras 67.8 mm apart cannot
+   produce bit-identical images of an 800-px-wide seven-line pattern.
+
+3. **Cover-test darkness follows the bit and spans both tags.** In
+   `bench08/stereo-200-covered` every dark frame is bit1 and they carry both
+   tags (5x 3084, 12x 3340); in `stereo-400-covered-left` every dark frame is
+   bit0. A covered physical camera's frames span both tags, so the tag does not
+   identify the camera - the bit does. (Which bit is the store's IR_L vs IR_R is
+   a separate naming question; operationally bit0 and bit1 are two distinct
+   imagers.)
+
+4. **The set separation is converged-pair disparity.** The two sets converge
+   with distance - the store's fitted disparity is 426/287/29 px at 150/200/400
+   mm and the raw column separations measured here (about 440/277/28 px at
+   150/200/350 mm) track that shape toward the zero-disparity distance near
+   455 mm. The overnight field fit (`scratchpad/stereo_field_fit.py`) predicts
+   both sets' columns from the fresh store with ZERO free geometry at rms
+   1.29/0.75/0.72 px - which only works if the two sets are the two cameras'
+   views.
+
+Derived:
+
+- **The bit (field 4) is the camera identifier.** Each IR camera carries its own
+  bit across every capture; the line set is a function of the bit alone. The
+  two buffers of a frame period are the two cameras' simultaneous views, not a
+  lit exposure and an ambient one.
+- **The tag (field 1) is a noisy per-frame label, not a camera key.** Its
+  majority coupling to the bit is capture-dependent and inverts: flat-150mm
+  pairs bit0 with 3340, while stereo-200/flat-200/flat-350 pair bit0 with 3084.
+  Any code that names a frame's camera from the tag alone is unsafe at every
+  distance, not just at 400 mm.
+- **RE_NOTES's "bit = lit vs ambient" reading was an artifact.** It was pinned
+  on `laser1`, where the two buffers' levels differed (24.5 vs 29.96) and read
+  as lit/ambient. On the fan captures both bits are patterned at equal levels
+  (flat-200: 16.7 vs 16.7, both with seven line peaks - an ambient buffer would
+  be dark and lineless), and RE_NOTES's own evidence - the bit splits every
+  period even in an unlit run where lit/ambient is meaningless - is explained by
+  the bit being the camera, not the exposure.
+- **The fourth section is retracted.** "One shared fan, parallax under one pixel,
+  the content gate is impossible" does not follow: its premise (per-tag profiles
+  show one clean set under both tags) is the mixture artifact of observation 1.
+  The content gate is not impossible - the bit IS the content gate, and it routes
+  every frame perfectly (observation 1, zero exceptions). The per-tag pairing
+  experiment's earlier failure is again attributable to tag noise, not to
+  "leakage" and not to a shared fan.
+
+Consequences, in order of how much they undo:
+
+- **The camera key is the bit, everywhere.** `summaries_by_camera` groups by
+  tag; it must group by bit. `camera_tag_of`'s docstring ("It says which IR
+  camera took the frame") and `summaries_by_camera`'s ("the tag is the only
+  camera identifier") are both wrong and need correcting. plan.md items 2, 3 and
+  5 carry the tag-as-key framing and are amended below.
+- **The pipeline's period structure is built on the mislabel.** `observations()`
+  pairs a period's two buffers as lit (bit1) / ambient (bit0), and `analyze`
+  differences them (`pattern_difference(lit, ambient)` = camera-against-camera).
+  The "ambient" buffer is the other camera's view, not a background. The
+  per-camera fits are therefore built from one buffer per period (bit1) split by
+  a noisy tag - the left camera's (bit0) frames are discarded, and each
+  "per-camera" calibration is a tag-split mixture. This is the root of the IR_L
+  no-holdout ceiling.
+- **The IR_L no-holdout ceiling (plan item 5) is a grouping-key gap, not only a
+  bench-coverage gap.** Grouped by bit, each camera has its own frame at every
+  distance the walk visited, so both cameras get a fit and a holdout. The fix
+  falls at item 5's grouping, ahead of item 6's z0 work.
+- **The "per-frame content gate" `analyze`'s docstring waits for is the bit.**
+  It is now measured: set-to-bit coupling has zero exceptions across
+  150/200/350/400 mm and both cover runs.
+
+What is next, and what is not done:
+
+- No pipeline code was changed this session - this is measurement only, and the
+  suites stand as they were (201 engine / 457 tools). The grouping fix is scoped
+  but not applied, because it is not local to `summaries_by_camera`: per-camera
+  analysis needs each buffer treated as an independent single-camera frame rather
+  than half of a lit/ambient period, which touches `observations()`, `analyze`'s
+  difference, the per-camera artifact and its tests, and a refit. That is an
+  operator-visible change and gets its own commit with pins.
+- The item-7 two-channel gate (stereo vs fan-plane agreement on the BENCH-07
+  ball) is blocked on that refit: it needs a clean per-camera calibration (bit
+  grouping) before the stereo half and the fan-plane half can be required to
+  agree.
+- Unresolved, said out loud: which bit is the store's IR_L vs IR_R (the cover
+  runs plus the store convention should pin it, but the tag noise means it must
+  be re-derived from content, not from the tag); the flat-350 profiles collapse
+  to one peak per bit because the sets are only about 28 px apart there, so
+  per-camera line separation at long range needs the ridge tracer, not the
+  centroid profile; and the -2..-3 mm short bias and the 128 px cx disagreement
+  (store cx 645-648 vs depth-intrinsic cx 518) recorded in the fifth section are
+  untouched by this.
