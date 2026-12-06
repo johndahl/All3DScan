@@ -7209,3 +7209,41 @@ be the wrong first scene for a jitter verdict.
 - The selector remains bit-blind in code; it is now observed not to flip on
   this scene, but the bit-aware-selection fix was deliberately not made.
 - Everything the twentieth and twenty-first sections left open.
+
+## 2026-12-06 (latest, twenty-third) — the flat-card side of the discriminator: every line inside 0.2 mm, no states, nothing dropped (twenty-third)
+
+The twenty-second section left one discriminator: the same window on a
+featureless flat target. `debug_logs/live-2026-12-06-225522`, 43 results over
+14 s, is that run (depths 250.9-257.5 mm, seven near-parallel lines - a flat
+surface at ~250 mm; the operator's report is "very stable").
+
+### Observed
+
+- Every line's median absolute deviation is 0.02-0.16 mm; total spread
+  <= 1.6 mm; no frame is off its line's median by more than 5 mm. The
+  bucket run's discrete states (line-1 {219, 260}, line-4 six states) are
+  absent entirely.
+- All 43 jobs: IR_L, camera bit 0, status preview, by_position true (the
+  bucket run mixed rank 27 / position 21), dropped 0, median 3293 points
+  (the bucket run's median was 1935).
+
+### Derived
+
+The tracker holds sub-0.2 mm on a flat target, so the bucket's discrete jumps
+were not the tracer or the camera selector failing; the twenty-second
+section's surface/fragment-switching reading (fan line meeting front wall,
+rim and interior of an open bucket) stands as the best explanation of the
+bucket jitter. The operator's original "unstable tracking" had two separate
+stories: the pane/cloud swap (fixed in 0583f1c, never re-observed since) and
+the bucket's geometry (not a defect). The all-position matching here vs. the
+bucket run's rank mix is the same story from the matcher's side: a stable
+fragment set matches by position; a hopping one falls back to rank.
+
+### Unresolved, said out loud
+
+- Both runs are static scenes; tracking WHILE MOVING is untested since the
+  fixes, and the strafing re-run the twentieth section wants still stands.
+- The bucket's surface hopping is explained but not mitigated; if the bucket
+  is to be a usable live scene, fragment choice per line (longest? nearest?)
+  is a design question, not made here.
+- Everything the twentieth through twenty-second sections left open.
