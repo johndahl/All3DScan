@@ -163,6 +163,30 @@ class DebugLogReplayTests(unittest.TestCase):
         self.assertEqual(record["dropped"], 2)
         self.assertEqual(record["dropped_ids"], ["line-5", "line-6"])
 
+    def test_the_record_says_which_camera_the_engine_chose(self):
+        # The rich-cloud selector (reconstruct_scene keeping the richer
+        # camera half) can answer differently from the routing request:
+        # camera_bit is what the window asked for, camera is what the
+        # engine's selector picked. A log line that carries both lets a
+        # flipped camera name between jobs be seen without a frame.
+        import json
+        log = pika_debug_log.LiveDebugLog(root=self.root)
+        preview = clean_preview()
+        preview["camera_bit"] = 0
+        preview["result"]["camera"] = "IR_R"
+        log.log_result(self.periods, "some/cal.json", preview, 0.2)
+        record = json.loads((log.session_dir / "log.jsonl").read_text())
+        self.assertEqual(record["camera_bit"], 0)
+        self.assertEqual(record["camera"], "IR_R")
+
+    def test_a_calibration_without_cameras_logs_a_null_camera(self):
+        import json
+        log = pika_debug_log.LiveDebugLog(root=self.root)
+        preview = clean_preview()  # no "camera" key in the result
+        log.log_result(self.periods, "some/cal.json", preview, 0.2)
+        record = json.loads((log.session_dir / "log.jsonl").read_text())
+        self.assertIsNone(record["camera"])
+
     def test_the_line_depths_ride_in_the_record(self):
         # The jitter question ("the distance between the reconstructed lines
         # changes") is about which line's depth moved, so each result keeps

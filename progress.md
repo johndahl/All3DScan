@@ -7106,3 +7106,61 @@ and test changes.
   section's item): bit 0 = left camera is pinned by BENCH-08, but the store
   entry mapping is not.
 - Everything the nineteenth section left open.
+
+## 2026-12-06 (latest, twenty-first) — the debug log says which camera the engine's selector chose: the rich-cloud question is now answerable from a log line, not a rerun-by-feel (twenty-first)
+
+The operator asked whether the lateral flicker could be the most-dense-cloud
+selection even though the GUI always shows the left camera's stream. The
+answer has two layers. **Derived** from the code: the worker has not kept the
+richest cloud since `0583f1c` - it pins bit 0 - and in the 22:30 live run all
+106 jobs were bit 0 with clouds, so the worker-level fallback never fired. But
+`pika_reconstruct` (lib.rs) still hands `reconstruct_scene` the FULL
+calibration on a bit-routed scene, and `reconstruct_scene`
+(`pika_reconstruct.rs`, the `(points.len(), matched)` best-by selector) keeps
+whichever camera half traced more points - so the engine-level rich-cloud
+choice is still live per job, and the two cameras sit 67.836 mm apart. A flip
+there would move the whole cloud laterally while the panes stayed put. The
+twentieth section had listed this selector as unresolved; the operator asked
+for it to be settled by evidence, not argument.
+
+**Observed** from the 22:30 log (`debug_logs/live-2026-12-06-223005`, 106
+result events): the log records `camera_bit` - the routing request - but not
+`camera`, the selector's answer, and no frame recordings were written (all 106
+results had clouds), so the question could not be answered from the run. The
+per-line depths added by `5771e8a` do show the jitter is real and discrete:
+per-line median absolute deviation 0.1-1.2 mm, but line-2 alternates 289/299
+and line-3 269/289 mm (30/106 frames each), line-5 is bimodal (39/106), lines
+1/4 alternate by ~30-40 mm, and rare drops reach 30-115 mm (line-2 to 184 mm).
+Those jumps are consistent with a camera-half flip, with rank-identity
+permutation (`by_position: false`) or with rim-vs-interior surface hopping on
+the bucket - the log as written cannot tell them apart.
+
+### The change
+
+- `gui_python/pika_debug_log.py`: the result record now carries `camera` -
+  `result.get("camera")`, which the engine fills with the chosen half's name
+  when the calibration knows cameras, and leaves null when it does not.
+  `camera_bit` remains the routing request; the new field is the answer.
+- Pinned in `gui_python/tests/test_debug_log.py`:
+  `test_the_record_says_which_camera_the_engine_chose` (a routed bit-0 job
+  whose engine picked IR_R logs `camera: "IR_R"` beside `camera_bit: 0`) and
+  `test_a_calibration_without_cameras_logs_a_null_camera`.
+
+### Verdict
+
+The combined battery ran 733 tests, OK (skipped=11); the Rust suite is
+untouched. This is an observability change only: no selection behaviour moved.
+
+### Unresolved, said out loud
+
+- **The flicker's cause is still not attributed.** The next live run will say
+  whether the `camera` name flips between jobs (selector culpable) or never
+  does (rank permutation or surface hopping next, separable with the
+  per-line depths against a flat-card comparison). Nothing here is observed
+  yet - the field exists, the hypothesis does not have its evidence.
+- **If the selector is culpable, the fix is bit-aware selection** (restrict
+  `reconstruct_scene` to the routed camera's half when `camera_bit` is
+  given), the same spirit as the worker's pin - not made, deliberately: a
+  behaviour change before the evidence would be the inference-first mistake.
+- Everything the twentieth section left open, including the hardware re-run
+  this field is meant to serve.

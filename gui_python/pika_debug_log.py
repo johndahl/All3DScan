@@ -228,6 +228,15 @@ class LiveDebugLog:
             # difference. Says whether a refusal was one camera's scene or
             # both cameras' lines mixed.
             "camera_bit": preview.get("camera_bit"),
+            # Which camera half the ENGINE's selector chose: on a
+            # two-camera calibration reconstruct_scene keeps the richer
+            # half even on a bit-routed scene, and that choice can
+            # alternate job to job. camera_bit is the routing request,
+            # this is the answer - a log whose camera name flips between
+            # jobs says the rich-cloud selector moved the cloud; one
+            # that never flips exonerates it. Null when the calibration
+            # knows no cameras.
+            "camera": result.get("camera"),
             "tape_mm": tape,
             "calibration": str(calibration_path),
             "calibration_status": (preview.get("calibration") or {}).get(
