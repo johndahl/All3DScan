@@ -6818,3 +6818,93 @@ validates against the tolerance the bench protocol fixed before the sweep.
   outlier points (now confirmed inside tolerance, still unexplained); the
   flat-350 collapse to one peak per bit; the -2..-3 mm short bias; and the
   128 px cx disagreement.
+
+## 2026-12-07 (latest, eighteenth) — the strafe refusal was the merged difference carrying both cameras' lines: the engine now routes a period to one camera, and two of the six refused live recordings reconstruct (eighteenth)
+
+The live window refused to reconstruct while the scanner was slowly strafed in
+X, and reconstructed "ok-ish" held still. This section records the diagnosis,
+the fix, and what the fix does and does not do to the refused recordings the
+bench operator already saved.
+
+### Observed
+
+- **The refusal log.** `debug_logs/live-2026-12-06-101626/log.jsonl`: 1424
+  windows - 753 `preview`, 626 `refused`, 45 `no-points`. `line-7` appears in
+  621 of the 626 refusals; every refusal says "traced line-7[, line-8, ...],
+  which the calibration has no fit for (it was fitted on line-0..line-6)".
+  `tape_mm` is null everywhere. Successes matched 8-18 tracks (median 9), so
+  "more than seven tracks" is not the trigger.
+- **The merged half is both cameras at once.** A period's signed difference
+  `bit1 - bit0` is camera-against-camera (the fourteenth section): its positive
+  half is the bit1 camera's seven lines, its negative half the bit0 camera's,
+  ~274 px apart. Held still, dominant-fan selection usually isolates one
+  camera; strafed, the parallax shifts the two cameras' line sets and the
+  classifier reports `groups: 1`, so the averaged pattern carries both cameras'
+  lines and the tracer names families the per-camera calibration has no fit
+  for. Offline replays of the saved refused recordings (`frames-666..671`,
+  960x1280, 16 periods) confirm: 10-12 tracks, several short fragments
+  (5-34 pts), `groups: 1`.
+- **The fix, at the parity gate.** `grays_from_frames` takes `camera_bit`:
+  `Some(1)` clips the difference to the positive half with the bit1 buffer as
+  its lit set, `Some(0)` to the sign-flipped half with the ambient buffer,
+  `None` keeps the historical merged difference. On `captures/m4/flat-250mm`
+  (a single-camera-card scene) bit 1 reproduces the merged scene exactly -
+  the same 1578 points, identity/row/column/depth-for-identity - and bit 0
+  comes back as the noise it is: axis horizontal, 0 tracks, refused. Engine
+  and prototype agree clause for clause at both bits.
+- **The fix, on the refused recordings themselves.** Replaying the six saved
+  refusals through `engine.pika_reconstruct` with the session's own validated
+  calibration (`percam_bitgrouped_bench10.json`, its own signature as the
+  scene's): merged refuses all six (as logged). Per bit: **`frames-670-102018`
+  reconstructs at bit 0 (494 points), `frames-671-102018` at bit 0 (394
+  points)**; `frames-666..669` still refuse, now at "traced line-7/8/9, no
+  fit" on one camera's half alone.
+
+### Derived
+
+- **The strafe refusal was not a decoder bug.** It was the all-or-nothing
+  identity policy meeting the failure it was written to catch: the merged
+  scene's extra families are the other camera's lines, and routing each
+  camera's half on its own gives the tracer the seven lines the calibration
+  was actually fitted on.
+- **The remaining four refusals are a different cause.** The "no fit" string
+  fires only when the position walk fails *and* unfitted ranks remain
+  (`pika_reconstruct.rs`: the multi-surface walk places a track even when its
+  identity exceeds the fitted lines - one line, two surfaces, two tracks - so
+  unfitted ranks are secondary text, not the blocker). Bit 0's half of
+  `frames-666..669` traces eight or nine families from seven physical lines:
+  motion fragmentation the ladder merge (~6 px reach) does not unify, plus the
+  anchor walk with `tape_mm: null` that strafing invalidates. That is fix (2)
+  territory (partial placement with a reported drop count), an operator call.
+- **Routing is gated on device-tagged batches.** The window routes `[0, 1]`
+  only when every kept period's exposure slot is present and the two slots
+  differ; a batch ordered by level keeps the merged run, because a level's
+  camera identity is a guess and routing a guess is worse than not routing.
+- **One job, one result.** The worker runs the phase once per bit and keeps
+  the preview whose cloud has the most points, so a routed batch still yields
+  one cloud, one debug-log line (now carrying `camera_bit`), and the richer
+  camera's scene.
+
+### Consequences
+
+- **Two commits.** The engine change (`grays_from_frames` / `pika_summarize` /
+  `pika_reconstruct` `camera_bit`) with its parity pin lands as its own
+  commit; the window's routing decision, the worker's orchestration, the
+  preview's `camera_bit`, the debug-log field and their pins land after.
+- **Pins, at the layers the operator touches:** window routing decision
+  (`test_tagged_periods_route_the_job_per_camera`,
+  `test_level_ordered_periods_run_the_merged_difference`), worker
+  orchestration with the real engine (`test_the_worker_keeps_the_camera_that_
+  saw_the_scene`), per-bit preview (`test_camera_bit_one_keeps_the_positive_
+  half`, `::test_camera_bit_zero_keeps_the_negative_half_and_finds_nothing_
+  there`), and the whole-scene parity pin above. Suites: engine 202 passed /
+  3 ignored; `tests.test_python_tools` 461 OK (11 skipped); `test_app` 224
+  OK; `test_pika_preview` 29 OK; `test_debug_log` 12 OK.
+- **The fix is not yet verified on the hardware.** The replay above is the
+  device's own evidence re-run through the fixed path; the live window on a
+  strafing scanner has not been re-run. That is the next bench step.
+- **Unresolved, said out loud:** the four still-refused recordings (motion
+  fragmentation + anchor walk at null tape - fix (2)); the app still
+  auto-discovers `captures/m4`'s older calibration instead of the validated
+  per-camera one (`_discover_live_calibration`); which bit is the store's
+  IR_L vs IR_R; and everything the seventeenth section left open.
