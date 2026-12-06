@@ -7316,3 +7316,84 @@ they are the concrete case the pending bit-aware selection change (restrict
 - Merging the two cameras and the Milestone-12 item-7 agreement check remain
   blocked on nothing now except their own work; the mapping prerequisite is
   met.
+
+## 2026-12-07 (latest, twenty-fifth) — bit-aware camera selection lands in the engine: a routed scene reconstructs its own camera's half, and the richer-half selector can no longer flip it (twenty-fifth)
+
+The twenty-fourth section pinned the bit->camera mapping and named the change
+it was waiting for: "the pending bit-aware selection change (restrict
+`reconstruct_scene` to the camera matching `camera_bit`)." This is that change.
+The strafe run's five `(bit 0, IR_R)` jobs were the engine's rich-cloud selector
+handing a bit-0 scene to the other half whenever IR_R happened to trace more
+points; the bit is the exact camera key, so the selection is no longer up for
+grabs.
+
+### Observed
+
+- **The change.** `reconstruct_scene` (engine_rust/src/pika_reconstruct.rs)
+  now takes a `camera_bit`. When it is set and the calibration carries that
+  bit's camera - `bit_camera_name` maps 0->IR_L, 1->IR_R, mirroring
+  `pika_depth.CAMERA_BITS` - that camera's half is reconstructed alone and the
+  richer-half selector never runs. When the bit's camera is not in the
+  calibration there is no half to pin to, so the selector runs unchanged rather
+  than answering for a different camera; a calibration with no `cameras` array
+  is still plain `reconstruct`. The chosen camera's name lands in the report's
+  `camera` key either way.
+- **Call sites.** The live path (`pika_reconstruct`, engine_rust/src/lib.rs)
+  passes the `camera_bit` it already routes the patterns with. The fusion
+  harness (engine_rust/src/fusion.rs) reconstructs stored scenes that were not
+  bit-routed, so it passes `None` and keeps the selector's old answer.
+- **The prototype mirrors it.** `pika_depth.reconstruct` gains `camera_bit=None`
+  with the same rule, so the docstring's promise that it routes "exactly as the
+  engine's `reconstruct_scene` does" stays true; its richer-half path is
+  untouched for callers that pass no bit.
+- **Pinned on both sides.** Rust: `camera_bit_overrides_the_richer_half` (a
+  scene the selector wants for IR_R comes back as IR_L under bit 0, and as IR_R
+  under bit 1) and `camera_bit_falls_back_when_the_calibration_lacks_that_camera`
+  (bit 1 with only an IR_L half present falls back to the selector, answering
+  IR_L). Python: `test_camera_bit_reconstructs_that_camera_even_when_the_other_
+  is_richer` on the same rule. The engine was rebuilt with
+  `.venv/bin/maturin develop --release` so the parity pins and the live GUI see
+  it - cargo test alone does not reach the Python module.
+- **The live wiring is pinned end to end.** `PikaCameraBitMappingTests.
+  test_camera_bit_routes_the_scene_to_its_own_camera_end_to_end` drives the
+  real `pika_reconstruct` entry point on the two-camera bench10-walk capture
+  with the shipped per-camera calibration: bit 0 comes back `camera=IR_L`
+  (1309 points), bit 1 `camera=IR_R` (1271 points), both reconstructed. The
+  same scene with no bit is answered by the richer-half selector as IR_R -
+  the flip, caught in the act - so the bit is what pins the camera. The
+  calibration's device-settings signature is stripped for the test so the
+  settings gate (pinned elsewhere, sidestepped the same way by the
+  column-prediction test) does not refuse the scene before selection runs.
+- **Suites.** Rust 205 lib tests pass (3 ignored) plus 4 and 2 integration, 0
+  failed. Python battery: **738 tests OK (skipped=11)**, up from 736 - the two
+  new Python pins. The existing cross-language parity tests (blended calibration,
+  and the IR_NEAR/IR_FAR cameras test without a bit) still pass against the
+  rebuilt engine, so nothing on the no-bit path moved.
+
+### Derived
+
+The flip source is closed at the engine layer: a scene routed to a bit can no
+longer be answered for by the other camera's half. The end-to-end pin observes
+that routing on a bench capture - bit 0 to IR_L, bit 1 to IR_R, and the same
+scene with no bit answered by the selector as IR_R, the flip caught in the act.
+What is *not* yet observed is the live consequence - the strafe run's `(0,
+IR_R)` jobs should disappear on a re-run, but that needs the scanner and a
+strafe pass, and the bench pin replays a static recording, not a live strafe.
+The fallback display policy is untouched: when a bit-0 scene traces nothing on
+IR_L the engine honestly reports IR_L with no points, and what the window shows
+then is the worker's decision, still open.
+
+### Unresolved, said out loud
+
+- The live confirmation (a strafe re-run showing zero `(bit 0, IR_R)` jobs) is
+  pending hardware; until then the fix is pinned by the unit tests and the
+  bench-capture end-to-end pin, not by a live measurement.
+- The fallback display policy (bit0 traces nothing: fall back to IR_R vs hold
+  the last good view) is still open. The engine's half of it is honest - a
+  bit-0 scene with nothing on IR_L reports `camera=IR_L` and no points - but
+  what the window then shows is the worker's call, unmade.
+- The bit-aware end-to-end pin runs on one capture (flat-150mm) at one
+  distance; the other bench10 distances are not routed through it. The rule
+  itself is distance-independent, so this is coverage, not a known gap.
+- The 350 mm mapping coverage and the Milestone-12 item-7 agreement check remain
+  open on their own work.

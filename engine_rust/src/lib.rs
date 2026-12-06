@@ -1856,6 +1856,7 @@ mod all3dscan_engine {
                 Some((width, height)),
                 &source,
                 settings_signature.as_deref(),
+                camera_bit,
             )
         });
         let dict = PyDict::new(py);

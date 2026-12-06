@@ -1511,6 +1511,20 @@ pub fn reconstruct(
 /// arbitrary tie-break there costs nothing. The chosen camera's name
 /// lands in the report's `camera` key.
 ///
+/// `camera_bit` overrides the match. When the scene was routed to one
+/// camera's exposure bit (`grays_from_frames` kept that half of the
+/// period difference), the bit is the exact camera key - measured two
+/// independent ways, progress.md 2026-12-07 sections fourteenth and
+/// twenty-fourth - so that camera's half is reconstructed alone and
+/// the richer-half selector never runs. Letting the selector choose
+/// instead lets a bit-0 scene flip to the IR_R half whenever IR_R
+/// happens to trace more points (motion fragments, a partial scene),
+/// which reads as the whole cloud leaning between cameras: the five
+/// `(bit 0, IR_R)` jobs in the strafe run `live-2026-12-06-225719`.
+/// If the calibration does not carry the bit's camera there is no
+/// half to pin to, so the selector runs unchanged rather than
+/// silently answering for a different camera.
+///
 /// Without a `cameras` array this is `reconstruct`, unchanged.
 pub fn reconstruct_scene(
     summary: &SceneSummary,
@@ -1519,21 +1533,27 @@ pub fn reconstruct_scene(
     frame: Option<(usize, usize)>,
     source: &str,
     settings_signature: Option<&str>,
+    camera_bit: Option<i32>,
 ) -> Reconstruction {
     if calibration.cameras.is_empty() {
         return reconstruct(summary, calibration, distance_mm, frame, source,
                            settings_signature);
     }
+    // Bit-aware selection: the routed bit names the camera exactly, so
+    // reconstruct that half alone instead of letting the richer-half
+    // selector pick. See the docstring for why.
+    if let Some(name) = camera_bit.and_then(bit_camera_name) {
+        if let Some(camera) = calibration.cameras.iter().find(|c| c.name == name) {
+            let single = single_camera_calibration(calibration, camera);
+            let mut result = reconstruct(summary, &single, distance_mm, frame,
+                                         source, settings_signature);
+            result.camera = Some(name.to_string());
+            return result;
+        }
+    }
     let mut best: Option<(usize, usize, String, Reconstruction)> = None;
     for camera in &calibration.cameras {
-        let single = Calibration {
-            axis: calibration.axis.clone(),
-            settings_signature: calibration.settings_signature.clone(),
-            lines: camera.lines.clone(),
-            intrinsics: camera.intrinsics.clone().or_else(|| calibration.intrinsics.clone()),
-            distances: camera.distances.clone(),
-            cameras: Vec::new(),
-        };
+        let single = single_camera_calibration(calibration, camera);
         let result = reconstruct(summary, &single, distance_mm, frame, source,
                                 settings_signature);
         let matched = result.matching.as_ref().map_or(0, |m| m.matched);
@@ -1552,6 +1572,39 @@ pub fn reconstruct_scene(
         .expect("reconstruct_scene with a non-empty cameras list");
     result.camera = Some(name);
     result
+}
+
+/// The exposure bit (UVCH field 4) to store camera name, pinned by two
+/// independent measurements (progress.md 2026-12-07 sections fourteenth
+/// and twenty-fourth): the cover test - covering the left lens darkened
+/// every bit0 buffer - and the store-extrinsics column-prediction test -
+/// bit0=IR_L predicts the other camera's line columns to ~7-10 px while
+/// the flipped assignment misses by the 68 mm baseline. Mirrors
+/// `pika_depth.CAMERA_BITS`, pinned by `PikaCameraBitMappingTests`.
+fn bit_camera_name(bit: i32) -> Option<&'static str> {
+    match bit {
+        0 => Some("IR_L"),
+        1 => Some("IR_R"),
+        _ => None,
+    }
+}
+
+/// One entry of a `cameras` list as a single-camera calibration: the
+/// scene-wide fields are shared (one device, one run), the lines,
+/// intrinsics and fitted distances are the camera's own.
+fn single_camera_calibration(
+    calibration: &Calibration,
+    camera: &CameraCal,
+) -> Calibration {
+    Calibration {
+        axis: calibration.axis.clone(),
+        settings_signature: calibration.settings_signature.clone(),
+        lines: camera.lines.clone(),
+        intrinsics: camera.intrinsics.clone()
+            .or_else(|| calibration.intrinsics.clone()),
+        distances: camera.distances.clone(),
+        cameras: Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -2158,7 +2211,7 @@ mod tests {
         // 250 mm on IR_L's fit, 387 on IR_R's, and it is traced at 120.
         let left = camera_test_summary(120.0);
         let result = reconstruct_scene(&left, &calibration, Some(250.0),
-                                      Some((1280, 960)), "test", None);
+                                      Some((1280, 960)), "test", None, None);
 
         assert_eq!(result.status, "reconstructed");
         assert_eq!(result.camera.as_deref(), Some("IR_L"));
@@ -2174,7 +2227,7 @@ mod tests {
         // IR_R's cx.
         let right = camera_test_summary(407.0);
         let result = reconstruct_scene(&right, &calibration, Some(250.0),
-                                      Some((1280, 960)), "test", None);
+                                      Some((1280, 960)), "test", None, None);
 
         assert_eq!(result.status, "reconstructed");
         assert_eq!(result.camera.as_deref(), Some("IR_R"));
@@ -2198,9 +2251,107 @@ mod tests {
             "sources": [{"distance_mm": 150.0}, {"distance_mm": 350.0}]
         }"#)
         .expect("plain calibration");
-        let result = reconstruct_scene(&left, &plain, Some(250.0), None, "test", None);
+        let result = reconstruct_scene(&left, &plain, Some(250.0), None, "test", None, None);
         assert_eq!(result.status, "reconstructed");
         assert_eq!(result.camera, None);
+    }
+
+    #[test]
+    fn camera_bit_overrides_the_richer_half() {
+        // The strafe run's flip, pinned (progress.md 2026-12-07, the
+        // twenty-fourth section's five `(bit 0, IR_R)` jobs): a scene
+        // whose tracks match IR_R's three lines and IR_L's two. With no
+        // bit the richer-half selector answers IR_R; a scene routed to
+        // bit 0 is the bit-0 camera's view, so it reconstructs IR_L
+        // alone even though IR_R traces more points.
+        let json = r#"{
+            "axis": "horizontal",
+            "lines": [],
+            "cameras": [
+                {"name": "IR_L",
+                 "intrinsics": {"fx": 1498.5554, "fy": 1498.5507, "cx": 644.659,
+                                "cy": 484.361, "width": 1280.0, "height": 960.0},
+                 "sources": [{"distance_mm": 150.0}, {"distance_mm": 250.0},
+                             {"distance_mm": 350.0}],
+                 "lines": [
+                    {"identity": "line-0", "coefficients": [100.0, 5000.0, 0.0],
+                     "along_centre": 480.0, "along_scale": 240.0,
+                     "along_support": [0.0, 960.0]},
+                    {"identity": "line-1", "coefficients": [300.0, 5000.0, 0.0],
+                     "along_centre": 480.0, "along_scale": 240.0,
+                     "along_support": [0.0, 960.0]}]},
+                {"name": "IR_R",
+                 "intrinsics": {"fx": 1498.9164, "fy": 1498.6721, "cx": 648.299,
+                                "cy": 491.440, "width": 1280.0, "height": 960.0},
+                 "sources": [{"distance_mm": 150.0}, {"distance_mm": 250.0},
+                             {"distance_mm": 350.0}],
+                 "lines": [
+                    {"identity": "line-0", "coefficients": [387.0, 5000.0, 0.0],
+                     "along_centre": 480.0, "along_scale": 240.0,
+                     "along_support": [0.0, 960.0]},
+                    {"identity": "line-1", "coefficients": [587.0, 5000.0, 0.0],
+                     "along_centre": 480.0, "along_scale": 240.0,
+                     "along_support": [0.0, 960.0]}]}
+            ],
+            "sources": [{"distance_mm": 150.0}, {"distance_mm": 250.0},
+                        {"distance_mm": 350.0}]
+        }"#;
+        let calibration = Calibration::from_json(json).expect("cameras calibration");
+        // A scene on IR_R's line-0 (407 at 250 mm): IR_R reconstructs it,
+        // IR_L's lines (120/320) are nowhere near, so IR_L answers nothing.
+        // The richer-half selector therefore wants IR_R - the exact shape
+        // of the strafe flip, where a scene the selector leaned to IR_R was
+        // nonetheless the bit-0 camera's view.
+        let scene = camera_test_summary(407.0);
+
+        let rich = reconstruct_scene(&scene, &calibration, Some(250.0),
+                                     Some((1280, 960)), "test", None, None);
+        assert_eq!(rich.camera.as_deref(), Some("IR_R"),
+                   "with no bit the richer-half selector picks IR_R");
+        assert!(!rich.points.is_empty());
+
+        let left = reconstruct_scene(&scene, &calibration, Some(250.0),
+                                     Some((1280, 960)), "test", None, Some(0));
+        assert_eq!(left.camera.as_deref(), Some("IR_L"),
+                   "bit 0 is the bit-0 camera's view even though IR_R is the only match");
+        assert!(left.points.len() < rich.points.len(),
+                "bit 0 reconstructs IR_L's half, not the richer IR_R");
+
+        let right = reconstruct_scene(&scene, &calibration, Some(250.0),
+                                      Some((1280, 960)), "test", None, Some(1));
+        assert_eq!(right.camera.as_deref(), Some("IR_R"));
+        assert_eq!(right.points.len(), rich.points.len());
+    }
+
+    #[test]
+    fn camera_bit_falls_back_when_the_calibration_lacks_that_camera() {
+        // A calibration carrying only IR_L, asked for bit 1 (IR_R): there
+        // is no IR_R half to pin to, so the richer-half selector answers
+        // for the camera that is present rather than refusing or
+        // silently claiming IR_R. Mirrors `reconstruct_scene`'s docstring.
+        let json = r#"{
+            "axis": "horizontal",
+            "lines": [],
+            "cameras": [
+                {"name": "IR_L",
+                 "intrinsics": {"fx": 1498.5554, "fy": 1498.5507, "cx": 644.659,
+                                "cy": 484.361, "width": 1280.0, "height": 960.0},
+                 "sources": [{"distance_mm": 150.0}, {"distance_mm": 250.0},
+                             {"distance_mm": 350.0}],
+                 "lines": [
+                    {"identity": "line-0", "coefficients": [100.0, 5000.0, 0.0],
+                     "along_centre": 480.0, "along_scale": 240.0,
+                     "along_support": [0.0, 960.0]}]}
+            ],
+            "sources": [{"distance_mm": 150.0}, {"distance_mm": 250.0},
+                        {"distance_mm": 350.0}]
+        }"#;
+        let calibration = Calibration::from_json(json).expect("one-camera calibration");
+        let scene = camera_test_summary(120.0);
+        let result = reconstruct_scene(&scene, &calibration, Some(250.0),
+                                       Some((1280, 960)), "test", None, Some(1));
+        assert_eq!(result.camera.as_deref(), Some("IR_L"),
+                   "bit 1 with no IR_R half falls back to the camera present");
     }
 
     fn camera_test_summary(across: f64) -> SceneSummary {

@@ -635,6 +635,10 @@ mod bench {
                 Some((width, height)),
                 name,
                 scene_signature(&directory).as_deref(),
+                // Fusion rebuilds a stored scene that was not routed to
+                // one camera's exposure bit, so the richer-half selector
+                // answers as it always did.
+                None,
             );
             let mut cloud = Cloud::default();
             for (index, point) in reconstruction.points.iter().enumerate() {

@@ -5181,6 +5181,77 @@ class PikaCameraBitMappingTests(unittest.TestCase):
                                    "the flipped assignment is no longer "
                                    "distinguishable from bit0=IR_L")
 
+    def test_camera_bit_routes_the_scene_to_its_own_camera_end_to_end(self):
+        """The live wiring, pinned through the real entry point: a scene
+        routed to an exposure bit reconstructs that bit's camera - IR_L on
+        bit 0, IR_R on bit 1 - with points, not the other half the
+        richer-cloud selector might hand it. The Rust unit tests pin
+        `reconstruct_scene`'s rule; this pins that `pika_reconstruct`
+        actually passes the bit through to it on a two-camera calibration
+        (progress.md 2026-12-07, the twenty-fifth section).
+
+        The calibration's device-settings signature is stripped so the
+        settings gate - which the column-prediction test above sidesteps
+        the same way, by fitting fresh - does not refuse the scene before
+        camera selection runs. The gate is pinned elsewhere; what is under
+        test here is the camera the bit selects.
+        """
+        capture = "captures/bench10-walk/flat-150mm"
+        if not (ROOT / capture).is_dir():
+            raise unittest.SkipTest("%s not on disk" % capture)
+        try:
+            import all3dscan_engine as engine
+        except ImportError:
+            raise unittest.SkipTest("all3dscan_engine not installed")
+        replay = load_module("pika_replay_for_bit_routing",
+                             ROOT / "tools" / "pika_replay.py")
+        recording = replay.load_recording(str(ROOT / capture))
+        buffers = []
+        for entry in sorted(recording["entries"], key=lambda e: e["index"]):
+            bit = replay.exposure_slot(entry)
+            if bit is None:
+                continue
+            image = np.frombuffer(replay.buffer_of(recording, entry),
+                                  np.uint8).reshape(960, 1280)
+            buffers.append((bit, image))
+        pairs = []
+        i = 0
+        while i + 1 < len(buffers):
+            lo, hi = sorted((buffers[i], buffers[i + 1]), key=lambda b: b[0])
+            if lo[0] != hi[0]:
+                pairs.append((lo[1], hi[1]))  # (bit0 buffer, bit1 buffer)
+                i += 2
+            else:
+                i += 1
+        self.assertGreaterEqual(len(pairs), 8,
+                                "%s: not enough usable periods" % capture)
+        lit = [hi for _lo, hi in pairs]
+        ambient = [lo for lo, _hi in pairs]
+
+        cal = json.loads((ROOT / "calibrations"
+                          / "pika_per_camera_bench10.json").read_text())
+        self.assertEqual([c["name"] for c in cal["cameras"]], ["IR_L", "IR_R"])
+        cal.pop("settings_signature", None)
+        path = ROOT / "scratchpad" / "_bit_routing_cal.json"
+        path.write_text(json.dumps(cal))
+        try:
+            for bit, name in ((0, "IR_L"), (1, "IR_R")):
+                with self.subTest(camera_bit=bit):
+                    result = engine.pika_reconstruct(
+                        lit, ambient, str(path), tracer="lines",
+                        distance_mm=150.0, source="bit-routing pin",
+                        camera_bit=bit)
+                    self.assertEqual(
+                        result.get("camera"), name,
+                        "bit %d reconstructed %s, not %s"
+                        % (bit, result.get("camera"), name))
+                    self.assertEqual(result["status"], "reconstructed",
+                                     str(result.get("problems")))
+                    self.assertTrue(result.get("points"),
+                                    "bit %d traced no points" % bit)
+        finally:
+            path.unlink(missing_ok=True)
+
 
 class PikaDistanceSweepTests(unittest.TestCase):
     """The bench driver that walks the distance sweep the scene fit needs.
@@ -6797,6 +6868,72 @@ class PikaDepthTests(unittest.TestCase):
             self.assertAlmostEqual(point["depth_mm"], 250.0, places=6)
             self.assertAlmostEqual(point["distance_error_mm"], 0.0, places=6)
             self.assertNotIn("x_mm", point)
+
+    def test_camera_bit_reconstructs_that_camera_even_when_the_other_is_richer(self):
+        # The prototype half of the engine's bit-aware selection
+        # (progress.md 2026-12-07, the strafe run's five `(bit 0, IR_R)`
+        # jobs): a scene the richer-half selector would hand to IR_R must
+        # reconstruct IR_L when it was routed to bit 0. CAMERA_BITS names
+        # the bit's camera, so `reconstruct` rebuilds that half alone and
+        # the richer-half selector never runs. Pinned here on the Python
+        # side and by `camera_bit_overrides_the_richer_half` on the Rust
+        # side; the two are the same rule.
+        blended = self.depth.build_calibration(
+            self.sweep() + [self.capture("flat-250mm", 250.0)],
+            holdout_mm=[250.0], max_error_mm=10.0)
+        self.assertEqual(blended["status"], "validated")
+        # The camera names must be the ones CAMERA_BITS maps bits to, or
+        # the bit-aware branch would not find the half and would fall
+        # back to the selector - which is the behaviour under a different
+        # calibration, pinned by the Rust fallback test.
+        self.assertEqual(sorted(self.depth.CAMERA_BITS.values()),
+                         ["IR_L", "IR_R"])
+
+        def camera(name, shift):
+            lines = []
+            for line in blended["lines"]:
+                copy = dict(line)
+                coefficients = list(line["coefficients"])
+                coefficients[0] += shift
+                copy["coefficients"] = coefficients
+                lines.append(copy)
+            # This class reconstructs depth without intrinsics (the line
+            # fit inverts position to depth on its own); carry the
+            # blended read through rather than inventing one.
+            intrinsics = blended.get("intrinsics")
+            if intrinsics is not None:
+                intrinsics = dict(intrinsics)
+                intrinsics["cx"] = intrinsics["cx"] + shift
+            return {"name": name, "axis": blended["axis"], "lines": lines,
+                    "intrinsics": intrinsics, "sources": blended["sources"],
+                    "fitted_range_mm": blended["fitted_range_mm"],
+                    "supported_range_mm": blended["supported_range_mm"]}
+
+        # IR_L's lines sit 500 px off the scene; IR_R sees it where it is.
+        # So IR_R is the richer half for this scene - the selector's
+        # answer with no bit - but bit 0 is IR_L's view.
+        calibration = dict(blended)
+        calibration["cameras"] = [camera("IR_L", 500.0),
+                                  camera("IR_R", 0.0)]
+        scene = self.capture("flat-250mm", 250.0)
+
+        rich = self.depth.reconstruct(scene, calibration, distance_mm=250.0)
+        self.assertEqual(rich.get("camera"), "IR_R",
+                         "with no bit the richer-half selector picks IR_R")
+        self.assertEqual(rich["status"], "reconstructed")
+
+        left = self.depth.reconstruct(scene, calibration, distance_mm=250.0,
+                                      camera_bit=0)
+        self.assertEqual(left.get("camera"), "IR_L",
+                         "bit 0 is IR_L's view even though IR_R is the only match")
+        self.assertLess(len(left["points"]), len(rich["points"]),
+                        "bit 0 reconstructs IR_L's half, not the richer IR_R")
+
+        right = self.depth.reconstruct(scene, calibration, distance_mm=250.0,
+                                       camera_bit=1)
+        self.assertEqual(right.get("camera"), "IR_R")
+        self.assertEqual(len(right["points"]), len(rich["points"]),
+                         "bit 1 is the camera the selector wanted anyway")
 
     def _render_curved_capture(self, distance, width=1000, height=960):
         """An image of the model scene, drawn as ridges, for one distance.

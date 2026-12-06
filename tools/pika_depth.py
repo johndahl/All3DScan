@@ -1779,7 +1779,8 @@ def build_camera_calibration(by_camera, notes, holdout_mm=None,
     return calibration
 
 
-def reconstruct(summary, calibration, distance_mm=None, tape_mm=None):
+def reconstruct(summary, calibration, distance_mm=None, tape_mm=None,
+                camera_bit=None):
     """One scene summary put through a calibration, per camera when the
     calibration knows the cameras.
 
@@ -1795,12 +1796,34 @@ def reconstruct(summary, calibration, distance_mm=None, tape_mm=None):
     `cameras`-style result carries that key - a blended calibration
     reports exactly what it always did.
 
+    `camera_bit` overrides the match, exactly as the engine's
+    `reconstruct_scene` does: when the scene was routed to one camera's
+    exposure bit, that bit is the exact camera key (CAMERA_BITS), so
+    that camera's half is reconstructed alone and the richer-half
+    selector never runs - a bit-0 scene must not flip to the IR_R half
+    just because IR_R happens to trace more points. If the calibration
+    does not carry the bit's camera, the selector runs unchanged rather
+    than answering for a different camera.
+
     Without `cameras` this is the single blended model, unchanged.
     """
     cameras = calibration.get('cameras') or []
     if not cameras:
         return _reconstruct_single_camera(summary, calibration, distance_mm,
                                           tape_mm)
+    # Bit-aware selection: the routed bit names the camera exactly, so
+    # reconstruct that half alone instead of letting the richer-half
+    # selector pick. Mirrors the engine's `reconstruct_scene`.
+    name = CAMERA_BITS.get(camera_bit) if camera_bit is not None else None
+    if name is not None:
+        camera = next((c for c in cameras if c.get('name') == name), None)
+        if camera is not None:
+            result = _reconstruct_single_camera(
+                summary, _camera_sub_calibration(calibration, camera),
+                distance_mm, tape_mm)
+            result = dict(result)
+            result['camera'] = name
+            return result
     best = None
     for camera in cameras:
         single = _camera_sub_calibration(calibration, camera)
