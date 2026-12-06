@@ -1373,15 +1373,23 @@ def _walk_one_surface(tracks, ordered, tolerance, gate, prior, tape_mm=None):
 def match_tracks_multi_surface(tracks, lines, range_mm, distance_mm=None,
                                tape_mm=None):
     """Match every track that can be matched, surfaces one round at a
-    time. Returns a full [(track, identity)] assignment only when
-    every track with a representative got one identity, so a
-    single-surface scene takes exactly the historical path
-    (match_tracks_to_lines, unchanged) and every refusal and
-    rank-fallback path is what it was before. Returns None when some
-    track could not be placed by any surface. `tape_mm` is the
-    operator tape reading, when the scene carries one: it separates
-    rounds whose candidates the residual cannot (a wrapped ball and
-    its alias), and does nothing else."""
+    time. Returns a full [(track, identity)] assignment when every
+    track with a representative got one identity, so a single-surface
+    scene takes exactly the historical path (match_tracks_to_lines,
+    unchanged).
+
+    When some tracks placed and others could not be placed by any
+    surface, returns the partial assignment - the placed tracks with
+    their identity, the rest None - and the caller keeps what placed
+    and reports what dropped (fix 2, operator decision 2026-12-06).
+    The partial answer is only returned when at least one track
+    placed. Returns None when no track placed at all, so the rank
+    fallback and the refusal paths are what they were for a scene
+    that cannot be placed at all.
+
+    `tape_mm` is the operator tape reading, when the scene carries
+    one: it separates rounds whose candidates the residual cannot (a
+    wrapped ball and its alias), and does nothing else."""
     strict = match_tracks_to_lines(tracks, lines, range_mm, distance_mm)
     if (strict is not None
             and all(identity is not None for _track, identity in strict)):
@@ -1411,14 +1419,19 @@ def match_tracks_multi_surface(tracks, lines, range_mm, distance_mm=None,
         round_result = _walk_one_surface(remaining, ordered, tolerance, gate,
                                          prior, tape_mm)
         if round_result is None:
-            return None
+            # This surface placed nothing. Keep what the earlier
+            # rounds placed; the rest drops (fix 2).
+            break
         matched, _residual, median, assignment = round_result
         for track_index, identity in assignment.items():
             decoded[id(remaining[track_index])] = identity
         surfaces.append(median)
         remaining = [track for track in remaining
                      if id(track) not in decoded]
-    if remaining:
+    if remaining and not decoded:
+        # No surface placed anything: the historical all-or-nothing
+        # answer, so the rank fallback and the refusal paths stay
+        # exactly what they were.
         return None
     return [(track, decoded.get(id(track)))
             for track in tracks if _track_representative(track) is not None]
@@ -1884,6 +1897,15 @@ def _reconstruct_single_camera(summary, calibration, distance_mm=None,
     matched_by_position = (assignment is not None
                            and all(identity is not None
                                    for _track, identity in assignment))
+    # Fix 2 (operator decision 2026-12-06): a scene that placed some
+    # tracks and could not place the others keeps what placed and
+    # reports what dropped, instead of refusing the whole scene. The
+    # all-or-nothing policy is what the strafe refusal was: one
+    # fragment no surface could place threw away every placed track
+    # with it. A scene that placed nothing keeps its historical
+    # refusal paths unchanged.
+    partial = bool(assignment) and not matched_by_position and any(
+        identity is not None for _track, identity in assignment)
     traced_ranks = sorted(set('line-%s' % track.get('id') for track in tracks))
     rank_used = False
     if not matched_by_position:
@@ -1891,21 +1913,22 @@ def _reconstruct_single_camera(summary, calibration, distance_mm=None,
             assignment = [(track, 'line-%s' % track.get('id'))
                           for track in tracks]
             rank_used = True
-        else:
+        elif not partial:
             assignment = [(track, None) for track in tracks]
     unfitted = sorted(set(traced_ranks) - set(lines))
-    if unfitted and not matched_by_position:
-        problems.append('this scene traced %s, which the calibration has no fit '
-                        'for (it was fitted on %s)'
-                        % (', '.join(unfitted), ', '.join(sorted(lines))))
-    elif tracks and not matched_by_position and not rank_used:
-        problems.append('this scene traced %d laser line%s, but position matching '
-                        'could not place every one of them on the calibration '
-                        '(%d fitted), and its ranks (%s) are not the '
-                        'calibration%s, so no line can be trusted'
-                        % (len(tracks), '' if len(tracks) == 1 else 's',
-                           len(lines), ', '.join(traced_ranks),
-                           '' if len(lines) == 1 else "'s"))
+    if not matched_by_position and not rank_used and not partial:
+        if unfitted:
+            problems.append('this scene traced %s, which the calibration has no '
+                            'fit for (it was fitted on %s)'
+                            % (', '.join(unfitted), ', '.join(sorted(lines))))
+        elif tracks:
+            problems.append('this scene traced %d laser line%s, but position '
+                            'matching could not place every one of them on the '
+                            'calibration (%d fitted), and its ranks (%s) are '
+                            'not the calibration%s, so no line can be trusted'
+                            % (len(tracks), '' if len(tracks) == 1 else 's',
+                               len(lines), ', '.join(traced_ranks),
+                               '' if len(lines) == 1 else "'s"))
     intrinsics = calibration.get('intrinsics')
     size = frame_size(summary)
     if intrinsics and size:
@@ -1916,6 +1939,11 @@ def _reconstruct_single_camera(summary, calibration, distance_mm=None,
     source = str(summary.get('recording') or summary.get('source') or '?')
     points, rejected, depth_estimates = [], [], []
     for track, identity in assignment:
+        if identity is None:
+            # A dropped track (fix 2): counted in the matching's
+            # 'dropped', not as a rejected position - it never had a
+            # depth to invert.
+            continue
         fit = lines.get(identity)
         for along, across in track.get('rows') or []:
             if not _finite(float(along), float(across)):
@@ -1956,8 +1984,13 @@ def _reconstruct_single_camera(summary, calibration, distance_mm=None,
             points.append(point)
     counts = count_rejections(rejected)
     matched = sum(1 for _track, identity in assignment if identity is not None)
+    dropped_tracks = [track for track, identity in assignment
+                      if identity is None]
+    dropped_ids = sorted(set('line-%s' % track.get('id')
+                             for track in dropped_tracks))
     matching = {'traced': len(tracks), 'fitted': len(lines), 'matched': matched,
-                'by_position': matched_by_position}
+                'by_position': matched_by_position,
+                'dropped': len(dropped_tracks), 'dropped_ids': dropped_ids}
     if not points and rejected:
         reasons = ', '.join('%d %s' % (n, reason)
                             for reason, n in sorted(counts.items()))
@@ -1977,33 +2010,48 @@ def _reconstruct_single_camera(summary, calibration, distance_mm=None,
                       'calibration was fitted for%s'
                       % (matched, len(tracks), int(limits[0]), int(limits[1]),
                          estimate))
+        elif rank_used:
+            # Rank first: when the ranks name the fitted lines, the rank
+            # assignment replaced the partial matcher's, so the drop
+            # report does not belong in this message.
+            detail = ('this scene traced the same ranks as the calibration '
+                      '(%d lines), so the ranks name the fitted lines; every '
+                      'position inverted outside the supported range, and '
+                      'the target is outside the %d-%d mm the calibration '
+                      'was fitted for%s'
+                      % (len(tracks), int(limits[0]), int(limits[1]),
+                         estimate))
+        elif partial:
+            detail = ('this scene traced %d tracks, position matching kept %d '
+                      'of them and every kept position inverted outside the '
+                      'supported range; %s dropped for want of a place (%s)%s'
+                      % (len(tracks), matched, len(dropped_tracks),
+                         ', '.join(dropped_ids) or 'none', estimate))
         else:
-            if rank_used:
-                detail = ('this scene traced the same ranks as the calibration '
-                          '(%d lines), so the ranks name the fitted lines; every '
-                          'position inverted outside the supported range, and '
-                          'the target is outside the %d-%d mm the calibration '
-                          'was fitted for%s'
-                          % (len(tracks), int(limits[0]), int(limits[1]),
-                             estimate))
-            else:
-                detail = ('this scene traced %d laser line%s and the calibration '
-                          'was fitted on %d; a line may have dropped out and '
-                          'shifted the ranks, or the target is outside the range '
-                          'the calibration was fitted for'
-                          % (len(tracks), '' if len(tracks) == 1 else 's',
-                             len(lines)))
+            detail = ('this scene traced %d laser line%s and the calibration '
+                      'was fitted on %d; a line may have dropped out and '
+                      'shifted the ranks, or the target is outside the range '
+                      'the calibration was fitted for'
+                      % (len(tracks), '' if len(tracks) == 1 else 's',
+                         len(lines)))
         problems.append('no traced position came back inside the calibration\'s '
                         'supported range (%s); %s' % (reasons, detail))
     elif not points:
-        # Nothing was traced at all — no position to put through any line's fit.
-        # This is the one empty result the range message above cannot explain, so
-        # say what it is: the live view must not fall back to "no reason given"
-        # when there is a reason anyone could act on.
-        problems.append('no laser line was traced in this scene, so there was '
-                        'nothing to put through the calibration — is the '
-                        'projector on, aimed at the target, and bright enough '
-                        'at this exposure?')
+        if partial and not rank_used:
+            problems.append('this scene traced %d tracks and position matching '
+                            'kept %d of them, but no kept position came back '
+                            'as a point; %s dropped for want of a place (%s)'
+                            % (len(tracks), matched, len(dropped_tracks),
+                               ', '.join(dropped_ids) or 'none'))
+        else:
+            # Nothing was traced at all — no position to put through any line's fit.
+            # This is the one empty result the range message above cannot explain, so
+            # say what it is: the live view must not fall back to "no reason given"
+            # when there is a reason anyone could act on.
+            problems.append('no laser line was traced in this scene, so there was '
+                            'nothing to put through the calibration — is the '
+                            'projector on, aimed at the target, and bright enough '
+                            'at this exposure?')
     return {'status': 'reconstructed' if points else 'no-points',
             'points': points, 'rejected': rejected,
             'counts': counts, 'problems': problems, 'matching': matching,

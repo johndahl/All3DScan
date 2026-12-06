@@ -191,6 +191,23 @@ class LiveReconstructionTests(CaptureFixture):
         self.assertIn("Matched %d of %d lines by position"
                       % (matching["matched"], matching["fitted"]), out["warning"])
 
+    def test_the_warning_reports_dropped_tracks(self):
+        # Fix 2 (operator decision 2026-12-06): a partial cloud says how
+        # many tracked lines position matching could not place and which,
+        # instead of the whole scene being refused. The warning is what the
+        # operator reads over the cloud, so the drop report belongs in it.
+        warning = pp._warning(None, [], True, {
+            "traced": 7, "fitted": 6, "matched": 5,
+            "by_position": False, "dropped": 2,
+            "dropped_ids": ["line-5", "line-6"]})
+        self.assertIn("Dropped 2 tracked lines", warning)
+        self.assertIn("line-5, line-6", warning)
+        # A scene that dropped nothing carries no drop report.
+        quiet = pp._warning(None, [], True, {
+            "traced": 6, "fitted": 6, "matched": 6,
+            "by_position": True, "dropped": 0, "dropped_ids": []})
+        self.assertNotIn("Dropped", quiet)
+
     def test_a_device_read_back_reaches_the_calibration_signature(self):
         # The GUI builds the live illumination dict from what the device reports
         # back — a list of (property, value) pairs — not from what it asked for.

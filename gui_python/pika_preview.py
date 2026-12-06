@@ -145,6 +145,16 @@ def _warning(calibration: dict | None, problems: list[str], have_cloud: bool,
             warning += f" Matched {matched} of {fitted} lines by position."
         else:
             warning += f" Matched {traced} of {fitted} lines by rank."
+        # Fix 2: tracks position matching could not place are kept out
+        # of the cloud but reported, so a partial cloud says what it lost
+        # instead of the whole scene being refused.
+        dropped = matching.get("dropped")
+        if dropped:
+            dropped_ids = ", ".join(matching.get("dropped_ids") or [])
+            warning += (f" Dropped {dropped} tracked line"
+                        f"{'' if dropped == 1 else 's'}"
+                        f" ({dropped_ids or 'unknown'}): position matching"
+                        " could not place them on the calibration.")
     if calibration:
         status = calibration.get("status") or "unknown"
         if status != "validated":

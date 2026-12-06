@@ -145,6 +145,24 @@ class DebugLogReplayTests(unittest.TestCase):
         self.assertEqual(record["matched"], 7)
         self.assertNotIn("recording", record)
 
+    def test_a_partial_result_logs_what_was_dropped(self):
+        # Fix 2 (operator decision 2026-12-06): a partial cloud's log line
+        # says how many tracked lines position matching could not place and
+        # which, instead of the whole scene being refused. The drop report is
+        # what tells an operator reviewing the log what the cloud lost.
+        import json
+        log = pika_debug_log.LiveDebugLog(root=self.root)
+        preview = clean_preview()
+        preview["result"]["matching"].update(
+            {"matched": 5, "by_position": False, "dropped": 2,
+             "dropped_ids": ["line-5", "line-6"]})
+        log.log_result(self.periods, "some/cal.json", preview, 0.2)
+        record = json.loads((log.session_dir / "log.jsonl").read_text())
+        self.assertEqual(record["event"], "result")
+        self.assertEqual(record["matched"], 5)
+        self.assertEqual(record["dropped"], 2)
+        self.assertEqual(record["dropped_ids"], ["line-5", "line-6"])
+
     def test_recordings_are_capped_and_the_lines_are_not(self):
         log = pika_debug_log.LiveDebugLog(root=self.root, max_recordings=2)
         for _ in range(3):

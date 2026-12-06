@@ -6956,17 +6956,24 @@ class PikaDepthTests(unittest.TestCase):
         for point in result["points"]:
             self.assertAlmostEqual(point["depth_mm"], 250.0, places=3)
 
-    def test_a_scene_that_traced_an_unfitted_line_is_refused(self):
-        # A traced line the calibration never fitted has no depth to give, so
-        # the scene is not comparable to the calibration and is refused rather
-        # than reconstructed with a line that cannot be placed.
+    def test_a_scene_that_traced_an_unfitted_line_drops_it_and_reconstructs(self):
+        # Fix 2 (operator decision 2026-12-06): a traced line the calibration
+        # never fitted has no depth to give, but it no longer throws the whole
+        # scene away. The lines that do fit are reconstructed; the unfitted one
+        # is dropped and reported, so a strafing scanner's extra fragment stops
+        # killing the cloud. Only a scene that placed nothing is refused.
         calibration = self.depth.build_calibration(self.sweep(lines=(0, 1)))
         result = self.depth.reconstruct(
             self.capture("flat-250mm", 250.0, lines=(0, 1, 2)),
             calibration, distance_mm=250.0)
-        self.assertEqual(result["status"], "refused")
-        self.assertTrue(any("no fit for" in problem
-                            for problem in result["problems"]))
+        self.assertEqual(result["status"], "reconstructed")
+        self.assertEqual(set(point["identity"] for point in result["points"]),
+                         {"line-0", "line-1"})
+        matching = result["matching"]
+        self.assertEqual(matching["dropped"], 1)
+        self.assertEqual(matching["dropped_ids"], ["line-2"])
+        self.assertFalse(any("no fit for" in problem
+                             for problem in result["problems"]))
 
     def test_a_scene_whose_ranks_are_shifted_by_a_dropped_line_is_matched_by_position(self):
         # The hazard the rank rule used to fall into: a line drops out and every

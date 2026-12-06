@@ -192,6 +192,11 @@ class LiveDebugLog:
             "fitted": matching.get("fitted"),
             "matched": matching.get("matched"),
             "by_position": matching.get("by_position"),
+            # Fix 2's drop report: what position matching could not place
+            # is counted here, so a partial cloud's log line says what it
+            # lost instead of the scene being refused whole.
+            "dropped": matching.get("dropped"),
+            "dropped_ids": matching.get("dropped_ids"),
             "rejected_counts": result.get("counts") or {},
             "warning": preview.get("warning"),
             "problems": problems,
