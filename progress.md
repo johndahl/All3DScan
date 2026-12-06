@@ -7164,3 +7164,48 @@ untouched. This is an observability change only: no selection behaviour moved.
   behaviour change before the evidence would be the inference-first mistake.
 - Everything the twentieth section left open, including the hardware re-run
   this field is meant to serve.
+
+## 2026-12-06 (latest, twenty-second) — the first log with the camera field: the rich-cloud selector never flipped, and the jitter is discrete multi-state, not camera motion (twenty-second)
+
+The twenty-first section's field earned its keep on the operator's next live
+run. `debug_logs/live-2026-12-06-225141`: 48 result events over 14 s, the
+tripod/bucket scene, all status preview, 1798-2095 points.
+
+### Observed
+
+- **The engine's camera selector chose IR_L in all 48 jobs. Zero flips.** The
+  rich-cloud selector (`reconstruct_scene`'s best-by-points over the
+  calibration's camera halves) is exonerated as the cause of the lateral
+  flicker on this scene: it never moved between viewpoints. (This run is the
+  first evidence; "exonerated always" would be over-reading one scene.)
+- **The jitter persists and it is discrete.** Per-line depths sit in small
+  quantised state sets, not a noise band: line-1 in {219, 260} mm (~41 mm
+  apart, 19/48 frames low); line-3 in {221, 252, 269, 289}; line-4 in
+  {231, 236, 239, 259, 277, 297}; line-5 in {286..296} vs ~281; lines 0/2/6
+  mostly stable. In several frames (22:51:42, 22:51:49-52) three or four
+  lines change state together.
+- **No clean correlation with the matching mode or the drop.** by_position
+  ran False in 27 jobs and True in 21; the dropped eighth line alternated
+  line-20 (23), line-19 (4), none (21); neither predicts which frames hold
+  the low states. Traced counts wander 19-21 fragments for 7 fitted lines.
+
+### Derived
+
+The discrete multi-state pattern with several lines moving together, on a
+static tripod scene, is not what a camera flip or a global rank permutation
+looks like (a rank shift moves every identity at once; here most lines hold
+while individual lines hop). It reads as **per-line fragment/surface
+switching**: a fan line crossing the bucket meets the front wall, the rim and
+the interior, and the traced fragment - hence the mean depth - lands on a
+different surface from frame to frame. ~41 mm is a plausible wall-to-wall
+span. Untested; the flat-card comparison (states vanish -> surfaces; states
+persist -> tracer/rank) is the next discriminator, and the bucket may simply
+be the wrong first scene for a jitter verdict.
+
+### Unresolved, said out loud
+
+- Attribution of the flicker: camera flip **ruled out for this run**
+  (observed); surface hopping vs. rank/tracer behaviour **open**.
+- The selector remains bit-blind in code; it is now observed not to flip on
+  this scene, but the bit-aware-selection fix was deliberately not made.
+- Everything the twentieth and twenty-first sections left open.
