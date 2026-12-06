@@ -4170,6 +4170,31 @@ class PikaSceneTests(unittest.TestCase):
         self.assertEqual(tracks[0]["ambiguous"], 0)
         self.assertEqual(tracks[0]["weak"], 0)
 
+    def test_a_faint_track_is_dropped_and_the_ids_close_up(self):
+        # The frame-edge artifact case, the Python half of the pin the Rust
+        # engine carries: a smudge whose peak is a small fraction of the
+        # brightest line's is not a line on the pattern's grid. It is dropped,
+        # and the kept tracks re-rank contiguously so they still line up with
+        # the calibration's line-0..line-n. The smudge here peaks at 5.0
+        # against 60.0 lines - 0.08x, under the 0.15x floor - but above
+        # min_signal, so it is traced and then dropped rather than never found.
+        import numpy
+        rows, columns = 120, 90
+        frame = numpy.zeros((rows, columns))
+        for column, strength in [(12, 60.0), (32, 60.0), (52, 60.0)]:
+            frame[:, column] = strength
+            frame[:, column - 1] = strength * 0.75
+            frame[:, column + 1] = strength * 0.75
+        frame[:, 72] = 5.0
+        frame[:, 71] = 5.0 * 0.75
+        frame[:, 73] = 5.0 * 0.75
+        tracks, axis = self.scene.trace_lines(frame, min_signal=1.0, axis="vertical")
+        self.assertEqual(axis, "vertical")
+        self.assertEqual(len(tracks), 3, "%d tracks" % len(tracks))
+        for track, expected, number in zip(tracks, [12.0, 32.0, 52.0], range(3)):
+            self.assertEqual(track["id"], number)
+            self.assertAlmostEqual(track["mid"], expected, delta=0.5)
+
     def test_a_row_whose_line_was_saturated_is_not_read_as_a_position(self):
         # A saturated pixel is not merely flat-topped: it is flat-topped on one
         # side, so the centroid of the profile is built on a shoulder that was

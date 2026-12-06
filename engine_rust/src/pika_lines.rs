@@ -60,6 +60,13 @@ pub const TRACE_SEARCH: isize = 6;
 /// A second window peak this close in height to the first is a tie,
 /// not a reading.
 pub const TRACE_AMBIGUOUS_RATIO: f64 = 0.6;
+/// A track this faint relative to the frame's brightest track is a
+/// smudge, not a line. Measured on the bench: frame-edge artifacts peak
+/// at 0.04-0.07x of the brightest line and genuine fan lines at >= 0.38x,
+/// so 0.15 drops the artifacts with a wide margin either side. Mirrors
+/// tools/pika_scene.py's TRACE_FAINT_FRACTION; the drop happens before
+/// ids are handed out so the kept tracks stay contiguous.
+pub const TRACE_FAINT_FRACTION: f64 = 0.15;
 /// The axis decision's contrast margin (see `pika_tracer::line_axis`).
 pub const AXIS_CONTRAST_MARGIN: f64 = 1.5;
 
@@ -891,6 +898,15 @@ fn finish_tracks(
             id: 0,
         });
     }
+    // Drop the faint smudges before ids are assigned, so the kept tracks
+    // stay contiguous and line up with the calibration's line-0..line-n.
+    if !kept.is_empty() {
+        let strongest = kept.iter().map(|track| track.peak).fold(0.0, f64::max);
+        if strongest > 0.0 {
+            let floor = TRACE_FAINT_FRACTION * strongest;
+            kept.retain(|track| track.peak >= floor);
+        }
+    }
     kept.sort_by(|a, b| a.mid.total_cmp(&b.mid));
     for (number, track) in kept.iter_mut().enumerate() {
         track.id = number;
@@ -934,6 +950,28 @@ mod tests {
             assert_eq!(tracks[index].id, index);
             assert!((tracks[index].mid - expected).abs() < 0.5, "track {} mid {}", index, tracks[index].mid);
             assert!(tracks[index].span > 0.9, "track {} span {}", index, tracks[index].span);
+        }
+    }
+
+    #[test]
+    fn a_faint_track_is_dropped_and_the_ids_close_up() {
+        // The frame-edge artifact case: a smudge a fraction of the
+        // brightest line's height is not a line on the grid. It is
+        // dropped, and the kept tracks re-rank contiguously so they
+        // still line up with the calibration's line-0..line-n. The
+        // smudge here peaks at 5.0 against 60.0 lines - 0.08x, under the
+        // 0.15x floor - but well above min_signal, so it is traced and
+        // then dropped rather than never found.
+        let mut image = synthetic(120, 80);
+        for column in [12isize, 32, 52] {
+            draw_vertical_line(&mut image, column, 60.0);
+        }
+        draw_vertical_line(&mut image, 72, 5.0);
+        let (tracks, _axis) = trace_lines(&image, 1.0, None, 32.0, 0.5, Some("vertical"), 4, None, SATURATED_AT);
+        assert_eq!(tracks.len(), 3, "{} tracks", tracks.len());
+        for (index, &expected) in [12.0, 32.0, 52.0].iter().enumerate() {
+            assert_eq!(tracks[index].id, index);
+            assert!((tracks[index].mid - expected).abs() < 0.5, "track {} mid {}", index, tracks[index].mid);
         }
     }
 

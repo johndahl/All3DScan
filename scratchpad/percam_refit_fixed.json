@@ -1,0 +1,1994 @@
+{
+  "accept_fraction": 0.9,
+  "axis": "vertical",
+  "camera_notes": [
+    {
+      "cameras": {
+        "IR_L": {
+          "bit": 0,
+          "observations": 16
+        },
+        "IR_R": {
+          "bit": 1,
+          "observations": 16
+        }
+      },
+      "capture": "captures/bench10-walk/flat-150mm",
+      "observations": 16
+    },
+    {
+      "cameras": {
+        "IR_L": {
+          "bit": 0,
+          "observations": 15
+        },
+        "IR_R": {
+          "bit": 1,
+          "observations": 15
+        }
+      },
+      "capture": "captures/bench10-walk/flat-150mm-r2",
+      "observations": 15
+    },
+    {
+      "cameras": {
+        "IR_L": {
+          "bit": 0,
+          "observations": 15
+        },
+        "IR_R": {
+          "bit": 1,
+          "observations": 15
+        }
+      },
+      "capture": "captures/bench10-walk/flat-200mm",
+      "observations": 15
+    },
+    {
+      "cameras": {
+        "IR_L": {
+          "bit": 0,
+          "observations": 15
+        },
+        "IR_R": {
+          "bit": 1,
+          "observations": 15
+        }
+      },
+      "capture": "captures/bench10-walk/flat-200mm-r2",
+      "observations": 15
+    },
+    {
+      "cameras": {
+        "IR_L": {
+          "bit": 0,
+          "observations": 15
+        },
+        "IR_R": {
+          "bit": 1,
+          "observations": 15
+        }
+      },
+      "capture": "captures/bench10-walk/flat-250mm",
+      "observations": 15
+    },
+    {
+      "cameras": {
+        "IR_L": {
+          "bit": 0,
+          "observations": 15
+        },
+        "IR_R": {
+          "bit": 1,
+          "observations": 15
+        }
+      },
+      "capture": "captures/bench10-walk/flat-250mm-r2",
+      "observations": 15
+    },
+    {
+      "cameras": {
+        "IR_L": {
+          "bit": 0,
+          "observations": 15
+        },
+        "IR_R": {
+          "bit": 1,
+          "observations": 15
+        }
+      },
+      "capture": "captures/bench10-walk/flat-300mm",
+      "observations": 15
+    },
+    {
+      "cameras": {
+        "IR_L": {
+          "bit": 0,
+          "observations": 15
+        },
+        "IR_R": {
+          "bit": 1,
+          "observations": 15
+        }
+      },
+      "capture": "captures/bench10-walk/flat-300mm-r2",
+      "observations": 15
+    },
+    {
+      "cameras": {
+        "IR_L": {
+          "bit": 0,
+          "observations": 15
+        },
+        "IR_R": {
+          "bit": 1,
+          "observations": 15
+        }
+      },
+      "capture": "captures/bench10-walk/flat-350mm",
+      "observations": 15
+    },
+    {
+      "cameras": {
+        "IR_L": {
+          "bit": 0,
+          "observations": 15
+        },
+        "IR_R": {
+          "bit": 1,
+          "observations": 15
+        }
+      },
+      "capture": "captures/bench10-walk/flat-350mm-r2",
+      "observations": 15
+    }
+  ],
+  "cameras": [
+    {
+      "distances": [
+        150.0,
+        200.0,
+        300.0,
+        350.0
+      ],
+      "fan": {
+        "apex_axis": [
+          -0.001468994875775176,
+          0.9999986300715895,
+          -0.0007628296004086772
+        ],
+        "apex_is_a_line": false,
+        "apex_mm": [
+          34.60881527786774,
+          38.24982357221405,
+          6.2759679655450835
+        ],
+        "apex_uncertainty_mm": [
+          0.01908278838902549,
+          5.460831454582796,
+          0.12134935702399588
+        ],
+        "dihedral_deg": [
+          {
+            "deg": 3.443824285283084,
+            "pair": "line-0^line-1"
+          },
+          {
+            "deg": 3.5307837476254686,
+            "pair": "line-1^line-2"
+          },
+          {
+            "deg": 3.355403961793875,
+            "pair": "line-2^line-3"
+          },
+          {
+            "deg": 3.3949251422465903,
+            "pair": "line-3^line-4"
+          },
+          {
+            "deg": 3.4185492233757326,
+            "pair": "line-4^line-5"
+          },
+          {
+            "deg": 3.464357552591431,
+            "pair": "line-5^line-6"
+          }
+        ],
+        "does_not_test": "the lateral scale: planes that meet can still be the wrong size, so this says the fit describes one rigid fan and says nothing about how large it is",
+        "non_concurrency_max_mm": 0.035790504306099535,
+        "non_concurrency_rms_mm": 0.03822805760512752,
+        "normal_degeneracy": 0.0026647780610901217,
+        "normals_share_a_direction": false,
+        "offset_spread_mm": 1.4437656365070595,
+        "per_plane_mm": {
+          "line-0": -0.02851488409447711,
+          "line-1": 0.03304264247118027,
+          "line-2": 0.026133599999283774,
+          "line-3": -0.002362957508701413,
+          "line-4": -0.027377085277350943,
+          "line-5": -0.035790504306099535,
+          "line-6": 0.03495152504205379
+        },
+        "planes": 7,
+        "rank": 3
+      },
+      "fitted_range_mm": [
+        150.0,
+        350.0
+      ],
+      "holdout": {
+        "accept_fraction": 0.9,
+        "captures": [
+          {
+            "capture": "captures/bench10-walk/flat-250mm",
+            "distance_mm": 250.0,
+            "error_rms_mm": 3.270787565163198,
+            "lines": [
+              {
+                "identity": "line-0",
+                "max_abs_error_mm": 3.082525069500889,
+                "max_depth_mm": 248.92321777348695,
+                "mean_depth_mm": 247.48233472038228,
+                "mean_error_mm": -2.5176652796177112,
+                "median_depth_mm": 247.31709490128847,
+                "median_error_mm": -2.6829050987115295,
+                "min_depth_mm": 246.9174749304991,
+                "points": 183,
+                "stdev_depth_mm": 0.4648474255192626
+              },
+              {
+                "identity": "line-1",
+                "max_abs_error_mm": 3.5565307081713797,
+                "max_depth_mm": 247.8298576229029,
+                "mean_depth_mm": 247.43279499544138,
+                "mean_error_mm": -2.5672050045586188,
+                "median_depth_mm": 247.43171718576957,
+                "median_error_mm": -2.568282814230429,
+                "min_depth_mm": 246.44346929182862,
+                "points": 184,
+                "stdev_depth_mm": 0.21149632070940583
+              },
+              {
+                "identity": "line-2",
+                "max_abs_error_mm": 3.1177816797431888,
+                "max_depth_mm": 251.21262515852933,
+                "mean_depth_mm": 248.07803279970287,
+                "mean_error_mm": -1.9219672002971342,
+                "median_depth_mm": 247.62308948347479,
+                "median_error_mm": -2.3769105165252142,
+                "min_depth_mm": 246.8822183202568,
+                "points": 183,
+                "stdev_depth_mm": 1.0934234082027998
+              },
+              {
+                "identity": "line-3",
+                "max_abs_error_mm": 23.517707788628883,
+                "max_depth_mm": 249.0852984075871,
+                "mean_depth_mm": 247.63339381087127,
+                "mean_error_mm": -2.366606189128745,
+                "median_depth_mm": 247.88988248772412,
+                "median_error_mm": -2.1101175122758775,
+                "min_depth_mm": 226.48229221137112,
+                "points": 184,
+                "stdev_depth_mm": 2.2649862253556052
+              },
+              {
+                "identity": "line-4",
+                "max_abs_error_mm": 2.9190809738909707,
+                "max_depth_mm": 249.42022059428646,
+                "mean_depth_mm": 248.12239574140733,
+                "mean_error_mm": -1.8776042585926687,
+                "median_depth_mm": 248.0026961017565,
+                "median_error_mm": -1.9973038982435156,
+                "min_depth_mm": 247.08091902610903,
+                "points": 178,
+                "stdev_depth_mm": 0.44209667946359027
+              },
+              {
+                "identity": "line-5",
+                "max_abs_error_mm": 2.799675466158675,
+                "max_depth_mm": 249.64106601945176,
+                "mean_depth_mm": 248.14875060322981,
+                "mean_error_mm": -1.8512493967701906,
+                "median_depth_mm": 248.12312477047138,
+                "median_error_mm": -1.876875229528622,
+                "min_depth_mm": 247.20032453384133,
+                "points": 181,
+                "stdev_depth_mm": 0.43465884535650984
+              },
+              {
+                "identity": "line-6",
+                "max_abs_error_mm": 63.348663417224515,
+                "max_depth_mm": 289.3641391512373,
+                "mean_depth_mm": 247.87499387779724,
+                "mean_error_mm": -2.12500612220276,
+                "median_depth_mm": 247.92249650962398,
+                "median_error_mm": -2.0775034903760172,
+                "min_depth_mm": 186.65133658277549,
+                "points": 187,
+                "stdev_depth_mm": 5.796524358319085
+              }
+            ],
+            "plane_fit": {
+              "max_mm": 61.723575771084526,
+              "normal": [
+                0.0068029559316256545,
+                0.004189803890609057,
+                -0.999968082157601
+              ],
+              "offset_mm": -247.788584547369,
+              "points": 1280,
+              "rms_mm": 2.427944831931441,
+              "tilt_from_viewing_deg": 0.4577786650843572,
+              "z_range_mm": 102.7128025684618
+            },
+            "plane_fit_within_row_support": {
+              "max_mm": 1.6423772191649482,
+              "normal": [
+                0.007663791505824141,
+                0.0038077751875234983,
+                -0.9999633829035325
+              ],
+              "offset_mm": -247.72878673385932,
+              "points": 1140,
+              "rms_mm": 0.3676209390682657,
+              "tilt_from_viewing_deg": 0.49032146682343963,
+              "z_range_mm": 3.0421735604259084
+            },
+            "points": 1280,
+            "problems": [],
+            "rejected": {},
+            "status": "reconstructed",
+            "within_tolerance": null
+          },
+          {
+            "capture": "captures/bench10-walk/flat-250mm-r2",
+            "distance_mm": 250.0,
+            "error_rms_mm": 8.328833681161598,
+            "lines": [
+              {
+                "identity": "line-0",
+                "max_abs_error_mm": 3.5199128154895902,
+                "max_depth_mm": 248.93015117896974,
+                "mean_depth_mm": 247.19558571309867,
+                "mean_error_mm": -2.8044142869013324,
+                "median_depth_mm": 247.0598848671474,
+                "median_error_mm": -2.940115132852611,
+                "min_depth_mm": 246.4800871845104,
+                "points": 184,
+                "stdev_depth_mm": 0.49734806760709305
+              },
+              {
+                "identity": "line-1",
+                "max_abs_error_mm": 7.978608441658963,
+                "max_depth_mm": 247.5805207449622,
+                "mean_depth_mm": 247.0762120471679,
+                "mean_error_mm": -2.923787952832109,
+                "median_depth_mm": 247.1286474909513,
+                "median_error_mm": -2.8713525090487053,
+                "min_depth_mm": 242.02139155834104,
+                "points": 184,
+                "stdev_depth_mm": 0.4568047326183453
+              },
+              {
+                "identity": "line-2",
+                "max_abs_error_mm": 65.7456686600446,
+                "max_depth_mm": 250.96221605717878,
+                "mean_depth_mm": 245.5349220417027,
+                "mean_error_mm": -4.465077958297299,
+                "median_depth_mm": 247.2217298461776,
+                "median_error_mm": -2.7782701538224046,
+                "min_depth_mm": 184.2543313399554,
+                "points": 196,
+                "stdev_depth_mm": 8.922771449472531
+              },
+              {
+                "identity": "line-3",
+                "max_abs_error_mm": 94.78962371787682,
+                "max_depth_mm": 248.8511541168205,
+                "mean_depth_mm": 246.4953537456585,
+                "mean_error_mm": -3.504646254341502,
+                "median_depth_mm": 247.52896843418665,
+                "median_error_mm": -2.4710315658133624,
+                "min_depth_mm": 155.21037628212318,
+                "points": 188,
+                "stdev_depth_mm": 7.5963548483548715
+              },
+              {
+                "identity": "line-4",
+                "max_abs_error_mm": 125.48886799559915,
+                "max_depth_mm": 375.48886799559915,
+                "mean_depth_mm": 249.88448317276584,
+                "mean_error_mm": -0.11551682723415693,
+                "median_depth_mm": 247.71092538808182,
+                "median_error_mm": -2.2890746119181813,
+                "min_depth_mm": 247.15340530000037,
+                "points": 179,
+                "stdev_depth_mm": 15.800944422356626
+              },
+              {
+                "identity": "line-5",
+                "max_abs_error_mm": 44.22189441470658,
+                "max_depth_mm": 294.2218944147066,
+                "mean_depth_mm": 248.06787777021566,
+                "mean_error_mm": -1.9321222297843483,
+                "median_depth_mm": 247.79748429656547,
+                "median_error_mm": -2.2025157034345284,
+                "min_depth_mm": 246.89202731905036,
+                "points": 181,
+                "stdev_depth_mm": 3.4777006765247522
+              },
+              {
+                "identity": "line-6",
+                "max_abs_error_mm": 61.27605611452191,
+                "max_depth_mm": 311.2760561145219,
+                "mean_depth_mm": 248.41210384691487,
+                "mean_error_mm": -1.5878961530851208,
+                "median_depth_mm": 247.66014209844175,
+                "median_error_mm": -2.339857901558247,
+                "min_depth_mm": 246.33720599280824,
+                "points": 185,
+                "stdev_depth_mm": 5.977009882596662
+              }
+            ],
+            "plane_fit": {
+              "max_mm": 126.19882619226905,
+              "normal": [
+                0.023112265934025437,
+                0.014261771190523272,
+                -0.9996311444957605
+              ],
+              "offset_mm": -247.2984550178474,
+              "points": 1297,
+              "rms_mm": 7.899256279096855,
+              "tilt_from_viewing_deg": 1.5562491053228877,
+              "z_range_mm": 220.27849171347597
+            },
+            "plane_fit_within_row_support": {
+              "max_mm": 1.7758762310312721,
+              "normal": [
+                0.007347375614454535,
+                0.005625035124342133,
+                -0.9999571866092213
+              ],
+              "offset_mm": -247.45427843495816,
+              "points": 1138,
+              "rms_mm": 0.363998826991999,
+              "tilt_from_viewing_deg": 0.5301868991502406,
+              "z_range_mm": 3.3076756438534574
+            },
+            "points": 1297,
+            "problems": [],
+            "rejected": {
+              "out-of-range": 1
+            },
+            "status": "reconstructed",
+            "within_tolerance": null
+          }
+        ],
+        "status": "scored",
+        "tolerance_mm": null
+      },
+      "intrinsics": {
+        "caveat": "pinhole part of the store calibration; the line shape term absorbs the lens distortion along the line",
+        "cx": 644.6588745117188,
+        "cy": 484.3614501953125,
+        "fx": 1498.555419921875,
+        "fy": 1498.5506591796875,
+        "height": 960.0,
+        "source": "param store (/home/john/creality_scanner_native/tools/../resources/pika_stereo_store.json)",
+        "width": 1280.0
+      },
+      "lateral": {
+        "axis": "x_mm",
+        "distance_mm": 250.0,
+        "lines": [
+          {
+            "identity": "line-0",
+            "x_mm": -29.351453523985462
+          },
+          {
+            "identity": "line-1",
+            "x_mm": -13.906044195315722
+          },
+          {
+            "identity": "line-2",
+            "x_mm": 1.025720479128188
+          },
+          {
+            "identity": "line-3",
+            "x_mm": 15.64459802261689
+          },
+          {
+            "identity": "line-4",
+            "x_mm": 30.140817214751724
+          },
+          {
+            "identity": "line-5",
+            "x_mm": 44.70805383790006
+          },
+          {
+            "identity": "line-6",
+            "x_mm": 59.514756114758896
+          }
+        ],
+        "spacing_mm": [
+          {
+            "mm": 15.44540932866974,
+            "pair": "line-0^line-1"
+          },
+          {
+            "mm": 14.93176467444391,
+            "pair": "line-1^line-2"
+          },
+          {
+            "mm": 14.618877543488702,
+            "pair": "line-2^line-3"
+          },
+          {
+            "mm": 14.496219192134834,
+            "pair": "line-3^line-4"
+          },
+          {
+            "mm": 14.567236623148336,
+            "pair": "line-4^line-5"
+          },
+          {
+            "mm": 14.806702276858836,
+            "pair": "line-5^line-6"
+          }
+        ],
+        "span_mm": 88.86620963874435,
+        "span_pair": "line-0^line-6"
+      },
+      "lines": [
+        {
+          "along_centre": 391.48387096774195,
+          "along_max": 956.0,
+          "along_min": 0.0,
+          "along_scale": 564.516129032258,
+          "along_support": [
+            0.0,
+            644.0
+          ],
+          "captures": 8,
+          "coefficients": [
+            250.2659702632077,
+            54550.47869937777,
+            4.952694664863436,
+            -22.030213507905874,
+            6.523100429501372,
+            7.40506699304301,
+            -9.304796636370355
+          ],
+          "condition": 721.3667971911749,
+          "distances": [
+            150.0,
+            200.0,
+            300.0,
+            350.0
+          ],
+          "identity": "line-0",
+          "order": 5,
+          "plane": {
+            "across_at_principal": 250.51784067039395,
+            "axis": "vertical",
+            "exact": false,
+            "normal": [
+              0.9671048290837018,
+              0.002858989773210234,
+              0.2543620957227327
+            ],
+            "off_plane_columns": 14.68362326422843,
+            "off_plane_mm": 2.4496296681830323,
+            "offset_from_viewing_axis_mm": 36.402042910245974,
+            "offset_mm": 35.20459148701101,
+            "slope_at_principal_columns_per_unit": -0.002956245041850486,
+            "triangulation_deg": 14.735789623951865
+          },
+          "plane_offset_mm": 36.402042910245974,
+          "residual_max_columns": 3.0781994778417356,
+          "residual_rms_columns": 0.7342577516715892,
+          "samples": 1519
+        },
+        {
+          "along_centre": 394.518223989397,
+          "along_max": 956.0,
+          "along_min": 0.0,
+          "along_scale": 561.481776010603,
+          "along_support": [
+            0.0,
+            700.0
+          ],
+          "captures": 8,
+          "coefficients": [
+            345.4162432045063,
+            53981.23643285915,
+            2.4597539888631372,
+            -17.225463190541912,
+            0.8062809081869444,
+            9.023699506585185
+          ],
+          "condition": 724.1205904464994,
+          "distances": [
+            150.0,
+            200.0,
+            300.0,
+            350.0
+          ],
+          "identity": "line-1",
+          "order": 4,
+          "plane": {
+            "across_at_principal": 345.3780171860281,
+            "axis": "vertical",
+            "exact": false,
+            "normal": [
+              0.9806226916375699,
+              0.004965197218228475,
+              0.19584300718195563
+            ],
+            "off_plane_columns": 10.72703672254221,
+            "off_plane_mm": 1.789562898364721,
+            "offset_from_viewing_axis_mm": 36.02218223979556,
+            "offset_mm": 35.32416930664739,
+            "slope_at_principal_columns_per_unit": -0.005063326633672627,
+            "triangulation_deg": 11.293973926305807
+          },
+          "plane_offset_mm": 36.02218223979556,
+          "residual_max_columns": 29.016616209550648,
+          "residual_rms_columns": 2.0353302753745357,
+          "samples": 1509
+        },
+        {
+          "along_centre": 389.5347593582888,
+          "along_max": 956.0,
+          "along_min": 0.0,
+          "along_scale": 566.4652406417113,
+          "along_support": [
+            0.0,
+            636.0
+          ],
+          "captures": 8,
+          "coefficients": [
+            438.92287550748523,
+            52871.44753504303,
+            2.381141432431382
+          ],
+          "condition": 682.2411035735556,
+          "distances": [
+            150.0,
+            200.0,
+            300.0,
+            350.0
+          ],
+          "identity": "line-2",
+          "order": 1,
+          "plane": {
+            "across_at_principal": 439.32148030483626,
+            "axis": "vertical",
+            "exact": true,
+            "normal": [
+              0.9907338401413651,
+              -0.004164544850229833,
+              0.13575387495366156
+            ],
+            "off_plane_columns": 5.684341886080802e-14,
+            "off_plane_mm": 9.483035813211944e-15,
+            "offset_from_viewing_axis_mm": 35.281609763754616,
+            "offset_mm": 34.954684727613696,
+            "slope_at_principal_columns_per_unit": 0.004203508461938359,
+            "triangulation_deg": 7.802215072721648
+          },
+          "plane_offset_mm": 35.281609763754616,
+          "residual_max_columns": 144.7860306931616,
+          "residual_rms_columns": 5.437227455218415,
+          "samples": 1496
+        },
+        {
+          "along_centre": 386.99159663865544,
+          "along_max": 956.0,
+          "along_min": 0.0,
+          "along_scale": 569.0084033613446,
+          "along_support": [
+            0.0,
+            636.0
+          ],
+          "captures": 8,
+          "coefficients": [
+            527.9603930177694,
+            52676.50766980604,
+            -1.8484015810000676,
+            2.405279195632821,
+            3.0949324199448713
+          ],
+          "condition": 730.5780135143864,
+          "distances": [
+            150.0,
+            200.0,
+            300.0,
+            350.0
+          ],
+          "identity": "line-3",
+          "order": 3,
+          "plane": {
+            "across_at_principal": 527.730032469661,
+            "axis": "vertical",
+            "exact": false,
+            "normal": [
+              0.9969688003191162,
+              0.0013199085984783936,
+              0.077791188649834
+            ],
+            "off_plane_columns": 4.5065850626010615,
+            "off_plane_mm": 0.7518215547270193,
+            "offset_from_viewing_axis_mm": 35.15152457461483,
+            "offset_mm": 35.044973284541676,
+            "slope_at_principal_columns_per_unit": -0.001323925875384002,
+            "triangulation_deg": 4.461614419376555
+          },
+          "plane_offset_mm": 35.15152457461483,
+          "residual_max_columns": 30.85443793652678,
+          "residual_rms_columns": 1.4133524616600464,
+          "samples": 1428
+        },
+        {
+          "along_centre": 382.5541125541126,
+          "along_max": 956.0,
+          "along_min": 0.0,
+          "along_scale": 573.4458874458874,
+          "along_support": [
+            0.0,
+            632.0
+          ],
+          "captures": 8,
+          "coefficients": [
+            617.2684766814588,
+            52143.37250504667,
+            -4.910331224931683,
+            10.085760888702627,
+            7.637628028020025,
+            -0.2124273806300295,
+            -5.739601116038558
+          ],
+          "condition": 754.9614909942818,
+          "distances": [
+            150.0,
+            200.0,
+            300.0,
+            350.0
+          ],
+          "identity": "line-4",
+          "order": 5,
+          "plane": {
+            "across_at_principal": 616.7561244836951,
+            "axis": "vertical",
+            "exact": false,
+            "normal": [
+              0.9998260743184533,
+              0.0011162641553354035,
+              0.018616526724558793
+            ],
+            "off_plane_columns": 7.899947856289941,
+            "off_plane_mm": 1.3179272103099453,
+            "offset_from_viewing_axis_mm": 34.795758509728714,
+            "offset_mm": 34.78970663371497,
+            "slope_at_principal_columns_per_unit": -0.001116461882986384,
+            "triangulation_deg": 1.0667100324114596
+          },
+          "plane_offset_mm": 34.795758509728714,
+          "residual_max_columns": 2.929629646358535,
+          "residual_rms_columns": 1.0335815431831112,
+          "samples": 1386
+        },
+        {
+          "along_centre": 380.4314868804665,
+          "along_max": 956.0,
+          "along_min": 0.0,
+          "along_scale": 575.5685131195335,
+          "along_support": [
+            0.0,
+            632.0
+          ],
+          "captures": 8,
+          "coefficients": [
+            706.999142693447,
+            51611.17257933729,
+            -7.701345568158979,
+            16.50518585194414,
+            10.219091766749836,
+            -1.088402332890318,
+            -7.868216113515307
+          ],
+          "condition": 764.3519979461303,
+          "distances": [
+            150.0,
+            200.0,
+            300.0,
+            350.0
+          ],
+          "identity": "line-5",
+          "order": 5,
+          "plane": {
+            "across_at_principal": 706.204169766146,
+            "axis": "vertical",
+            "exact": false,
+            "normal": [
+              0.9991567190174331,
+              0.0014036056321557297,
+              -0.041035115858830656
+            ],
+            "off_plane_columns": 11.523841879691872,
+            "off_plane_mm": 1.9224917754948048,
+            "offset_from_viewing_axis_mm": 34.440616538578176,
+            "offset_mm": 34.41157342162332,
+            "slope_at_principal_columns_per_unit": -0.0014047947279457634,
+            "triangulation_deg": 2.351799290630888
+          },
+          "plane_offset_mm": 34.440616538578176,
+          "residual_max_columns": 5.18260676235559,
+          "residual_rms_columns": 1.2420855611899801,
+          "samples": 1372
+        },
+        {
+          "along_centre": 379.0300429184549,
+          "along_max": 956.0,
+          "along_min": 0.0,
+          "along_scale": 576.9699570815451,
+          "along_support": [
+            4.0,
+            692.0
+          ],
+          "captures": 8,
+          "coefficients": [
+            798.29269741756,
+            51034.50190928443,
+            -9.3155534893398,
+            19.61033260009763,
+            3.2676034748906844
+          ],
+          "condition": 741.9539900100174,
+          "distances": [
+            150.0,
+            200.0,
+            300.0,
+            350.0
+          ],
+          "identity": "line-6",
+          "order": 3,
+          "plane": {
+            "across_at_principal": 797.265508238983,
+            "axis": "vertical",
+            "exact": false,
+            "normal": [
+              0.9948497712249282,
+              0.0031532179216845232,
+              -0.10131135134053981
+            ],
+            "off_plane_columns": 16.084454605266387,
+            "off_plane_mm": 2.683326620997595,
+            "offset_from_viewing_axis_mm": 34.05579882520797,
+            "offset_mm": 33.88040367014033,
+            "slope_at_principal_columns_per_unit": -0.00316955185630983,
+            "triangulation_deg": 5.814688914044114
+          },
+          "plane_offset_mm": 34.05579882520797,
+          "residual_max_columns": 49.35799957319023,
+          "residual_rms_columns": 2.48319436047243,
+          "samples": 1398
+        }
+      ],
+      "model": "across = A + B / distance_mm + sum_k c_k * ((along - along_centre) / along_scale) ** k",
+      "name": "IR_L",
+      "orders": {
+        "line-0": {
+          "chosen": 5,
+          "cross_validated": true,
+          "fixed_by_option": false,
+          "leave_one_capture_out_rms_columns": {
+            "1": 3.471561619902828,
+            "2": 0.8968945610880436,
+            "3": 0.8800706784715747,
+            "4": 0.8824420652178215,
+            "5": 0.8705170691334365
+          }
+        },
+        "line-1": {
+          "chosen": 4,
+          "cross_validated": true,
+          "fixed_by_option": false,
+          "leave_one_capture_out_rms_columns": {
+            "1": 2.9823968697941146,
+            "2": 2.2206603533870153,
+            "3": 2.1641533951100342,
+            "4": 2.147065760919589,
+            "5": 2.155235690293758
+          }
+        },
+        "line-2": {
+          "chosen": 1,
+          "cross_validated": true,
+          "fixed_by_option": false,
+          "leave_one_capture_out_rms_columns": {
+            "1": 5.54190975527152,
+            "2": 5.6651201241818345,
+            "3": 5.777045086235665,
+            "4": 5.890392180390854,
+            "5": 5.928905259286374
+          }
+        },
+        "line-3": {
+          "chosen": 3,
+          "cross_validated": true,
+          "fixed_by_option": false,
+          "leave_one_capture_out_rms_columns": {
+            "1": 1.7376660391113727,
+            "2": 1.6024739856202086,
+            "3": 1.5707660538664723,
+            "4": 1.577666794002543,
+            "5": 1.5772235550267604
+          }
+        },
+        "line-4": {
+          "chosen": 5,
+          "cross_validated": true,
+          "fixed_by_option": false,
+          "leave_one_capture_out_rms_columns": {
+            "1": 2.366548156467205,
+            "2": 1.294022241312212,
+            "3": 1.2753811649327338,
+            "4": 1.2705470102504626,
+            "5": 1.2686614843944253
+          }
+        },
+        "line-5": {
+          "chosen": 5,
+          "cross_validated": true,
+          "fixed_by_option": false,
+          "leave_one_capture_out_rms_columns": {
+            "1": 3.4306653978341233,
+            "2": 1.5531322133484695,
+            "3": 1.5366634983232301,
+            "4": 1.5227317316636226,
+            "5": 1.5189434072037544
+          }
+        },
+        "line-6": {
+          "chosen": 3,
+          "cross_validated": true,
+          "fixed_by_option": false,
+          "leave_one_capture_out_rms_columns": {
+            "1": 4.678115277740559,
+            "2": 2.7004729499670734,
+            "3": 2.683442649555635,
+            "4": 2.68833011086787,
+            "5": 2.6931158200580216
+          }
+        }
+      },
+      "problems": [],
+      "refused_lines": [],
+      "sources": [
+        {
+          "capture": "captures/bench10-walk/flat-150mm",
+          "distance_mm": 150.0,
+          "samples": 1309
+        },
+        {
+          "capture": "captures/bench10-walk/flat-150mm-r2",
+          "distance_mm": 150.0,
+          "samples": 1336
+        },
+        {
+          "capture": "captures/bench10-walk/flat-200mm",
+          "distance_mm": 200.0,
+          "samples": 1417
+        },
+        {
+          "capture": "captures/bench10-walk/flat-200mm-r2",
+          "distance_mm": 200.0,
+          "samples": 1415
+        },
+        {
+          "capture": "captures/bench10-walk/flat-300mm",
+          "distance_mm": 300.0,
+          "samples": 1190
+        },
+        {
+          "capture": "captures/bench10-walk/flat-300mm-r2",
+          "distance_mm": 300.0,
+          "samples": 1190
+        },
+        {
+          "capture": "captures/bench10-walk/flat-350mm",
+          "distance_mm": 350.0,
+          "samples": 1124
+        },
+        {
+          "capture": "captures/bench10-walk/flat-350mm-r2",
+          "distance_mm": 350.0,
+          "samples": 1127
+        }
+      ],
+      "status": "scored",
+      "supported_range_mm": [
+        110.0,
+        390.0
+      ]
+    },
+    {
+      "distances": [
+        150.0,
+        200.0,
+        300.0,
+        350.0
+      ],
+      "fan": {
+        "apex_axis": [
+          -0.01717645120403037,
+          0.9997980491256161,
+          0.010432185228772624
+        ],
+        "apex_is_a_line": false,
+        "apex_mm": [
+          -31.293278141070715,
+          51.197577929733434,
+          8.464248458266095
+        ],
+        "apex_uncertainty_mm": [
+          0.08919734294468613,
+          4.853243099628028,
+          0.23931058945559805
+        ],
+        "dihedral_deg": [
+          {
+            "deg": 3.499081056347839,
+            "pair": "line-0^line-1"
+          },
+          {
+            "deg": 3.510837353605074,
+            "pair": "line-1^line-2"
+          },
+          {
+            "deg": 3.359589931669144,
+            "pair": "line-2^line-3"
+          },
+          {
+            "deg": 3.5897757330305944,
+            "pair": "line-3^line-4"
+          },
+          {
+            "deg": 3.3631601272063905,
+            "pair": "line-4^line-5"
+          },
+          {
+            "deg": 3.8046452072115677,
+            "pair": "line-5^line-6"
+          }
+        ],
+        "does_not_test": "the lateral scale: planes that meet can still be the wrong size, so this says the fit describes one rigid fan and says nothing about how large it is",
+        "non_concurrency_max_mm": 0.10847019896663568,
+        "non_concurrency_rms_mm": 0.07406026935303553,
+        "normal_degeneracy": 0.005808236989488233,
+        "normals_share_a_direction": false,
+        "offset_spread_mm": 2.556106987154841,
+        "per_plane_mm": {
+          "line-0": -0.0162876869737687,
+          "line-1": 0.06276969846313207,
+          "line-2": 0.005759687466202479,
+          "line-3": -7.367109139266859e-05,
+          "line-4": -0.10847019896663568,
+          "line-5": -0.017598993209674063,
+          "line-6": 0.07500454747196983
+        },
+        "planes": 7,
+        "rank": 3
+      },
+      "fitted_range_mm": [
+        150.0,
+        350.0
+      ],
+      "holdout": {
+        "accept_fraction": 0.9,
+        "captures": [
+          {
+            "capture": "captures/bench10-walk/flat-250mm",
+            "distance_mm": 250.0,
+            "error_rms_mm": 2.5709770265845546,
+            "lines": [
+              {
+                "identity": "line-0",
+                "max_abs_error_mm": 3.988627862126691,
+                "max_depth_mm": 251.2625941910866,
+                "mean_depth_mm": 247.54897333405907,
+                "mean_error_mm": -2.4510266659409323,
+                "median_depth_mm": 247.37303020650384,
+                "median_error_mm": -2.6269697934961584,
+                "min_depth_mm": 246.0113721378733,
+                "points": 189,
+                "stdev_depth_mm": 0.9045973358446294
+              },
+              {
+                "identity": "line-1",
+                "max_abs_error_mm": 3.807809526792113,
+                "max_depth_mm": 250.54220860799668,
+                "mean_depth_mm": 247.9707620790104,
+                "mean_error_mm": -2.0292379209895897,
+                "median_depth_mm": 247.7103849629766,
+                "median_error_mm": -2.2896150370233954,
+                "min_depth_mm": 246.1921904732079,
+                "points": 188,
+                "stdev_depth_mm": 1.10339799824368
+              },
+              {
+                "identity": "line-2",
+                "max_abs_error_mm": 3.1095132395913083,
+                "max_depth_mm": 249.27600203042846,
+                "mean_depth_mm": 247.8854055483481,
+                "mean_error_mm": -2.1145944516518895,
+                "median_depth_mm": 247.83751059207367,
+                "median_error_mm": -2.16248940792633,
+                "min_depth_mm": 246.8904867604087,
+                "points": 185,
+                "stdev_depth_mm": 0.48031440531621233
+              },
+              {
+                "identity": "line-3",
+                "max_abs_error_mm": 5.142109174925906,
+                "max_depth_mm": 255.1421091749259,
+                "mean_depth_mm": 248.7028236918059,
+                "mean_error_mm": -1.2971763081940992,
+                "median_depth_mm": 247.84826584776593,
+                "median_error_mm": -2.15173415223407,
+                "min_depth_mm": 246.10935758331746,
+                "points": 185,
+                "stdev_depth_mm": 2.379331416921838
+              },
+              {
+                "identity": "line-4",
+                "max_abs_error_mm": 2.9064101325029412,
+                "max_depth_mm": 249.66912031580105,
+                "mean_depth_mm": 248.0989084367933,
+                "mean_error_mm": -1.9010915632067096,
+                "median_depth_mm": 247.99087888463987,
+                "median_error_mm": -2.009121115360145,
+                "min_depth_mm": 247.09358986749706,
+                "points": 186,
+                "stdev_depth_mm": 0.45656239587678166
+              },
+              {
+                "identity": "line-5",
+                "max_abs_error_mm": 26.34348599227809,
+                "max_depth_mm": 276.3434859922781,
+                "mean_depth_mm": 249.84803054053057,
+                "mean_error_mm": -0.15196945946944074,
+                "median_depth_mm": 248.87181898471027,
+                "median_error_mm": -1.1281810152897265,
+                "min_depth_mm": 246.38502260669088,
+                "points": 189,
+                "stdev_depth_mm": 3.864490974140354
+              },
+              {
+                "identity": "line-6",
+                "max_abs_error_mm": 2.8243376665509174,
+                "max_depth_mm": 250.08972889501828,
+                "mean_depth_mm": 248.24138991909584,
+                "mean_error_mm": -1.7586100809041507,
+                "median_depth_mm": 248.13781380071194,
+                "median_error_mm": -1.862186199288061,
+                "min_depth_mm": 247.17566233344908,
+                "points": 187,
+                "stdev_depth_mm": 0.4491883360181393
+              }
+            ],
+            "plane_fit": {
+              "max_mm": 25.631468834915793,
+              "normal": [
+                0.014627904954276183,
+                0.023521068299916795,
+                -0.9996163182655028
+              ],
+              "offset_mm": -248.89854794860926,
+              "points": 1309,
+              "rms_mm": 1.7076068212391033,
+              "tilt_from_viewing_deg": 1.5872198254824503,
+              "z_range_mm": 30.33211385440478
+            },
+            "plane_fit_within_row_support": {
+              "max_mm": 6.376951625528259,
+              "normal": [
+                0.011735771284802902,
+                0.017787822471015815,
+                -0.9997729067363698
+              ],
+              "offset_mm": -248.66458798953158,
+              "points": 1196,
+              "rms_mm": 1.327099173905891,
+              "tilt_from_viewing_deg": 1.2210908451532407,
+              "z_range_mm": 9.850280109733717
+            },
+            "points": 1309,
+            "problems": [],
+            "rejected": {},
+            "status": "reconstructed",
+            "within_tolerance": null
+          },
+          {
+            "capture": "captures/bench10-walk/flat-250mm-r2",
+            "distance_mm": 250.0,
+            "error_rms_mm": 5.419291509640219,
+            "lines": [
+              {
+                "identity": "line-0",
+                "max_abs_error_mm": 32.1966260164879,
+                "max_depth_mm": 252.26723515659702,
+                "mean_depth_mm": 246.3051862013763,
+                "mean_error_mm": -3.6948137986237075,
+                "median_depth_mm": 247.00212339554216,
+                "median_error_mm": -2.9978766044578435,
+                "min_depth_mm": 217.8033739835121,
+                "points": 202,
+                "stdev_depth_mm": 4.407101288039878
+              },
+              {
+                "identity": "line-1",
+                "max_abs_error_mm": 11.628167058109938,
+                "max_depth_mm": 260.4367902715286,
+                "mean_depth_mm": 247.69575131264014,
+                "mean_error_mm": -2.3042486873598635,
+                "median_depth_mm": 247.38895373265365,
+                "median_error_mm": -2.611046267346353,
+                "min_depth_mm": 238.37183294189006,
+                "points": 193,
+                "stdev_depth_mm": 1.684092582608978
+              },
+              {
+                "identity": "line-2",
+                "max_abs_error_mm": 3.260421314736277,
+                "max_depth_mm": 249.0988428976945,
+                "mean_depth_mm": 247.61047047602673,
+                "mean_error_mm": -2.389529523973257,
+                "median_depth_mm": 247.4892794616597,
+                "median_error_mm": -2.5107205383403084,
+                "min_depth_mm": 246.73957868526372,
+                "points": 183,
+                "stdev_depth_mm": 0.5151951619217919
+              },
+              {
+                "identity": "line-3",
+                "max_abs_error_mm": 4.726999382202536,
+                "max_depth_mm": 254.72699938220254,
+                "mean_depth_mm": 248.34449425478124,
+                "mean_error_mm": -1.6555057452187605,
+                "median_depth_mm": 247.31942015634084,
+                "median_error_mm": -2.68057984365916,
+                "min_depth_mm": 245.77247376679026,
+                "points": 186,
+                "stdev_depth_mm": 2.383394313242411
+              },
+              {
+                "identity": "line-4",
+                "max_abs_error_mm": 115.39170052632272,
+                "max_depth_mm": 365.3917005263227,
+                "mean_depth_mm": 249.06063708513213,
+                "mean_error_mm": -0.939362914867876,
+                "median_depth_mm": 247.68005613248903,
+                "median_error_mm": -2.319943867510972,
+                "min_depth_mm": 246.27290350263837,
+                "points": 189,
+                "stdev_depth_mm": 11.528156756022813
+              },
+              {
+                "identity": "line-5",
+                "max_abs_error_mm": 8.774476488110452,
+                "max_depth_mm": 258.77447648811045,
+                "mean_depth_mm": 249.285956540377,
+                "mean_error_mm": -0.7140434596230166,
+                "median_depth_mm": 248.20282440845818,
+                "median_error_mm": -1.7971755915418015,
+                "min_depth_mm": 246.1007167884505,
+                "points": 188,
+                "stdev_depth_mm": 3.2982535446861947
+              },
+              {
+                "identity": "line-6",
+                "max_abs_error_mm": 3.0413258379423667,
+                "max_depth_mm": 250.44540616714485,
+                "mean_depth_mm": 247.91197409979063,
+                "mean_error_mm": -2.08802590020937,
+                "median_depth_mm": 247.80636961144816,
+                "median_error_mm": -2.1936303885518385,
+                "min_depth_mm": 246.95867416205763,
+                "points": 188,
+                "stdev_depth_mm": 0.4896613676636511
+              }
+            ],
+            "plane_fit": {
+              "max_mm": 113.07831162600695,
+              "normal": [
+                0.02728909848781724,
+                0.030289721080796597,
+                -0.9991685733151188
+              ],
+              "offset_mm": -248.77327763720908,
+              "points": 1329,
+              "rms_mm": 4.860168685808334,
+              "tilt_from_viewing_deg": 2.3365748874575316,
+              "z_range_mm": 147.58832654281062
+            },
+            "plane_fit_within_row_support": {
+              "max_mm": 6.245080909905069,
+              "normal": [
+                0.011243620219815575,
+                0.019506719496830343,
+                -0.9997465023188751
+              ],
+              "offset_mm": -248.35877677916886,
+              "points": 1198,
+              "rms_mm": 1.304678879700459,
+              "tilt_from_viewing_deg": 1.2901309694220375,
+              "z_range_mm": 9.828705462788577
+            },
+            "points": 1329,
+            "problems": [],
+            "rejected": {},
+            "status": "reconstructed",
+            "within_tolerance": null
+          }
+        ],
+        "status": "scored",
+        "tolerance_mm": null
+      },
+      "intrinsics": {
+        "caveat": "pinhole part of the store calibration; the line shape term absorbs the lens distortion along the line",
+        "cx": 648.2989501953125,
+        "cy": 491.4396057128906,
+        "fx": 1498.9163818359375,
+        "fy": 1498.672119140625,
+        "height": 960.0,
+        "source": "param store (/home/john/creality_scanner_native/tools/../resources/pika_stereo_store.json)",
+        "width": 1280.0
+      },
+      "lateral": {
+        "axis": "x_mm",
+        "distance_mm": 250.0,
+        "lines": [
+          {
+            "identity": "line-0",
+            "x_mm": -59.246144163995865
+          },
+          {
+            "identity": "line-1",
+            "x_mm": -44.38800025009242
+          },
+          {
+            "identity": "line-2",
+            "x_mm": -29.760188016785023
+          },
+          {
+            "identity": "line-3",
+            "x_mm": -15.256828899065836
+          },
+          {
+            "identity": "line-4",
+            "x_mm": -0.7044871739552484
+          },
+          {
+            "identity": "line-5",
+            "x_mm": 13.995499356474333
+          },
+          {
+            "identity": "line-6",
+            "x_mm": 29.3737328307647
+          }
+        ],
+        "spacing_mm": [
+          {
+            "mm": 14.858143913903447,
+            "pair": "line-0^line-1"
+          },
+          {
+            "mm": 14.627812233307395,
+            "pair": "line-1^line-2"
+          },
+          {
+            "mm": 14.503359117719187,
+            "pair": "line-2^line-3"
+          },
+          {
+            "mm": 14.552341725110587,
+            "pair": "line-3^line-4"
+          },
+          {
+            "mm": 14.699986530429582,
+            "pair": "line-4^line-5"
+          },
+          {
+            "mm": 15.378233474290365,
+            "pair": "line-5^line-6"
+          }
+        ],
+        "span_mm": 88.61987699476056,
+        "span_pair": "line-0^line-6"
+      },
+      "lines": [
+        {
+          "along_centre": 392.1879003558719,
+          "along_max": 956.0,
+          "along_min": 0.0,
+          "along_scale": 563.8120996441281,
+          "along_support": [
+            0.0,
+            760.0
+          ],
+          "captures": 8,
+          "coefficients": [
+            470.60455533952614,
+            -44171.233909297815,
+            -0.7412195098651907,
+            -22.919500166788584
+          ],
+          "condition": 756.2888315960985,
+          "distances": [
+            150.0,
+            200.0,
+            300.0,
+            350.0
+          ],
+          "identity": "line-0",
+          "order": 2,
+          "plane": {
+            "across_at_principal": 469.76382164039563,
+            "axis": "vertical",
+            "exact": false,
+            "normal": [
+              0.992861578818634,
+              0.015512709982022161,
+              0.11825921162760664
+            ],
+            "off_plane_columns": 17.4131229468627,
+            "off_plane_mm": 2.904285248643149,
+            "offset_from_viewing_axis_mm": -29.468777874850485,
+            "offset_mm": -29.258417326679684,
+            "slope_at_principal_columns_per_unit": -0.015626788938985677,
+            "triangulation_deg": 6.791647368784621
+          },
+          "plane_offset_mm": -29.468777874850485,
+          "residual_max_columns": 106.36380146578921,
+          "residual_rms_columns": 4.614045731631439,
+          "samples": 1405
+        },
+        {
+          "along_centre": 390.91063829787237,
+          "along_max": 956.0,
+          "along_min": 0.0,
+          "along_scale": 565.0893617021277,
+          "along_support": [
+            4.0,
+            660.0
+          ],
+          "captures": 8,
+          "coefficients": [
+            563.1562479766674,
+            -44967.2430796433,
+            -3.0404193350188007,
+            -18.422571376567774
+          ],
+          "condition": 749.704950678544,
+          "distances": [
+            150.0,
+            200.0,
+            300.0,
+            350.0
+          ],
+          "identity": "line-1",
+          "order": 2,
+          "plane": {
+            "across_at_principal": 562.0323195866808,
+            "axis": "vertical",
+            "exact": false,
+            "normal": [
+              0.9982045813759406,
+              0.016946618944424528,
+              0.057449332689211575
+            ],
+            "off_plane_columns": 13.933373940895876,
+            "off_plane_mm": 2.323907809291816,
+            "offset_from_viewing_axis_mm": -29.999834296670688,
+            "offset_mm": -29.94597203545575,
+            "slope_at_principal_columns_per_unit": -0.016979866976835723,
+            "triangulation_deg": 3.293417609314315
+          },
+          "plane_offset_mm": -29.999834296670688,
+          "residual_max_columns": 109.60399810733048,
+          "residual_rms_columns": 3.8121641233714922,
+          "samples": 1410
+        },
+        {
+          "along_centre": 389.6624113475177,
+          "along_max": 956.0,
+          "along_min": 0.0,
+          "along_scale": 566.3375886524823,
+          "along_support": [
+            0.0,
+            656.0
+          ],
+          "captures": 8,
+          "coefficients": [
+            654.7294065508472,
+            -45977.2767129624,
+            -3.4453164951231345,
+            -9.750128400494342,
+            -3.7549128895219295,
+            2.2660661994069984
+          ],
+          "condition": 756.4038658453999,
+          "distances": [
+            150.0,
+            200.0,
+            300.0,
+            350.0
+          ],
+          "identity": "line-2",
+          "order": 4,
+          "plane": {
+            "across_at_principal": 653.7759236676555,
+            "axis": "vertical",
+            "exact": false,
+            "normal": [
+              0.9999111758329513,
+              0.012817621725786757,
+              -0.0036536307502547816
+            ],
+            "off_plane_columns": 7.774749747509986,
+            "off_plane_mm": 1.2967283968814753,
+            "offset_from_viewing_axis_mm": -30.673676844232926,
+            "offset_mm": -30.670952280436918,
+            "slope_at_principal_columns_per_unit": -0.012820849621007255,
+            "triangulation_deg": 0.2093380876335485
+          },
+          "plane_offset_mm": -30.673676844232926,
+          "residual_max_columns": 30.13673644611356,
+          "residual_rms_columns": 1.1484821696868917,
+          "samples": 1410
+        },
+        {
+          "along_centre": 401.0408719346049,
+          "along_max": 956.0,
+          "along_min": 0.0,
+          "along_scale": 554.9591280653951,
+          "along_support": [
+            0.0,
+            756.0
+          ],
+          "captures": 8,
+          "coefficients": [
+            742.0951440507862,
+            -45856.83908943027,
+            -9.419833197018542,
+            -11.655216285162085
+          ],
+          "condition": 720.0258937583952,
+          "distances": [
+            150.0,
+            200.0,
+            300.0,
+            350.0
+          ],
+          "identity": "line-3",
+          "order": 2,
+          "plane": {
+            "across_at_principal": 740.2514634663227,
+            "axis": "vertical",
+            "exact": false,
+            "normal": [
+              0.9978418317763476,
+              0.023760770661128458,
+              -0.061213597630042145
+            ],
+            "off_plane_columns": 9.13984112448668,
+            "off_plane_mm": 1.5244081049557627,
+            "offset_from_viewing_axis_mm": -30.593327049546843,
+            "offset_mm": -30.527301503252705,
+            "slope_at_principal_columns_per_unit": -0.023816042361857147,
+            "triangulation_deg": 3.5094748526081125
+          },
+          "plane_offset_mm": -30.593327049546843,
+          "residual_max_columns": 110.7028383024217,
+          "residual_rms_columns": 7.01084397654432,
+          "samples": 1468
+        },
+        {
+          "along_centre": 396.1819397993311,
+          "along_max": 956.0,
+          "along_min": 0.0,
+          "along_scale": 559.8180602006689,
+          "along_support": [
+            8.0,
+            652.0
+          ],
+          "captures": 8,
+          "coefficients": [
+            834.7563542950085,
+            -47345.623857544844,
+            -8.347812885440808,
+            4.872721755755182,
+            -3.9402992083282102
+          ],
+          "condition": 724.1412415775661,
+          "distances": [
+            150.0,
+            200.0,
+            300.0,
+            350.0
+          ],
+          "identity": "line-4",
+          "order": 3,
+          "plane": {
+            "across_at_principal": 833.4575761621526,
+            "axis": "vertical",
+            "exact": false,
+            "normal": [
+              0.9923795159358627,
+              0.01246312517254331,
+              -0.12258697672198378
+            ],
+            "off_plane_columns": 4.87062972241813,
+            "off_plane_mm": 0.8123584780046856,
+            "offset_from_viewing_axis_mm": -31.586567757404772,
+            "offset_mm": -31.345862821168677,
+            "slope_at_principal_columns_per_unit": -0.012560876447269458,
+            "triangulation_deg": 7.041427987089143
+          },
+          "plane_offset_mm": -31.586567757404772,
+          "residual_max_columns": 35.362107002564244,
+          "residual_rms_columns": 1.8019891068970513,
+          "samples": 1495
+        },
+        {
+          "along_centre": 401.833878351864,
+          "along_max": 956.0,
+          "along_min": 0.0,
+          "along_scale": 554.166121648136,
+          "along_support": [
+            0.0,
+            688.0
+          ],
+          "captures": 8,
+          "coefficients": [
+            922.5070347376629,
+            -46912.60951514367,
+            -16.35992630742775
+          ],
+          "condition": 679.6013156361994,
+          "distances": [
+            150.0,
+            200.0,
+            300.0,
+            350.0
+          ],
+          "identity": "line-5",
+          "order": 1,
+          "plane": {
+            "across_at_principal": 919.861721285462,
+            "axis": "vertical",
+            "exact": true,
+            "normal": [
+              0.9835667376154325,
+              0.029031830930764488,
+              -0.17819546977783313
+            ],
+            "off_plane_columns": 1.1368683772161603e-13,
+            "off_plane_mm": 1.8961504307259536e-14,
+            "offset_from_viewing_axis_mm": -31.297682835171283,
+            "offset_mm": -30.78335980111194,
+            "slope_at_principal_columns_per_unit": -0.029521700566559304,
+            "triangulation_deg": 10.264668634836658
+          },
+          "plane_offset_mm": -31.297682835171283,
+          "residual_max_columns": 103.79040414433041,
+          "residual_rms_columns": 9.015909872412395,
+          "samples": 1529
+        },
+        {
+          "along_centre": 397.8196181698486,
+          "along_max": 952.0,
+          "along_min": 0.0,
+          "along_scale": 554.1803818301514,
+          "along_support": [
+            0.0,
+            656.0
+          ],
+          "captures": 8,
+          "coefficients": [
+            1022.8298777409885,
+            -49143.44545603764,
+            -14.40093098949536,
+            20.87417946854778,
+            -0.1947423324123751,
+            -4.9645664346734755
+          ],
+          "condition": 725.2031787282967,
+          "distances": [
+            150.0,
+            200.0,
+            300.0,
+            350.0
+          ],
+          "identity": "line-6",
+          "order": 4,
+          "plane": {
+            "across_at_principal": 1020.9878093622843,
+            "axis": "vertical",
+            "exact": false,
+            "normal": [
+              0.9703697254394597,
+              0.01306141674795149,
+              -0.24127162150382284
+            ],
+            "off_plane_columns": 15.0742595977963,
+            "off_plane_mm": 2.514192883016712,
+            "offset_from_viewing_axis_mm": -32.78598196107819,
+            "offset_mm": -31.814524313834525,
+            "slope_at_principal_columns_per_unit": -0.013462441412382852,
+            "triangulation_deg": 13.96160464206051
+          },
+          "plane_offset_mm": -32.78598196107819,
+          "residual_max_columns": 2.9827510357005167,
+          "residual_rms_columns": 1.17255246018035,
+          "samples": 1519
+        }
+      ],
+      "model": "across = A + B / distance_mm + sum_k c_k * ((along - along_centre) / along_scale) ** k",
+      "name": "IR_R",
+      "orders": {
+        "line-0": {
+          "chosen": 2,
+          "cross_validated": true,
+          "fixed_by_option": false,
+          "leave_one_capture_out_rms_columns": {
+            "1": 6.3263876825056125,
+            "2": 4.835908238928945,
+            "3": 4.911213168655115,
+            "4": 5.059779846099349,
+            "5": 5.167063222403619
+          }
+        },
+        "line-1": {
+          "chosen": 2,
+          "cross_validated": true,
+          "fixed_by_option": false,
+          "leave_one_capture_out_rms_columns": {
+            "1": 5.199037464674758,
+            "2": 3.976895837844751,
+            "3": 4.056221641000029,
+            "4": 4.134507465690622,
+            "5": 4.1650529215769625
+          }
+        },
+        "line-2": {
+          "chosen": 4,
+          "cross_validated": true,
+          "fixed_by_option": false,
+          "leave_one_capture_out_rms_columns": {
+            "1": 2.195810143892434,
+            "2": 1.2930698983862627,
+            "3": 1.2617415330080963,
+            "4": 1.2616447128148436,
+            "5": 1.26255562155704
+          }
+        },
+        "line-3": {
+          "chosen": 2,
+          "cross_validated": true,
+          "fixed_by_option": false,
+          "leave_one_capture_out_rms_columns": {
+            "1": 7.52480021913247,
+            "2": 7.490904427861303,
+            "3": 7.707797483814508,
+            "4": 7.963263788205508,
+            "5": 8.106669827279719
+          }
+        },
+        "line-4": {
+          "chosen": 3,
+          "cross_validated": true,
+          "fixed_by_option": false,
+          "leave_one_capture_out_rms_columns": {
+            "1": 2.076499709715328,
+            "2": 1.9890546444736203,
+            "3": 1.9621764074096884,
+            "4": 1.9768954643247143,
+            "5": 1.993579108146635
+          }
+        },
+        "line-5": {
+          "chosen": 1,
+          "cross_validated": true,
+          "fixed_by_option": false,
+          "leave_one_capture_out_rms_columns": {
+            "1": 9.431923875402829,
+            "2": 9.959618352716557,
+            "3": 10.122795251022012,
+            "4": 10.329652302301087,
+            "5": 10.48136749149233
+          }
+        },
+        "line-6": {
+          "chosen": 4,
+          "cross_validated": true,
+          "fixed_by_option": false,
+          "leave_one_capture_out_rms_columns": {
+            "1": 3.6359793146119577,
+            "2": 1.4937400183159482,
+            "3": 1.472028559940672,
+            "4": 1.4596452410802234,
+            "5": 1.4625652784737944
+          }
+        }
+      },
+      "problems": [],
+      "refused_lines": [],
+      "sources": [
+        {
+          "capture": "captures/bench10-walk/flat-150mm",
+          "distance_mm": 150.0,
+          "samples": 1271
+        },
+        {
+          "capture": "captures/bench10-walk/flat-150mm-r2",
+          "distance_mm": 150.0,
+          "samples": 1270
+        },
+        {
+          "capture": "captures/bench10-walk/flat-200mm",
+          "distance_mm": 200.0,
+          "samples": 1452
+        },
+        {
+          "capture": "captures/bench10-walk/flat-200mm-r2",
+          "distance_mm": 200.0,
+          "samples": 1448
+        },
+        {
+          "capture": "captures/bench10-walk/flat-300mm",
+          "distance_mm": 300.0,
+          "samples": 1223
+        },
+        {
+          "capture": "captures/bench10-walk/flat-300mm-r2",
+          "distance_mm": 300.0,
+          "samples": 1221
+        },
+        {
+          "capture": "captures/bench10-walk/flat-350mm",
+          "distance_mm": 350.0,
+          "samples": 1176
+        },
+        {
+          "capture": "captures/bench10-walk/flat-350mm-r2",
+          "distance_mm": 350.0,
+          "samples": 1175
+        }
+      ],
+      "status": "scored",
+      "supported_range_mm": [
+        110.0,
+        390.0
+      ]
+    }
+  ],
+  "fitted_range_mm": [
+    150.0,
+    350.0
+  ],
+  "intrinsics": null,
+  "lines": [],
+  "max_error_mm": null,
+  "model": "per-camera line fits: one `cameras` entry per IR camera, each the ordinary across/A+B/d+shape(t) fit through that camera's own intrinsics",
+  "problems": [],
+  "settings_signature": "{\"as_read_back\": {\"152\": 0, \"153\": 0, \"156\": 0, \"157\": 0, \"158\": 0, \"178\": 0, \"179\": 0, \"192\": 0, \"2026\": 300, \"219\": 0, \"221\": 0, \"3\": 1, \"6\": 0, \"98\": 0}, \"preset\": \"line-mode-0\"}",
+  "sources": [
+    {
+      "camera": "IR_L",
+      "capture": "captures/bench10-walk/flat-150mm",
+      "distance_mm": 150.0,
+      "samples": 1309
+    },
+    {
+      "camera": "IR_L",
+      "capture": "captures/bench10-walk/flat-150mm-r2",
+      "distance_mm": 150.0,
+      "samples": 1336
+    },
+    {
+      "camera": "IR_L",
+      "capture": "captures/bench10-walk/flat-200mm",
+      "distance_mm": 200.0,
+      "samples": 1417
+    },
+    {
+      "camera": "IR_L",
+      "capture": "captures/bench10-walk/flat-200mm-r2",
+      "distance_mm": 200.0,
+      "samples": 1415
+    },
+    {
+      "camera": "IR_L",
+      "capture": "captures/bench10-walk/flat-300mm",
+      "distance_mm": 300.0,
+      "samples": 1190
+    },
+    {
+      "camera": "IR_L",
+      "capture": "captures/bench10-walk/flat-300mm-r2",
+      "distance_mm": 300.0,
+      "samples": 1190
+    },
+    {
+      "camera": "IR_L",
+      "capture": "captures/bench10-walk/flat-350mm",
+      "distance_mm": 350.0,
+      "samples": 1124
+    },
+    {
+      "camera": "IR_L",
+      "capture": "captures/bench10-walk/flat-350mm-r2",
+      "distance_mm": 350.0,
+      "samples": 1127
+    },
+    {
+      "camera": "IR_R",
+      "capture": "captures/bench10-walk/flat-150mm",
+      "distance_mm": 150.0,
+      "samples": 1271
+    },
+    {
+      "camera": "IR_R",
+      "capture": "captures/bench10-walk/flat-150mm-r2",
+      "distance_mm": 150.0,
+      "samples": 1270
+    },
+    {
+      "camera": "IR_R",
+      "capture": "captures/bench10-walk/flat-200mm",
+      "distance_mm": 200.0,
+      "samples": 1452
+    },
+    {
+      "camera": "IR_R",
+      "capture": "captures/bench10-walk/flat-200mm-r2",
+      "distance_mm": 200.0,
+      "samples": 1448
+    },
+    {
+      "camera": "IR_R",
+      "capture": "captures/bench10-walk/flat-300mm",
+      "distance_mm": 300.0,
+      "samples": 1223
+    },
+    {
+      "camera": "IR_R",
+      "capture": "captures/bench10-walk/flat-300mm-r2",
+      "distance_mm": 300.0,
+      "samples": 1221
+    },
+    {
+      "camera": "IR_R",
+      "capture": "captures/bench10-walk/flat-350mm",
+      "distance_mm": 350.0,
+      "samples": 1176
+    },
+    {
+      "camera": "IR_R",
+      "capture": "captures/bench10-walk/flat-350mm-r2",
+      "distance_mm": 350.0,
+      "samples": 1175
+    }
+  ],
+  "status": "scored",
+  "supported_range_mm": [
+    110.0,
+    390.0
+  ],
+  "tool": "pika_depth.py"
+}

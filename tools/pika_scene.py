@@ -263,6 +263,15 @@ TRACE_ROW_STEP = 4
 # line into its neighbour halfway along a run.
 TRACE_AMBIGUOUS_RATIO = 0.6
 
+# A traced track whose peak is a small fraction of the brightest track in the
+# same scene is an artifact, not a line on the pattern's grid: a frame edge, a
+# stray reflection, a sensor artifact. Measured on the bench, artifacts sit at
+# 0.04-0.07x of the strongest track and genuine fan lines at 0.38x and above,
+# so a floor at 0.15x sits in the gap with room on both sides. Tracks below it
+# are dropped in _finish_tracks, before ids are handed out, so the kept tracks
+# stay contiguous and line up with the calibration's line-0..line-n.
+TRACE_FAINT_FRACTION = 0.15
+
 # --- Following the lines as curves, not as across(along) --------------------
 # The band tracer above answers "where is this line on this row", which is the
 # right question for a line that runs top to bottom and drifts a little. It is
@@ -1139,6 +1148,15 @@ def _finish_tracks(work, tracks, min_signal, band, min_span, row_step, extent,
             'ambiguous': int(ambiguous),
             'clipped': int(clipped),
         })
+    # A faint track is an artifact, not a line: see TRACE_FAINT_FRACTION. It is
+    # dropped here, before ids are handed out, so the kept tracks stay contiguous
+    # and line up with the calibration's line-0..line-n. The strongest track always
+    # survives (its ratio is 1.0), so this never empties a scene that had a track.
+    if kept:
+        strongest = max(track['peak'] for track in kept)
+        if strongest > 0:
+            floor = TRACE_FAINT_FRACTION * strongest
+            kept = [track for track in kept if track['peak'] >= floor]
     kept.sort(key=lambda track: track['mid'])
     for number, track in enumerate(kept):
         # Rank, not position: the position is the very thing a distance fit

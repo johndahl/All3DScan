@@ -6665,3 +6665,98 @@ when it ran.
   is the store's IR_L vs IR_R; the flat-350 collapse to one peak per bit (needs
   the ridge tracer); and the -2..-3 mm short bias and 128 px cx disagreement,
   untouched by any of this.
+
+## 2026-12-07 (latest, sixteenth) — the tracer stops tracing smudges: a scene-relative faint floor clears the 250 mm holdout and the per-camera refit scores (sixteenth)
+
+The fifteenth section left the 250 mm holdout blocked and offered three ways to
+unblock it. None was taken. The blocker turned out to be something none of the
+three would have fixed, and the fix is a floor in the tracer, mirrored in Rust
+and pinned in both languages.
+
+### Observed
+
+- **The 250 mm blocker was frame-edge artifacts, not a line split.** Re-measuring
+  both 250 mm captures with the floor disabled (TRACE_FAINT_FRACTION = 0) traces
+  eight tracks per camera. flat-250mm: IR_L [159.0, 470.9, 563.2, 652.8, 740.3,
+  827.7, 915.2, 1002.9], IR_R [291.9, 381.3, 469.0, 556.5, 644.1, 732.5, 825.4,
+  1131.0]; flat-250mm-r2 the same shape (artifact peaks 7.9 and 8.4). The extra
+  tracks sit at mid 159.0 and 1131.0 - the frame edges, hundreds of pixels from
+  the fan - with peaks 9.67 and 6.4 against genuine fan peaks of 78-169. There
+  is no 557/562 pair in either camera, which refines the fifteenth section's
+  reading of the blocker as one physical line found twice.
+- **A scene-relative floor drops exactly those two.** TRACE_FAINT_FRACTION = 0.15
+  keeps a track only if its peak is at least 0.15x the brightest track in the
+  same frame. The artifacts are 9.67/136.3 = 0.071x (IR_L) and 6.4/168.7 =
+  0.038x (IR_R); the weakest genuine fan is 0.46x here and 0.38x across the
+  bench (captures/m4/flat-250mm), so 0.15 sits in the gap with room on both
+  sides. With the floor on, both cameras trace a clean seven and the holdout no
+  longer meets a line-7 the calibration has no fit for.
+- **The floor lives in the tracer, before ids are handed out, in both
+  languages.** tools/pika_scene.py's _finish_tracks and engine_rust/src/
+  pika_lines.rs's finish_tracks drop the faint tracks before the kept ones are
+  re-ranked, so the survivors stay contiguous and still line up with
+  line-0..line-n. The strongest track always survives (its ratio is 1.0), so a
+  scene is never emptied.
+- **The first attempt kept the gate in Python only and broke two parity pins.**
+  BandTracerRustParityTests.test_trace_lines_agrees_on_tracks_and_refusal_counts
+  went 84 != 52 and SummarizeRustParityTests.
+  test_control_subtraction_happens_inside_the_engine went 99 != 125 on
+  len(tracks): the Python tracer had dropped tracks the Rust one still traced.
+  Probing the raw parity frame (captures/m4/flat-250mm, grouped[0]) settled
+  where the gate belongs - ungated it traces 84 tracks with a brightest peak of
+  185.0, a 0.15x floor drops 32 of them, every dropped track peaks at 1.0-5.0
+  (0.005x-0.027x of brightest, pure noise) and every kept track is at least
+  0.5x - so the gate never touches a genuine line at the tracer layer and
+  mirroring it in Rust is correct rather than relocating it.
+- **Mirroring in Rust needed the extension rebuilt.** cargo test --lib alone is
+  not enough for the Python parity pins to see the change; .venv/bin/maturin
+  develop --release has to rebuild all3dscan_engine. After that the suite is
+  green: 459 Python tests (OK, 10 skipped) and 202 Rust tests (3 ignored), each
+  one up by the new pin.
+- **Two pins hold the behaviour.** PikaSceneTests.
+  test_a_faint_track_is_dropped_and_the_ids_close_up and the Rust
+  a_faint_track_is_dropped_and_the_ids_close_up each draw three 60.0 lines and
+  one 5.0 smudge - 0.08x, under the floor but well above min_signal - and
+  require three contiguous tracks at the bright columns, so each proves the
+  drop rather than a non-detection.
+- **The bit-grouped refit now scores.** The same 8-dir / 250 mm-holdout command
+  that refused in the fifteenth section writes scratchpad/percam_refit_fixed.json
+  with status scored and problems []. IR_L holdout rms is 3.27 mm at
+  flat-250mm and 8.33 mm at flat-250mm-r2; IR_R is 2.57 mm and 5.42 mm.
+
+### Derived
+
+- **The floor is immune to the threshold's spread.** min_signal runs from 3.0 to
+  18.5 across the bench captures, so no absolute signal level separates artifact
+  from line; a fraction of the frame's own brightest track does, because
+  artifact and line scale together with exposure. The tracer's own unit-test
+  lines at 4x threshold overlap the artifacts' 1.7-3.2x, which is why the gate
+  is scene-relative and not threshold-relative.
+- **The fifteenth section's three unblocking options would not have worked.**
+  Raising line separation, merging near detections and rejecting a phantom line
+  per line all assume two real peaks a few pixels apart. The extra tracks are
+  one faint smudge at the frame edge; they are removed upstream in the tracer,
+  and the all-or-nothing refusal of 1928694 is left intact.
+- **The -r2 siblings carry the higher holdout error.** The r2 captures put a few
+  lines at depths ~365-375 mm against a 250 mm target, lifting IR_L's rms to
+  8.33 mm; the accept fraction (0.9) still clears, so the status is scored, but
+  the r2 agreement is worse than the first captures' and is left as an open
+  observation rather than explained.
+
+### Consequences
+
+- **The per-camera calibration is unblocked and the tracked artifact is
+  regenerated.** scratchpad/percam_bitgrouped_bench10.json now carries the
+  scored, bit-grouped, floor-applied fit (was the refused one); it and
+  scratchpad/percam_refit_fixed.json are committed with the gate, the pins and
+  scratchpad/track_signal_probe.py, the probe that found the discriminator.
+- **The bench10-walk working artifact is still the old vacuous one.**
+  captures/bench10-walk/depth_calibration_bench10_percam.json is untracked and
+  still the tag-grouped fit that put both cameras on set Q (rms 2.30-2.62 mm,
+  the agreement the fourteenth section called vacuous). Replacing it with the
+  scored per-camera fit is a separate regeneration, left open rather than done
+  silently.
+- **Unresolved, said out loud:** the -r2 outlier lines above; which bit is the
+  store's IR_L vs IR_R; the flat-350 collapse to one peak per bit (needs the
+  ridge tracer); the -2..-3 mm short bias; and the 128 px cx disagreement -
+  none of them touched by the floor.

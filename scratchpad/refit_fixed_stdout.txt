@@ -1,0 +1,22 @@
+depth calibration: scored
+  model: per-camera line fits: one `cameras` entry per IR camera, each the ordinary across/A+B/d+shape(t) fit through that camera's own intrinsics
+  lines run along: vertical (column carries the parallax)
+  fitted across: 150.0 to 350.0 mm, answering 110.0 to 390.0 mm
+  captures fitted on: 16
+    captures/bench10-walk/flat-150mm                      150.0 mm   1309 samples
+    captures/bench10-walk/flat-150mm-r2                   150.0 mm   1336 samples
+    captures/bench10-walk/flat-200mm                      200.0 mm   1417 samples
+    captures/bench10-walk/flat-200mm-r2                   200.0 mm   1415 samples
+    captures/bench10-walk/flat-300mm                      300.0 mm   1190 samples
+    captures/bench10-walk/flat-300mm-r2                   300.0 mm   1190 samples
+    captures/bench10-walk/flat-350mm                      350.0 mm   1124 samples
+    captures/bench10-walk/flat-350mm-r2                   350.0 mm   1127 samples
+    captures/bench10-walk/flat-150mm                      150.0 mm   1271 samples
+    captures/bench10-walk/flat-150mm-r2                   150.0 mm   1270 samples
+    captures/bench10-walk/flat-200mm                      200.0 mm   1452 samples
+    captures/bench10-walk/flat-200mm-r2                   200.0 mm   1448 samples
+    captures/bench10-walk/flat-300mm                      300.0 mm   1223 samples
+    captures/bench10-walk/flat-300mm-r2                   300.0 mm   1221 samples
+    captures/bench10-walk/flat-350mm                      350.0 mm   1176 samples
+    captures/bench10-walk/flat-350mm-r2                   350.0 mm   1175 samples
+  intrinsics: none - depth only, no XYZ
