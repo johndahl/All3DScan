@@ -3500,6 +3500,88 @@ class PikaLiveReconstructionTests(WindowTestCase):
         normals = np.tile([0.0, 0.0, -1.0], (n, 1)).astype(np.float32)
         return (points, colors, normals, None)
 
+    def shot(self, slots=None, validated=False, difference=None):
+        """One period as the window's live feeder sees it: two buffers, the
+        device's tags for them when it gave any, and the difference the
+        level reading consults when it did not."""
+        if difference is None:
+            difference = np.zeros((8, 16), np.int16)
+        return app.PikaPreview(
+            first=np.zeros((8, 16), np.uint8),
+            second=np.full((8, 16), 25, np.uint8),
+            difference=difference, gap_us=0, levels_differ=False, dropped=0,
+            slots=slots, slots_validated=validated)
+
+    def test_tagged_periods_route_the_job_per_camera(self):
+        """A batch the device labelled every period of is routed per camera:
+        the job carries both camera bits, so the worker runs the phase once
+        per bit instead of once on the merged difference. The merged
+        difference is what a strafing scanner's parallax splits into tracks
+        no single calibration line fits; the bits keep each camera's lines
+        on their own."""
+        window = self.open_window()
+        window._live_recon_active = True
+        window._live_calibration = "some/cal.json"
+        window._last_live_recon = 0.0
+        sent = []
+        window.live_reconstruct_requested.connect(
+            lambda *args: sent.append(args))
+        for _ in range(window.LIVE_RECON_MIN_PERIODS):
+            window._offer_live_reconstruct(self.shot(slots=(0, 1),
+                                                     validated=True))
+        self.assertEqual(len(sent), 1)
+        _token, periods, _cal, _illum, _distance, camera_bits = sent[0]
+        self.assertEqual(camera_bits, [0, 1])
+        self.assertEqual(len(periods), window.LIVE_RECON_MIN_PERIODS)
+
+    def test_level_ordered_periods_run_the_merged_difference(self):
+        """A batch with any period the device did not label is not routed:
+        that period's buffers' camera identities are a guess, and routing a
+        guess is worse than not routing. The job runs on the merged
+        difference as before - camera_bits None."""
+        window = self.open_window()
+        window._live_recon_active = True
+        window._live_calibration = "some/cal.json"
+        window._last_live_recon = 0.0
+        sent = []
+        window.live_reconstruct_requested.connect(
+            lambda *args: sent.append(args))
+        difference = np.zeros((8, 16), np.int16)
+        difference[0, ::50] = 25  # a bright tail: the second buffer is lit
+        for index in range(window.LIVE_RECON_MIN_PERIODS):
+            shot = (self.shot(slots=(0, 1), validated=True)
+                    if index < window.LIVE_RECON_MIN_PERIODS - 1
+                    else self.shot(difference=difference))
+            window._offer_live_reconstruct(shot)
+        self.assertEqual(len(sent), 1)
+        self.assertIsNone(sent[0][5])
+
+    def test_the_worker_keeps_the_camera_that_saw_the_scene(self):
+        """The worker's per-camera orchestration, whole: the phase runs
+        once per bit and the reconstruction with points is kept. The
+        fixture's difference is positive-only, so bit 0's half is empty
+        and bit 1's carries the target; the emitted preview must be bit
+        1's, and must say which bit it ran on - the log line and the
+        window both read that off the preview."""
+        root = Path(tempfile.mkdtemp(prefix="all3dscan-livecam-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        placement = pika_fixture.write_capture(root)
+        calibration = str(pika_preview.find_calibration(placement))
+        ambient = np.full((pika_fixture.HEIGHT, pika_fixture.WIDTH),
+                          pika_fixture.BACKGROUND + pika_fixture.SPILL,
+                          np.uint8)
+        lit = pika_fixture.frame(250.0, lit=True)
+        worker = app.LiveReconstructWorker()
+        got = []
+        worker.reconstructed.connect(
+            lambda token, preview, seconds: got.append(preview))
+        worker.reconstruct(1, [(ambient, lit), (ambient, lit)], calibration,
+                           pika_fixture.ILLUMINATION, 250.0, [0, 1])
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["camera_bit"], 1)
+        self.assertIsNotNone(got[0]["cloud"])
+        self.assertEqual(got[0]["status"], "preview")
+
     def test_a_warned_result_leaves_a_log_line_and_replayable_frames(self):
         """The standing debug log: the frames behind a warned live result
         must survive the run in a form the offline tools replay unchanged.

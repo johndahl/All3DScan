@@ -311,7 +311,8 @@ def distance_sample(preview: dict) -> tuple | None:
 
 
 def preview_for_periods(periods, calibration_path, *, illumination=None,
-                        distance_mm=None, label="live", tracer="lines"):
+                        distance_mm=None, label="live", tracer="lines",
+                        camera_bit=None):
     """Reconstruct a live stream of lit/ambient periods into a cloud.
 
     This is the live counterpart of `preview_for_directory`. `periods` is an
@@ -334,6 +335,13 @@ def preview_for_periods(periods, calibration_path, *, illumination=None,
     for a live stream too, rather than reconstructing geometry the calibration
     was never fitted for. A live stream whose settings are not the
     calibration's comes back with no cloud and the reason in `problems`.
+
+    `camera_bit` routes the periods' differences to one IR camera's view -
+    1 keeps where the second buffer is brighter than the first, 0 the
+    sign-flipped other way - the same routing the offline tools do per
+    camera (`pika_depth.summaries_by_camera`, `pika_scene.analyze`). None
+    keeps the merged difference, where both cameras' line sets ride in one
+    scene. The preview carries the bit it ran with as `camera_bit`.
     """
     import all3dscan_engine as engine  # compiled; imported on use like the tools
 
@@ -382,7 +390,7 @@ def preview_for_periods(periods, calibration_path, *, illumination=None,
             result = engine.pika_reconstruct(
                 lit_frames, ambient_frames, str(calibration_path),
                 tracer=tracer, distance_mm=distance_mm, source=label,
-                settings_signature=signature)
+                settings_signature=signature, camera_bit=camera_bit)
             problems.extend(result.get("problems") or [])
         except (OSError, ValueError) as exc:
             problems.append(str(exc))
@@ -395,6 +403,7 @@ def preview_for_periods(periods, calibration_path, *, illumination=None,
     preview = {
         "status": status,
         "label": label,
+        "camera_bit": camera_bit,
         "calibration_path": str(calibration_path) if calibration_path else None,
         "summary": summary,
         "calibration": calibration,

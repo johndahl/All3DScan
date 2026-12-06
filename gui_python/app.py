@@ -724,9 +724,9 @@ class LiveReconstructWorker(QObject):
     reconstructed = pyqtSignal(object, object, float)
     failed = pyqtSignal(object, str)  # the token, and what went wrong
 
-    @pyqtSlot(object, object, object, object, object)
+    @pyqtSlot(object, object, object, object, object, object)
     def reconstruct(self, token, periods, calibration_path, illumination,
-                    distance_mm) -> None:
+                    distance_mm, camera_bits=None) -> None:
         start = time.perf_counter()
         try:
             # Imported here, not at the top of the file: the offline analysis
@@ -735,9 +735,33 @@ class LiveReconstructWorker(QObject):
             # other failure rather than crashing the worker thread.
             import pika_preview
 
-            preview = pika_preview.preview_for_periods(
-                periods, calibration_path, illumination=illumination,
-                distance_mm=distance_mm, label="live", tracer=LIVE_TRACER)
+            # `camera_bits` is the window's per-camera routing request: the
+            # phase runs once per bit, each run the whole scene for one IR
+            # camera, and the reconstruction with the most points is kept.
+            # The merged difference carries both cameras' line sets in one
+            # scene, which is what a moving scanner's parallax splits into
+            # tracks no single calibration line fits (the strafe refusal);
+            # one camera at a time, each camera's lines are the seven the
+            # calibration was fitted on. A batch that cannot be routed by
+            # camera arrives with camera_bits None and runs merged, as
+            # before. Each run is a whole phase crossing on its own (the
+            # pipeline stays straight - CLAUDE.md): Python assembles
+            # arguments, Rust does the difference to points.
+            bits = list(camera_bits) if camera_bits else [None]
+            best = None
+            for bit in bits:
+                preview = pika_preview.preview_for_periods(
+                    periods, calibration_path, illumination=illumination,
+                    distance_mm=distance_mm, label="live", tracer=LIVE_TRACER,
+                    camera_bit=bit)
+                if best is None:
+                    best = preview
+                    continue
+                cloud, best_cloud = preview.get("cloud"), best.get("cloud")
+                if cloud and (not best_cloud
+                              or len(cloud[0]) > len(best_cloud[0])):
+                    best = preview
+            preview = best
         except BaseException as exc:  # as in ScanWorker.capture()
             self.failed.emit(token, describe(exc))
             return
@@ -844,7 +868,7 @@ class MainWindow(QMainWindow):
     fit_requested = pyqtSignal(object)  # FitJob
     simplify_requested = pyqtSignal(object)  # SimplifyJob
     live_reconstruct_requested = pyqtSignal(
-        object, object, object, object, object)  # token, periods, calibration, illumination, distance
+        object, object, object, object, object, object)  # token, periods, calibration, illumination, distance, camera_bits
     #: A level difference (in camera counts) big enough to say which of a Pika
     #: period's two buffers is the darker one. Below this, the app keeps the
     #: order it last had rather than letting sensor noise swap the panes.
@@ -2280,12 +2304,24 @@ class MainWindow(QMainWindow):
         # The tape reading is read once per job, at the moment the job is
         # sent: what the log says the job ran with is what it ran with.
         tape = self.camera_panel.pika_tape_mm()
+        # Per-camera routing, when the whole batch was ordered by the
+        # device's own buffer tags: `_pika_recon_pair` then puts the larger
+        # tag's buffer second in every period, so the difference is
+        # bit1-minus-bit0 everywhere and the engine can route each camera's
+        # lines on its own (see LiveReconstructWorker.reconstruct). A batch
+        # with any level-ordered period keeps the merged difference: its
+        # buffers' camera identities are a guess, and routing a guess is
+        # worse than not routing.
+        slots = list(self._live_period_slots)
+        camera_bits = None
+        if slots and all(s is not None and s[0] != s[1] for s in slots):
+            camera_bits = [0, 1]
         self._live_sent = (list(self._live_periods),
-                           list(self._live_period_slots),
+                           slots,
                            str(self._live_calibration), tape)
         self.live_reconstruct_requested.emit(
             self._live_token, list(self._live_periods), str(self._live_calibration),
-            self._live_illumination(), tape)
+            self._live_illumination(), tape, camera_bits)
 
     def _note_live_rejected(self, shot, why_not: str) -> None:
         """Says, while still gathering, why the arriving periods are not being

@@ -178,6 +178,11 @@ class LiveDebugLog:
             "seconds": round(float(seconds), 3),
             "status": preview.get("status"),
             "periods": len(periods),
+            # Which IR camera's view this result ran on, when the window
+            # routed per camera: 0/1 the camera bit, None the merged
+            # difference. Says whether a refusal was one camera's scene or
+            # both cameras' lines mixed.
+            "camera_bit": preview.get("camera_bit"),
             "tape_mm": tape,
             "calibration": str(calibration_path),
             "calibration_status": (preview.get("calibration") or {}).get(

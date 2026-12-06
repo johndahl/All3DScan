@@ -238,6 +238,33 @@ class LiveReconstructionTests(CaptureFixture):
         self.assertIsNone(out["cloud"])
         self.assertTrue(out["problems"])
 
+    def test_camera_bit_one_keeps_the_positive_half(self):
+        # The fixture's difference is positive-only: the lit buffer's lines
+        # stand above the ambient one and nothing stands below. Bit 1's clip
+        # keeps exactly that half, so the geometry is the one the merged
+        # difference gives - and the preview says which bit it ran on.
+        placement = write_capture(self.root)
+        calibration = pp.find_calibration(placement)
+        out = pp.preview_for_periods(self._periods(), calibration,
+                                     illumination=ILLUMINATION, camera_bit=1)
+        self.assertEqual(out["status"], "preview")
+        self.assertEqual(out["camera_bit"], 1)
+        xyz, _colors, _normals, _fit = out["cloud"]
+        np.testing.assert_allclose(xyz[:, 2], 250.0, atol=1.0)
+
+    def test_camera_bit_zero_keeps_the_negative_half_and_finds_nothing_there(self):
+        # The other half of a positive-only difference is empty: bit 0 must
+        # come back with no cloud, not with the positive half's geometry.
+        # This is the routing the live window runs once per camera; a clip
+        # that leaked the wrong half would pass as a cloud here.
+        placement = write_capture(self.root)
+        calibration = pp.find_calibration(placement)
+        out = pp.preview_for_periods(self._periods(), calibration,
+                                     illumination=ILLUMINATION, camera_bit=0)
+        self.assertIsNone(out["cloud"])
+        self.assertNotEqual(out["status"], "preview")
+        self.assertEqual(out["camera_bit"], 0)
+
 
 class PatternLevelTests(unittest.TestCase):
     """Reading lit-vs-ambient off the line pattern, not the mean level.
