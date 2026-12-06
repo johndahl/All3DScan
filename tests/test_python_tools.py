@@ -9597,6 +9597,69 @@ class ReconstructRustParityTests(unittest.TestCase):
         self.compare(expected, got)
         self.assertEqual(got.get("camera"), "IR_NEAR")
 
+    def test_camera_bit_routing_matches_the_prototype(self):
+        """The per-camera routing the live path runs (`camera_bit`) must
+        agree with the prototype's own per-camera measurement, clip for
+        clip and point for point. On a two-camera run the period's
+        difference is camera-against-camera: bit 1 keeps where the lit
+        buffer is brighter than the ambient one, bit 0 the sign-flipped
+        other way, with that camera's own buffer as its lit set
+        (`pika_scene.analyze(camera_bit=...)`, progress.md 2026-12-07).
+        The merged difference carries both cameras' line sets in one
+        scene; each bit must come back as that camera alone. This fixture
+        is the measured case: the flat card was traced by ONE camera, so
+        bit 1's half must reproduce the merged scene exactly - the same
+        1578 points - and bit 0's half must come back as the noise it is,
+        refused. A clip that leaked one half into the other would pass
+        the compare and fail these."""
+        results = {}
+        for bit in (0, 1):
+            with self.subTest(camera_bit=bit):
+                patterns = []
+                for lit, ambient in zip(self.lit, self.ambient):
+                    difference = lit.astype(np.int32) - ambient.astype(np.int32)
+                    if bit == 1:
+                        patterns.append(np.clip(difference, 0, None))
+                    else:
+                        patterns.append(np.clip(-difference, 0, None))
+                lit_set = self.lit if bit == 1 else self.ambient
+                summary = self.scene.summarize_patterns(
+                    patterns, list(lit_set), self.width, self.height,
+                    meta={}, tracer="lines")
+                summary.update({
+                    "width": self.width,
+                    "height": self.height,
+                    "recording": str(self.CAPTURE),
+                    "illumination": self.illumination,
+                })
+                expected = self.depth.reconstruct(summary, self.calibration,
+                                                  distance_mm=250.0)
+                got = self.engine.pika_reconstruct(
+                    list(self.lit), list(self.ambient), str(self.CALIBRATION),
+                    tracer="lines", distance_mm=250.0,
+                    source=str(self.CAPTURE),
+                    settings_signature=self.scene._settings_signature(summary),
+                    camera_bit=bit)
+                self.compare(expected, got)
+                results[bit] = (expected, got)
+        # The scene's camera reproduces the merged scene whole...
+        bit1_expected, bit1_got = results[1]
+        self.assertEqual(bit1_expected["status"], "reconstructed",
+                         str(bit1_expected["problems"]))
+        self.assertEqual(len(bit1_got["points"]), 1578)
+        merged = self.both_ways("lines", 250.0)
+        def signature(result):
+            return [(point["identity"], point["row"], point["column"],
+                     round(point["depth_mm"], 6))
+                    for point in result["points"]]
+        self.assertEqual(signature(bit1_got), signature(merged),
+                         "bit 1 must be the scene the merged difference kept")
+        # ...and the other half is not the scene: noise, refused, not a
+        # second copy of the card.
+        bit0_expected, bit0_got = results[0]
+        self.assertNotEqual(bit0_got["status"], "reconstructed")
+        self.assertEqual(bit0_got["points"], [])
+
     def test_band_points_survive_the_port(self):
         expected = self.both_ways("lines", 250.0)
         # Bench ground truth, from the m4 sweep: seven lines matched
@@ -9686,6 +9749,9 @@ class MultiSurfaceReconstructParityTests(ReconstructRustParityTests):
         self.skipTest("m4 fixture only")
 
     def test_a_cameras_calibration_routes_both_sides_to_the_same_camera(self):
+        self.skipTest("m4 fixture only")
+
+    def test_camera_bit_routing_matches_the_prototype(self):
         self.skipTest("m4 fixture only")
 
     def test_an_axis_mismatch_refuses_with_the_same_words(self):

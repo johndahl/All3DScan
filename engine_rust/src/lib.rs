@@ -1376,6 +1376,7 @@ mod all3dscan_engine {
         lit_frames: &[PyArrayLike2<'py, u8, AllowTypeChange>],
         ambient_frames: &[PyArrayLike2<'py, u8, AllowTypeChange>],
         control_mean: Option<&PyArrayLike2<'py, f64, AllowTypeChange>>,
+        camera_bit: Option<i32>,
     ) -> PyResult<(
         Vec<pika_tracer::Gray>,
         Vec<pika_tracer::Gray>,
@@ -1391,6 +1392,23 @@ mod all3dscan_engine {
                 ambient_frames.len()
             )));
         }
+        // Per-camera routing, mirroring `tools/pika_scene.py`'s
+        // `analyze(camera_bit=...)`: on a two-camera run the period's
+        // difference is camera-against-camera, the positive half is the
+        // bit1 camera's lines and the negative half the bit0 camera's.
+        // `camera_bit` keeps one half as that camera's single-camera
+        // pattern (and its own buffer as the lit set); None keeps the
+        // historical merged difference.
+        let (clamp, from_ambient) = match camera_bit {
+            None => (false, false),
+            Some(1) => (true, false),
+            Some(0) => (true, true),
+            Some(other) => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "camera_bit must be 0, 1 or None, not {other}"
+                )))
+            }
+        };
         let mut patterns = Vec::new();
         let mut lits = Vec::new();
         let mut shape: Option<(usize, usize)> = None;
@@ -1434,42 +1452,60 @@ mod all3dscan_engine {
             patterns = borrowed
                 .par_iter()
                 .map(|(lit_array, ambient_array)| {
+                    let (bright, dim) = if from_ambient {
+                        (ambient_array, lit_array)
+                    } else {
+                        (lit_array, ambient_array)
+                    };
                     pika_tracer::Gray::new(
-                        lit_array.nrows(),
-                        lit_array.ncols(),
-                        lit_array
+                        bright.nrows(),
+                        bright.ncols(),
+                        bright
                             .iter()
-                            .zip(ambient_array.iter())
-                            .map(|(l, a)| *l as f64 - *a as f64)
+                            .zip(dim.iter())
+                            .map(|(b, d)| {
+                                let diff = *b as f64 - *d as f64;
+                                if clamp { diff.max(0.0) } else { diff }
+                            })
                             .collect(),
                     )
                 })
                 .collect();
             lits = borrowed
                 .par_iter()
-                .map(|(lit_array, _ambient_array)| {
+                .map(|(lit_array, ambient_array)| {
+                    let source = if from_ambient { ambient_array } else { lit_array };
                     pika_tracer::Gray::new(
-                        lit_array.nrows(),
-                        lit_array.ncols(),
-                        lit_array.iter().copied().map(|v| v as f64).collect(),
+                        source.nrows(),
+                        source.ncols(),
+                        source.iter().copied().map(|v| v as f64).collect(),
                     )
                 })
                 .collect();
         } else {
             for (lit_array, ambient_array) in &borrowed {
+                let (bright, dim) = if from_ambient {
+                    (ambient_array, lit_array)
+                } else {
+                    (lit_array, ambient_array)
+                };
                 patterns.push(pika_tracer::Gray::new(
-                    lit_array.nrows(),
-                    lit_array.ncols(),
-                    lit_array
+                    bright.nrows(),
+                    bright.ncols(),
+                    bright
                         .iter()
-                        .zip(ambient_array.iter())
-                        .map(|(l, a)| *l as f64 - *a as f64)
+                        .zip(dim.iter())
+                        .map(|(b, d)| {
+                            let diff = *b as f64 - *d as f64;
+                            if clamp { diff.max(0.0) } else { diff }
+                        })
                         .collect(),
                 ));
+                let source = if from_ambient { ambient_array } else { lit_array };
                 lits.push(pika_tracer::Gray::new(
-                    lit_array.nrows(),
-                    lit_array.ncols(),
-                    lit_array.iter().copied().map(|v| v as f64).collect(),
+                    source.nrows(),
+                    source.ncols(),
+                    source.iter().copied().map(|v| v as f64).collect(),
                 ));
             }
         }
@@ -1491,17 +1527,20 @@ mod all3dscan_engine {
     /// prototype this is pinned against; it stays the harness view.
     ///
     /// `lit_frames` and `ambient_frames` are parallel lists of whole
-    /// GREY frames, one pair per observation. Returns the summary dict
-    /// with the prototype's keys (min_signal, signal_level, line_axis,
-    /// shape, threshold_sweep, lines_per_observation, lines, tracks
-    /// with `repeat`, control, pattern_mean, pattern_max, clipped
-    /// pixels, profile numbers); the recording-derived `meta` fields
-    /// stay with the harness that knows them.
+    /// GREY frames, one pair per observation. `camera_bit` routes the
+    /// period's difference to one IR camera's view (see
+    /// `grays_from_frames`); None keeps the merged difference. Returns
+    /// the summary dict with the prototype's keys (min_signal,
+    /// signal_level, line_axis, shape, threshold_sweep,
+    /// lines_per_observation, lines, tracks with `repeat`, control,
+    /// pattern_mean, pattern_max, clipped pixels, profile numbers); the
+    /// recording-derived `meta` fields stay with the harness that knows
+    /// them.
     #[pyfunction]
     #[pyo3(signature = (lit_frames, ambient_frames, *, min_signal = None,
                         saturated_at = 250.0, min_prominence = 8.0,
                         min_separation = 4, trace = true, tracer = "lines",
-                        control_mean = None))]
+                        control_mean = None, camera_bit = None))]
     fn pika_summarize<'py>(
         py: Python<'py>,
         lit_frames: Vec<PyArrayLike2<'py, u8, AllowTypeChange>>,
@@ -1513,9 +1552,10 @@ mod all3dscan_engine {
         trace: bool,
         tracer: &str,
         control_mean: Option<PyArrayLike2<'py, f64, AllowTypeChange>>,
+        camera_bit: Option<i32>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (patterns, lits, control, width, height) =
-            grays_from_frames(&lit_frames, &ambient_frames, control_mean.as_ref())?;
+            grays_from_frames(&lit_frames, &ambient_frames, control_mean.as_ref(), camera_bit)?;
         let control_given = control_mean.is_some();
         let tracer = tracer.to_owned();
         let summary = py.detach(move || {
@@ -1742,14 +1782,19 @@ mod all3dscan_engine {
     /// scene's device-settings signature - preset and read-back as
     /// sorted JSON, what `_settings_signature` builds in the
     /// prototype; None when the scene carries none, which then only
-    /// matches a calibration carrying none.
+    /// matches a calibration carrying none. `camera_bit` routes the
+    /// period's difference to one IR camera's view before the phase
+    /// runs (see `grays_from_frames`): on a two-camera run each camera
+    /// is summarized and triangulated on its own lines, which is what
+    /// the offline `summaries_by_camera` does per camera. None keeps
+    /// the historical merged difference.
     #[pyfunction]
     #[pyo3(signature = (lit_frames, ambient_frames, calibration, *,
                         min_signal = None, saturated_at = 250.0,
                         min_prominence = 8.0, min_separation = 4,
                         trace = true, tracer = "lines", control_mean = None,
                         distance_mm = None, source = None,
-                        settings_signature = None))]
+                        settings_signature = None, camera_bit = None))]
     fn pika_reconstruct<'py>(
         py: Python<'py>,
         lit_frames: Vec<PyArrayLike2<'py, u8, AllowTypeChange>>,
@@ -1765,9 +1810,10 @@ mod all3dscan_engine {
         distance_mm: Option<f64>,
         source: Option<&str>,
         settings_signature: Option<&str>,
+        camera_bit: Option<i32>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (patterns, lits, control, width, height) =
-            grays_from_frames(&lit_frames, &ambient_frames, control_mean.as_ref())?;
+            grays_from_frames(&lit_frames, &ambient_frames, control_mean.as_ref(), camera_bit)?;
         let text = if calibration.is_instance_of::<pyo3::types::PyString>() {
             let path = calibration.extract::<String>()?;
             std::fs::read_to_string(&path).map_err(|error| {
