@@ -339,7 +339,7 @@
             "problems": [],
             "rejected": {},
             "status": "reconstructed",
-            "within_tolerance": null
+            "within_tolerance": 0.99375
           },
           {
             "capture": "captures/bench10-walk/flat-250mm-r2",
@@ -463,11 +463,11 @@
               "out-of-range": 1
             },
             "status": "reconstructed",
-            "within_tolerance": null
+            "within_tolerance": 0.9784117193523516
           }
         ],
-        "status": "scored",
-        "tolerance_mm": null
+        "status": "validated",
+        "tolerance_mm": 10.0
       },
       "intrinsics": {
         "caveat": "pinhole part of the store calibration; the line shape term absorbs the lens distortion along the line",
@@ -1009,7 +1009,7 @@
           "samples": 1127
         }
       ],
-      "status": "scored",
+      "status": "validated",
       "supported_range_mm": [
         110.0,
         390.0
@@ -1210,7 +1210,7 @@
             "problems": [],
             "rejected": {},
             "status": "reconstructed",
-            "within_tolerance": null
+            "within_tolerance": 0.9992360580595875
           },
           {
             "capture": "captures/bench10-walk/flat-250mm-r2",
@@ -1332,11 +1332,11 @@
             "problems": [],
             "rejected": {},
             "status": "reconstructed",
-            "within_tolerance": null
+            "within_tolerance": 0.9887133182844243
           }
         ],
-        "status": "scored",
-        "tolerance_mm": null
+        "status": "validated",
+        "tolerance_mm": 10.0
       },
       "intrinsics": {
         "caveat": "pinhole part of the store calibration; the line shape term absorbs the lens distortion along the line",
@@ -1870,7 +1870,7 @@
           "samples": 1175
         }
       ],
-      "status": "scored",
+      "status": "validated",
       "supported_range_mm": [
         110.0,
         390.0
@@ -1883,7 +1883,7 @@
   ],
   "intrinsics": null,
   "lines": [],
-  "max_error_mm": null,
+  "max_error_mm": 10.0,
   "model": "per-camera line fits: one `cameras` entry per IR camera, each the ordinary across/A+B/d+shape(t) fit through that camera's own intrinsics",
   "problems": [],
   "settings_signature": "{\"as_read_back\": {\"152\": 0, \"153\": 0, \"156\": 0, \"157\": 0, \"158\": 0, \"178\": 0, \"179\": 0, \"192\": 0, \"2026\": 300, \"219\": 0, \"221\": 0, \"3\": 1, \"6\": 0, \"98\": 0}, \"preset\": \"line-mode-0\"}",
@@ -1985,7 +1985,7 @@
       "samples": 1175
     }
   ],
-  "status": "scored",
+  "status": "validated",
   "supported_range_mm": [
     110.0,
     390.0

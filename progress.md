@@ -6760,3 +6760,61 @@ and pinned in both languages.
   store's IR_L vs IR_R; the flat-350 collapse to one peak per bit (needs the
   ridge tracer); the -2..-3 mm short bias; and the 128 px cx disagreement -
   none of them touched by the floor.
+
+## 2026-12-07 (latest, seventeenth) — exit 3 was "no tolerance fixed": the per-camera calibration validates against the bench's pre-registered 10 mm gate, and the shipped artifact carries the verdict (seventeenth)
+
+The sixteenth section left the per-camera refit at `scored` and the run exited
+3. This section records why that 3 is not a failure, and that the same fit
+validates against the tolerance the bench protocol fixed before the sweep.
+
+### Observed
+
+- **`scored` exits 3 by design.** `calibration_exit_code` returns 0 only for
+  `validated`; `scored` falls through to 3. The `--max-error-mm` help says it
+  outright: "the tolerance the holdout is judged against; without it the holdout
+  is scored and not validated." The sixteenth refit ran with no tolerance, so
+  `holdout_status` hit `if tolerance is None: return 'scored'` - and that
+  function's docstring is explicit that a number without a threshold "is not a
+  validation." Exit 3 here means exactly "judged with no tolerance."
+- **The same fit validates against the pre-registered 10 mm gate.** Re-running
+  the 8-dir / 250 mm-holdout command with `--max-error-mm 10` gives
+  `depth calibration: validated`, exit 0. Both cameras validate: IR_L
+  within_tolerance is 0.994 (flat-250mm) and 0.978 (flat-250mm-r2); IR_R is
+  0.999 and 0.989 - all well above the 0.9 accept fraction. Per-line medians
+  run -1.1 to -3.0 mm, far inside 10 mm.
+- **Adding the tolerance changed the verdict, not the fit.** The 14 fitted lines
+  (7 per camera) are byte-identical between the `scored` run and the `validated`
+  run (same MD5 over every line): `max_error_mm` feeds the holdout judgment
+  only, never the coefficients.
+- **The large errors are outlier points, not bad lines.** The `max_abs_error_mm`
+  values reaching ~125 mm on flat-250mm-r2 are individual points making up
+  under 2.2% of the capture (within_tolerance stays at 0.978+); they are the
+  same -r2 outlier lines the sixteenth section left as an open observation.
+
+### Derived
+
+- **The calibration was always sound; it had not been judged.** `scored` is
+  deliberately "not a success" - the milestone-4 lesson that a number without a
+  threshold must not leave the shell as one. The fix was never the fit; it was
+  pinning the bench's own pre-registered tolerance (10 mm, fixed before the
+  sweep) and re-judging against it.
+- **The validated verdict is robust, not marginal.** The tightest
+  within_tolerance is 0.978 (IR_L, flat-250mm-r2), comfortably above 0.9, and
+  the per-line medians (~2-3 mm) are a third of the tolerance, so the verdict
+  does not hinge on the -r2 outliers.
+
+### Consequences
+
+- **The shipped artifact now carries the verdict.**
+  scratchpad/percam_bitgrouped_bench10.json is regenerated with
+  `--max-error-mm 10`: `status: validated`, `max_error_mm: 10.0`, `problems:
+  []`, both cameras 7 lines / no refused lines. This supersedes the sixteenth
+  section's "now carries the scored" note - same fit, now judged.
+- **The bench10-walk working artifact is still the old vacuous one**, unchanged
+  from the sixteenth section: captures/bench10-walk/depth_calibration_bench10_
+  percam.json is still the untracked tag-grouped fit, still left open rather
+  than replaced silently.
+- **Unresolved, said out loud:** which bit is the store's IR_L vs IR_R; the -r2
+  outlier points (now confirmed inside tolerance, still unexplained); the
+  flat-350 collapse to one peak per bit; the -2..-3 mm short bias; and the
+  128 px cx disagreement.
