@@ -1538,12 +1538,19 @@ CAMERA_TAGS = {3084: 'IR_L', 3340: 'IR_R'}
 # The exposure bit (UVCH field 4) per IR camera, and the store name each is
 # given in the per-camera fit. Every period carries one bit1 buffer and one
 # bit0 buffer, one per physical camera; the bit is exact where the tag is
-# not. Pinned by the cover test, not the tag: covering the left lens darkened
-# every bit0 buffer (bench08 stereo-400-covered-left), so bit0 is the left
-# camera. The bit->IR_L/IR_R store assignment still carries the scanner's-own-
-# view caveat from plan.md and is NOT yet pinned from content (ledger open
-# item); the two store intrinsics are within ~4 px of cx, so a swap moves
-# depth by well under the 2.3 mm holdout, but it should be pinned.
+# not.
+#
+# Pinned twice, independently:
+# - Cover test (physical): covering the left lens darkened every bit0 buffer
+#   (bench08 stereo-400-covered-left), so bit0 is the scanner's left window.
+# - Content (2026-12-07, scratchpad/bit_camera_plane_probe.py): the shipped
+#   store extrinsics must map one bit's reconstructed line points onto the
+#   other bit's measured line columns. bit0=IR_L predicts them to 6.6-9.9 px
+#   rms on flat-150/200 mm; the flipped assignment misses by 555-869 px rms
+#   (the 68 mm baseline projected at those distances) - a ~70-90x margin,
+#   four captures, no free geometry. The scanner's-own-view caveat that kept
+#   this open is closed: the store's IR_L is the left window under the same
+#   convention as the cover run.
 CAMERA_BITS = {0: 'IR_L', 1: 'IR_R'}
 
 PER_CAMERA_MODEL = 'per-camera line fits: one `cameras` entry per IR '\
@@ -1628,12 +1635,13 @@ def summaries_by_camera(paths, control=None, min_signal=None,
     progress.md 2026-12-07. The notes report per capture how many
     observations each camera got.
 
-    The bit-to-store-camera name mapping (CAMERA_BITS) is pinned by the
-    cover test, not the tag: covering the left lens darkened every bit0
-    buffer (bench08 stereo-400-covered-left), so bit0 is the left camera.
-    Which store entry that is (IR_L vs IR_R) still carries the scanner's-own-
-    view caveat from plan.md and is NOT yet pinned from content; see the
-    ledger.
+    The bit-to-store-camera name mapping (CAMERA_BITS) is pinned twice:
+    the cover test (covering the left lens darkened every bit0 buffer,
+    bench08 stereo-400-covered-left, so bit0 is the left camera) and, from
+    content, the store-extrinsics column prediction test of
+    scratchpad/bit_camera_plane_probe.py (bit0=IR_L predicts the other
+    camera's line columns to ~7-10 px rms; flipped, ~555-869 px). See the
+    ledger section "The bit->camera mapping, pinned from content".
     """
     by_camera = {}
     notes = []

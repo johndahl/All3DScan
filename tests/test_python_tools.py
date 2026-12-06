@@ -5035,6 +5035,153 @@ class PikaSceneTests(unittest.TestCase):
         self.assertEqual(spans, [(10, 59, 20), (10, 59, 90)])
 
 
+class PikaCameraBitMappingTests(unittest.TestCase):
+    """The exposure bit -> IR camera mapping is pinned from content.
+
+    `pika_depth.CAMERA_BITS` says bit 0 is the store's IR_L and bit 1 the
+    IR_R. Two independent measurements back it, and this class pins both the
+    constant and the evidence that could catch a future swap:
+
+    - Cover test (physical): covering the left lens darkened every bit0
+      buffer (bench08 stereo-400-covered-left), so bit0 is the scanner's
+      left window.
+    - Content (2026-12-07): the shipped store's intrinsics/extrinsics are
+      ground truth. Reconstruct each bit's scene in its own camera frame,
+      map one bit's line points through `left_to_right` into the other
+      camera, and project with the store's Brown model. The correct
+      assignment reproduces the other camera's measured line columns to
+      ~7-10 px rms on the bench10 walk (the residual is the known
+      distortion-ignoring back-projection and depth bias); the flipped
+      assignment misses by the 68 mm baseline projected at those distances,
+      555-869 px rms. The measurement below re-runs on flat-150mm and
+      flat-200mm and demands a 10x margin - observed margins are 55-88x.
+
+    The tag (UVCH field 1) is not the key: it flips within a capture and
+    inverts between captures (progress.md 2026-12-07). The bit is exact.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.depth = load_module("pika_depth_for_camera_bits",
+                                ROOT / "tools" / "pika_depth.py")
+
+    def test_camera_bits_constant(self):
+        self.assertEqual(self.depth.CAMERA_BITS, {0: 'IR_L', 1: 'IR_R'})
+
+    def test_the_shipped_calibration_uses_the_same_mapping(self):
+        cal = json.loads((ROOT / "calibrations"
+                          / "pika_per_camera_bench10.json").read_text())
+        self.assertEqual([c["name"] for c in cal["cameras"]], ["IR_L", "IR_R"])
+        self.assertEqual(len(cal["camera_notes"]), len(cal["camera_notes"]))
+        for note in cal["camera_notes"]:
+            bits = {name: info["bit"] for name, info in note["cameras"].items()}
+            self.assertEqual(bits, {"IR_L": 0, "IR_R": 1}, note["capture"])
+
+    def _measure(self, capture):
+        """Column-prediction residuals for both assignments on one capture.
+
+        Returns (h1_rms, h2_rms) in pixels: H1 is bit0=IR_L, H2 bit0=IR_R.
+        """
+        replay = load_module("pika_replay_for_camera_bits",
+                             ROOT / "tools" / "pika_replay.py")
+        try:
+            import all3dscan_engine as engine
+        except ImportError:
+            raise unittest.SkipTest("all3dscan_engine not installed")
+        cal = json.loads((ROOT / "calibrations"
+                          / "pika_per_camera_bench10.json").read_text())
+        store = json.loads((ROOT / "resources"
+                            / "pika_stereo_store.json").read_text())
+        rot = np.array(store["left_to_right"]["rotation"]).reshape(3, 3)
+        trans = np.array(store["left_to_right"]["translation"])
+        cams = {"IR_L": store["ir_left"], "IR_R": store["ir_right"]}
+        distance = next((s["distance_mm"] for s in cal.get("sources") or []
+                         if s.get("capture") == capture), None)
+
+        recording = replay.load_recording(str(ROOT / capture))
+        buffers = []
+        for entry in sorted(recording["entries"], key=lambda e: e["index"]):
+            bit = replay.exposure_slot(entry)
+            if bit is None:
+                continue
+            image = np.frombuffer(replay.buffer_of(recording, entry),
+                                  np.uint8).reshape(960, 1280)
+            buffers.append((bit, image))
+        pairs = []
+        i = 0
+        while i + 1 < len(buffers):
+            lo, hi = sorted((buffers[i], buffers[i + 1]), key=lambda b: b[0])
+            if lo[0] != hi[0]:
+                pairs.append((lo[1], hi[1]))  # (bit0 buffer, bit1 buffer)
+                i += 2
+            else:
+                i += 1
+        self.assertGreaterEqual(len(pairs), 8,
+                                "%s: not enough usable periods" % capture)
+
+        def cloud_of(bit, half):
+            cam = next(c for c in cal["cameras"] if c["name"] == half)
+            single = {"axis": cal.get("axis"), "lines": cam["lines"],
+                      "intrinsics": cam["intrinsics"], "cameras": []}
+            path = ROOT / "scratchpad" / ("_bit_pin_cal_%s.json" % half)
+            path.write_text(json.dumps(single))
+            try:
+                result = engine.pika_reconstruct(
+                    [hi for _lo, hi in pairs], [lo for lo, _hi in pairs],
+                    str(path), tracer="lines", distance_mm=distance,
+                    source="camera-bit pin", camera_bit=bit)
+            finally:
+                path.unlink(missing_ok=True)
+            groups = {}
+            for p in result.get("points") or []:
+                if p.get("x_mm") is not None:
+                    groups.setdefault(p["identity"], []).append(p)
+            return groups
+
+        g0, g1 = cloud_of(0, "IR_L"), cloud_of(1, "IR_R")
+        self.assertTrue(g0 and g1, "%s: a bit reconstructed nothing" % capture)
+        measured = {0: {i: float(np.median([q["column"] for q in g]))
+                        for i, g in g0.items()},
+                    1: {i: float(np.median([q["column"] for q in g]))
+                        for i, g in g1.items()}}
+
+        def residuals(src_bit, tgt_bit):
+            deltas = []
+            for identity, group in sorted(g0.items() if src_bit == 0
+                                          else g1.items()):
+                if identity not in measured[tgt_bit]:
+                    continue
+                preds = []
+                for q in group:
+                    p = np.array([q["x_mm"], q["y_mm"], q["z_mm"]]) @ rot.T + trans
+                    xn, yn = p[0] / p[2], p[1] / p[2]
+                    r2 = xn * xn + yn * yn
+                    k = cams["IR_R"]["distortion"]
+                    f = 1.0 + k[0] * r2 + k[1] * r2 ** 2 + k[2] * r2 ** 3
+                    preds.append(cams["IR_R"]["cx"] + cams["IR_R"]["fx"] * xn * f)
+                deltas.append(float(np.median(preds)) - measured[tgt_bit][identity])
+            arr = np.array(deltas)
+            return float(np.sqrt((arr ** 2).mean()))
+
+        # H1: bit0 is IR_L, so bit0's cloud maps through left_to_right onto
+        # bit1's (IR_R) measured columns. H2: bit1 is IR_L, so bit1's cloud
+        # maps onto bit0's (IR_R) columns.
+        return (residuals(0, 1), residuals(1, 0))
+
+    def test_store_extrinsics_predict_bit0_as_ir_l(self):
+        for capture in ("captures/bench10-walk/flat-150mm",
+                        "captures/bench10-walk/flat-200mm"):
+            if not (ROOT / capture).is_dir():
+                raise unittest.SkipTest("%s not on disk" % capture)
+            with self.subTest(capture=capture):
+                h1, h2 = self._measure(capture)
+                self.assertLess(h1, 20.0,
+                                "bit0=IR_L stopped predicting the columns")
+                self.assertGreater(h2 / max(h1, 1e-9), 10.0,
+                                   "the flipped assignment is no longer "
+                                   "distinguishable from bit0=IR_L")
+
+
 class PikaDistanceSweepTests(unittest.TestCase):
     """The bench driver that walks the distance sweep the scene fit needs.
 

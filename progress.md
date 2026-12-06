@@ -7247,3 +7247,72 @@ fragment set matches by position; a hopping one falls back to rank.
   is to be a usable live scene, fragment choice per line (longest? nearest?)
   is a design question, not made here.
 - Everything the twentieth through twenty-second sections left open.
+
+## 2026-12-07 (latest, twenty-fourth) — the bit->camera mapping is pinned from content: the store's own extrinsics predict bit0 as IR_L to ~7-10 px, and the flipped assignment misses by the baseline (twenty-fourth)
+
+The fourteenth section left one link of the chain open, verbatim: "the
+bit-to-store name assignment has not yet been pinned from content, and tags
+cannot do it." The cover test says bit0 is the scanner's physical left
+window; the store names its IR_L the scanner's left window; but joining those
+two crossed a viewpoint frame and was an inference, not a measurement. This
+section closes it with the store as ground truth and no new capture.
+
+### Observed
+
+- **The test.** `scratchpad/bit_camera_plane_probe.py` reconstructs each
+  exposure bit's scene in its own camera frame (single-camera calibration per
+  bit, so the rich-cloud selector is out of the loop and the geometry under
+  test is exactly the assignment under test), maps one bit's reconstructed
+  line points through the store's `left_to_right` into the other camera, and
+  projects with the store's full Brown model. The correct assignment must
+  reproduce the other camera's measured line columns; the flipped assignment
+  applies the transform the wrong way round and misses by the 68 mm baseline
+  projected at the working distance.
+- **Measured, flat-150mm / flat-150mm-r2 / flat-200mm / flat-200mm-r2:**
+  H1 (bit0=IR_L) predicted-vs-measured column residual **9.9 / 9.8 / 6.6 /
+  6.6 px rms** (max 12.4 px); H2 (bit0=IR_R) **868.7 / 869.4 / 554.8 / 555.1
+  px rms** (max ~901 px). Margin **88x / 88x / 84x / 84x**, four captures, no
+  free geometry. The residual band under H1 is the known distortion-ignoring
+  back-projection (`to_xyz` is pinhole) plus the -2..-3 mm depth bias, not a
+  mapping error.
+- **Card-plane cross-check** (the weaker, independent test, kept in the
+  probe): bit0's cloud mapped through `left_to_right` lands on bit1's fitted
+  card plane to 2.6-3.7 mm rms; flipped, 6.5-6.7 mm. The plane test alone is
+  only ~2x, because the card sits near-perpendicular to the baseline
+  translation and slides along its own plane; the column test is the decisive
+  one and the plane test agrees with it on every capture.
+- **Live corroboration.** The strafe run `debug_logs/live-2026-12-06-225719`
+  (94 results) pairs `(bit, camera)` as `(0, IR_L) x 71`, `(1, IR_R) x 18`,
+  and `(0, IR_R) x 5`. Under the now-pinned mapping bit0 *is* IR_L, so those
+  five `(0, IR_R)` jobs are the engine's rich-cloud selector flipping to the
+  other half on a bit-0 scene - not a mapping disagreement. Had the mapping
+  been inverted, the bit-0 jobs would have preferred IR_R systematically.
+- **Pinned in code.** `pika_depth.CAMERA_BITS = {0: 'IR_L', 1: 'IR_R'}` keeps
+  its value; its comment and the `summaries_by_camera` docstring now cite this
+  measurement and drop the "NOT yet pinned from content" caveat. New
+  `PikaCameraBitMappingTests` (3 tests) pins the constant, the shipped
+  calibration's per-capture bit assignment, and re-runs the column-prediction
+  measurement on flat-150mm and flat-200mm, demanding H1 < 20 px and an H2/H1
+  margin > 10x (observed 84-88x). Battery: 736 tests OK (skipped=11), up from
+  733.
+
+### Derived
+
+The store's IR_L is the left window under the same convention as the cover
+run, so the scanner's-own-view caveat that kept the mapping open is closed.
+The bit is the exact camera key and the tag remains a noisy label; nothing
+here changes that. The five `(0, IR_R)` strafe jobs are the selector, and
+they are the concrete case the pending bit-aware selection change (restrict
+`reconstruct_scene` to the camera matching `camera_bit`) is meant to remove.
+
+### Unresolved, said out loud
+
+- The mapping is pinned for the bench10 walk's two cameras at 150-200 mm;
+  the 350 mm capture needs the ridge tracer and was not part of this test.
+- Bit-aware selection in the engine is still not implemented; this section
+  supplies the mapping it needs, not the change itself.
+- The fallback display policy (bit0 traces nothing: fall back to IR_R vs
+  hold the last good view) is still open.
+- Merging the two cameras and the Milestone-12 item-7 agreement check remain
+  blocked on nothing now except their own work; the mapping prerequisite is
+  met.
