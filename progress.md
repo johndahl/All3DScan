@@ -6908,3 +6908,101 @@ bench operator already saved.
   auto-discovers `captures/m4`'s older calibration instead of the validated
   per-camera one (`_discover_live_calibration`); which bit is the store's
   IR_L vs IR_R; and everything the seventeenth section left open.
+
+## 2026-12-07 (latest, nineteenth) — a scene that placed part of its tracks is no longer refused whole, and the live window defaults to the repo's validated per-camera calibration (nineteenth)
+
+The eighteenth section left two things open, and this section closes both.
+The four still-refused live recordings were called "fix (2) territory
+(partial placement with a reported drop count), an operator call", and the
+app was still auto-discovering `captures/m4`'s older single-view calibration
+instead of the validated per-camera one. The operator made the call: partial
+placement, with the drops reported. This section records the fix, the
+calibration default, and what each does and does not change.
+
+### Fix (2): partial placement with a reported drop count
+
+**Derived** from the eighteenth section's diagnosis: the strafe refusal was
+the all-or-nothing identity policy meeting the failure it was written to
+catch. One traced fragment no surface could place threw away every placed
+track with it. The fix keeps the placed tracks, drops the rest, and says how
+many and which.
+
+- **The anchor walk returns a partial assignment.** `match_tracks_multi_surface`
+  (prototype) and `walk_one_surface` / `match_tracks_multi_surface` (engine)
+  now return the assignment when at least one track placed, and `None` only
+  when nothing did. A surface round that places nothing stops the walk and
+  keeps what the earlier rounds placed; the final guard refuses only when
+  *nothing* was decoded.
+- **Dropped tracks are reported, not rejected.** A track with no identity
+  never had a depth to invert, so it is counted in `matching["dropped"]` and
+  named in `matching["dropped_ids"]` (sorted, deduped), and never appears in
+  `rejected` with a reason. The point loop skips it. Both `matching` dicts and
+  the port carry the new keys, so the parity gate compares them.
+- **A scene that placed nothing is refused exactly as before.** Both refusal
+  strings are gated on `not partial`, and the rank fallback only runs when the
+  scene is not a partial. A scene placed wholly by the strict walk is
+  untouched. So every existing calibration, gate and refusal string stays
+  byte-identical for the scenes it can already place - which the m4 flat-card
+  pins and the calibration replay still confirm.
+- **The rank fallback still wins over the drop report.** When the traced ranks
+  equal the fitted names, the rank assignment replaces the partial matcher's,
+  so `rank_used` is tested before `partial` in both languages and the drop
+  text does not belong in that message.
+- **The window says what the cloud lost.** The preview warning carries
+  "Dropped N tracked lines (...): position matching could not place them on
+  the calibration" over a partial cloud, and the debug log records
+  `dropped` / `dropped_ids`, so a replayed partial result tells the operator
+  what it lost instead of the scene being refused whole.
+
+### The live window defaults to the validated per-camera calibration
+
+**Observed:** `calibrations/pika_per_camera_bench10.json` is the repo's only
+`status: validated` per-camera fit (accept_fraction 0.9, max_error_mm 10.0,
+IR_L + IR_R, line-0..line-6 each, fitted on the bench10-walk flats at
+150/200/300/350 mm, scored on held-out 250 mm). It used to live in the wiped
+scratchpad. It is now committed in a tracked `calibrations/` directory with a
+README, and `_discover_live_calibration` offers it first, falling back to the
+captures/m4 single-view fit only if it is absent. A calibration chosen by hand
+or by an earlier connect still wins - this is only the fallback.
+
+### Pins, at the layers the operator touches
+
+- **Engine:** `a_track_no_surface_can_place_is_dropped_and_reported` (with the
+  `curve_track_summary` helper): two of three tracks placed come back as
+  points with `dropped=1` and `dropped_ids` naming the third, status
+  reconstructed; a stranded scene under a two-line calibration is still
+  refused with "no fit for".
+- **Prototype:** `test_a_scene_that_traced_an_unfitted_line_drops_it_and_
+  reconstructs` (re-pinned from the old all-or-nothing refusal): a line the
+  calibration never fitted drops, the rest reconstruct.
+- **Window:** `test_the_warning_reports_dropped_tracks`; **log:**
+  `test_a_partial_result_logs_what_was_dropped`.
+- **Calibration:** `test_discovery_offers_the_validated_per_camera_
+  calibration`: a fresh window discovers the committed default, and a
+  hand-chosen calibration is kept.
+- **Parity:** the new `matching` keys are compared on both sides; the
+  fully-placed m4 scenes still match clause for clause.
+
+### Verdict
+
+Engine 203 passed / 3 ignored (the new pin included); `tests.test_python_tools`
+461 OK (11 skipped); `test_app` 225 OK; `test_pika_preview` 30 OK;
+`test_debug_log` 13 OK. Four commits: the engine (`7500428`), the prototype +
+window readouts (`0fd4316`), the calibration default (`500d9f4`), and this
+ledger.
+
+### Unresolved, said out loud
+
+- **Fix (2) is implemented and pinned but not re-run on the hardware.** The
+  live window on a strafing scanner has not been re-run, and the four
+  still-refused recordings (`frames-666..669`) have not been re-replayed
+  through the partial path. The fix is derived from the diagnosis and pinned
+  at every layer, but "the strafe now reconstructs" is not yet observed.
+- **A cross-language partial-scene parity pin is not constructible from the
+  m4 fixture.** `flat-250mm` places every track (`matched == traced`), so no
+  existing parity scene drops a track. The partial contract is pinned by the
+  engine's synthetic test and the prototype's capture test separately, not by
+  one shared partial scene run both ways.
+- **Which bit is the store's IR_L vs IR_R** is still open (bit 0 = left camera
+  is pinned by `bench08 stereo-400-covered-left`, but the store entry is not).
+- Everything the eighteenth section left open.
