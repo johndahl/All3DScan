@@ -1871,6 +1871,7 @@ mod all3dscan_engine {
         for point in &reconstruction.points {
             let entry = PyDict::new(py);
             entry.set_item("identity", &point.identity)?;
+            entry.set_item("track_id", point.track_id)?;
             entry.set_item("along", point.along)?;
             entry.set_item("across", point.across)?;
             entry.set_item("row", point.row)?;

@@ -89,19 +89,28 @@ Frames are kept only for warned results; every attempt logs a line. At most
 
 
 def _line_summary(points):
-    """One entry per reconstructed line: how many points it made, and the
-    mean depth and pixel position of them.
+    """One entry per reconstructed line: how many points it made, the mean
+    depth and pixel position of them, and the fragments that fed it.
 
     A live result already carries every point's line identity and depth, but
     the record used to keep only counts. "The distance between the
     reconstructed lines changes" is a question about *which line's* depth
     moved, so consecutive log lines can now be diffed per identity: a line's
     mean depth jumping, a line appearing or vanishing, or identities being
-    reassigned all show up here without opening a frame. Defensive by the
-    module's rule - a point missing a field skips it, never raises into the
-    window.
+    reassigned all show up here without opening a frame.
+
+    The per-line mean is also a trap on a multi-surface scene. A fan line
+    that crosses the bucket's front wall, rim and interior is fed by several
+    traced fragments at different depths, and the single mean the window
+    draws sits between them and drifts as the fragment mix changes - so "the
+    line moved" can really be "a different fragment of the line is being
+    drawn". Each line therefore also carries its fragments' own depths and
+    pixel spans (keyed by the engine's `track_id`), which is what tells the
+    two apart. Defensive by the module's rule - a point missing a field
+    skips it, never raises into the window.
     """
     totals: dict = {}
+    fragments: dict = {}
     for point in points:
         identity = str(point.get("identity") or "")
         entry = totals.setdefault(identity, {
@@ -117,6 +126,35 @@ def _line_summary(points):
             if value is not None:
                 entry[key + "_sum"] += float(value)
                 entry[key + "_n"] += 1
+        track_id = point.get("track_id")
+        if track_id is None:
+            continue
+        by_track = fragments.setdefault(identity, {})
+        fragment = by_track.setdefault(track_id, {
+            "track_id": track_id, "n": 0,
+            "depth_sum": 0.0, "depth_n": 0,
+            "depth_min": None, "depth_max": None,
+            "row_min": None, "row_max": None,
+            "column_min": None, "column_max": None,
+        })
+        fragment["n"] += 1
+        depth = point.get("depth_mm")
+        if depth is not None:
+            depth = float(depth)
+            fragment["depth_sum"] += depth
+            fragment["depth_n"] += 1
+            fragment["depth_min"] = (depth if fragment["depth_min"] is None
+                                     else min(fragment["depth_min"], depth))
+            fragment["depth_max"] = (depth if fragment["depth_max"] is None
+                                     else max(fragment["depth_max"], depth))
+        for axis in ("row", "column"):
+            value = point.get(axis)
+            if value is None:
+                continue
+            value = float(value)
+            low, high = fragment[axis + "_min"], fragment[axis + "_max"]
+            fragment[axis + "_min"] = value if low is None else min(low, value)
+            fragment[axis + "_max"] = value if high is None else max(high, value)
     summary = []
     for identity in sorted(totals):
         entry = totals[identity]
@@ -127,6 +165,30 @@ def _line_summary(points):
                       if entry["row_n"] else None)
         row["column"] = (round(entry["column_sum"] / entry["column_n"], 1)
                          if entry["column_n"] else None)
+        by_track = fragments.get(identity)
+        if by_track:
+            row["fragments"] = []
+            for track_id in sorted(by_track):
+                fragment = by_track[track_id]
+                depth_n = fragment["depth_n"]
+                row["fragments"].append({
+                    "track_id": fragment["track_id"],
+                    "n": fragment["n"],
+                    "depth_mm": (round(fragment["depth_sum"] / depth_n, 3)
+                                 if depth_n else None),
+                    "depth_min": (round(fragment["depth_min"], 3)
+                                  if fragment["depth_min"] is not None else None),
+                    "depth_max": (round(fragment["depth_max"], 3)
+                                  if fragment["depth_max"] is not None else None),
+                    "row_min": (round(fragment["row_min"], 1)
+                                if fragment["row_min"] is not None else None),
+                    "row_max": (round(fragment["row_max"], 1)
+                                if fragment["row_max"] is not None else None),
+                    "column_min": (round(fragment["column_min"], 1)
+                                   if fragment["column_min"] is not None else None),
+                    "column_max": (round(fragment["column_max"], 1)
+                                   if fragment["column_max"] is not None else None),
+                })
         summary.append(row)
     return summary
 

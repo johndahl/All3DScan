@@ -213,6 +213,41 @@ class DebugLogReplayTests(unittest.TestCase):
         self.assertEqual(lines["line-1"]["n"], 1)
         self.assertEqual(lines["line-1"]["depth_mm"], 310.5)
 
+    def test_a_line_split_across_fragments_keeps_each_one(self):
+        # The bucket's internal motion is a line whose fragments straddle
+        # two surfaces: the per-line mean sits between them and drifts as
+        # the mix changes, so "the line moved" can really be "a different
+        # fragment of the line is being drawn". The record keeps the
+        # fragments apart - one identity, two track_ids, two depths - to
+        # tell the two apart.
+        import json
+        log = pika_debug_log.LiveDebugLog(root=self.root)
+        preview = clean_preview()
+        preview["result"]["points"] = [
+            {"identity": "line-1", "track_id": 3, "depth_mm": 219.0,
+             "row": 420.0, "column": 500.0},
+            {"identity": "line-1", "track_id": 3, "depth_mm": 219.5,
+             "row": 430.0, "column": 502.0},
+            {"identity": "line-1", "track_id": 7, "depth_mm": 260.0,
+             "row": 510.0, "column": 505.0},
+        ]
+        log.log_result(self.periods, "some/cal.json", preview, 0.2)
+        record = json.loads((log.session_dir / "log.jsonl").read_text())
+        lines = {entry["identity"]: entry for entry in record["lines"]}
+        # the mean the window draws sits between the two surfaces ...
+        self.assertEqual(lines["line-1"]["depth_mm"], 232.833)
+        # ... but the fragments are kept apart, each at its own depth.
+        fragments = lines["line-1"]["fragments"]
+        self.assertEqual([f["track_id"] for f in fragments], [3, 7])
+        self.assertEqual(fragments[0]["depth_mm"], 219.25)
+        self.assertEqual(fragments[0]["n"], 2)
+        self.assertEqual(fragments[0]["row_min"], 420.0)
+        self.assertEqual(fragments[0]["row_max"], 430.0)
+        self.assertEqual(fragments[1]["depth_mm"], 260.0)
+        self.assertEqual(fragments[1]["n"], 1)
+        self.assertEqual(fragments[1]["row_min"], 510.0)
+        self.assertEqual(fragments[1]["row_max"], 510.0)
+
     def test_points_without_depth_still_log_a_line_entry(self):
         # Defensive by the module's rule: a depth-only or field-less point
         # must not raise into the window, it just logs a null mean.

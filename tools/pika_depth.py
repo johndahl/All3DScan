@@ -1998,6 +1998,11 @@ def _reconstruct_single_camera(summary, calibration, distance_mm=None,
             support = fit.get('along_support')
             point = {
                 'identity': identity,
+                # The tracer's fragment id, not the line's: a line can be fed
+                # by several fragments landing on different surfaces, and the
+                # debug log groups points by this to tell a line that moved
+                # from a different fragment of the line being drawn.
+                'track_id': track.get('id'),
                 'along': along,
                 'across': across,
                 'row': along if axis == 'vertical' else across,

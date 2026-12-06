@@ -976,6 +976,14 @@ pub fn match_tracks_multi_surface(
 #[derive(Clone, Debug)]
 pub struct ReconPoint {
     pub identity: String,
+    /// The traced fragment (track) this point came from - the tracer's
+    /// own id, unique within the scene (tracks are numbered in order of
+    /// their middle). One line can be fed by several fragments landing on
+    /// different surfaces, so this lets a consumer split a line's points
+    /// back into the fragments that made them. The bucket's "internal
+    /// motion" is lines whose fragments hop between surfaces while the
+    /// single reported mean sits between them (progress.md 2026-12-07).
+    pub track_id: usize,
     pub along: f64,
     pub across: f64,
     pub row: f64,
@@ -1341,6 +1349,7 @@ pub fn reconstruct(
             let point_axis = axis == "vertical";
             let mut point = ReconPoint {
                 identity: fit.identity.clone(),
+                track_id: track.id,
                 along,
                 across,
                 row: if point_axis { along } else { across },
@@ -2014,6 +2023,43 @@ mod tests {
         assert_eq!(none.status, "refused");
         assert!(none.problems.iter().any(|p| p.contains("no fit for")),
                 "{:?}", none.problems);
+    }
+
+    #[test]
+    fn each_point_knows_the_fragment_that_made_it() {
+        // The bucket's internal motion is a line fed by several fragments
+        // landing on different surfaces, so every point carries the
+        // tracer's fragment id: a consumer can split a line's points back
+        // into the fragments that made them, instead of reading one mean
+        // that drifts as the fragment mix changes. The ids are the
+        // tracer's own, not a renumbering.
+        let lines = vec![
+            line("line-0", 100.0, 5000.0, (0.0, 999.0)),
+            line("line-1", 200.0, 5000.0, (0.0, 999.0)),
+        ];
+        let calibration = Calibration {
+            axis: Some("horizontal".to_string()),
+            settings_signature: None,
+            lines,
+            intrinsics: None,
+            distances: vec![150.0, 250.0, 350.0],
+            cameras: Vec::new(),
+        };
+        // Two fragments, each placed on its own line (track 0 -> line-0 at
+        // across 120, track 1 -> line-1 at 220), two rows each.
+        let summary = curve_track_summary(&[(0, 120.0), (1, 220.0)]);
+        let got = reconstruct(&summary, &calibration, Some(250.0), Some((1280, 960)), "test", None);
+        assert_eq!(got.status, "reconstructed");
+        assert_eq!(got.points.len(), 4);
+        let mut by_fragment: Vec<(String, usize)> = got.points.iter()
+            .map(|p| (p.identity.clone(), p.track_id)).collect();
+        by_fragment.sort();
+        assert_eq!(by_fragment, vec![
+            ("line-0".to_string(), 0usize),
+            ("line-0".to_string(), 0usize),
+            ("line-1".to_string(), 1usize),
+            ("line-1".to_string(), 1usize),
+        ]);
     }
 
     #[test]

@@ -7451,3 +7451,106 @@ against is the five flips, with zero inverse `(1, IR_L)` flips.
   every job, and the run cannot answer C1. That is stated as a precondition,
   not pinned in code - the window offers the per-camera fit automatically, so
   the wrong file is an operator slip, and BENCH-11 tells the operator to check.
+
+## 2026-12-07 (latest, twenty-seventh) — the strafe confirms the flip fix on hardware (BENCH-11 passes), and the bucket's residual internal motion gets its first instrumentation: every point now carries the fragment that made it (twenty-seventh)
+
+### The strafe run, against gates fixed before it was run (BENCH-11)
+
+The operator strafed the scanner: `debug_logs/live-2026-12-07-000124` — 93
+results over 28 s, two kept frame recordings. BENCH-11's gates, fixed in the
+twenty-sixth section before any log was read:
+
+- C1 `(camera_bit=0, camera="IR_R") = 0` — **met** (it was 5 pre-fix).
+- C2 `(camera_bit=1, camera="IR_L") = 0` — **met**.
+- C3 routed jobs a clear majority — **met**, 93/93 routed: `(0, IR_L) x59`,
+  `(1, IR_R) x34`.
+
+Status `preview x91 / refused x2`. The calibration is
+`calibrations/pika_per_camera_bench10.json`, status `validated`, so BENCH-11's
+precondition (P2/P3) held. The twenty-fifth section's bit-aware selection is
+confirmed on hardware: a routed scene reconstructs its own camera's half.
+**Observed.**
+
+The two refusals are both `camera_bit=0`, `points 0`, and the problem text
+reads "this scene traced line-7..line-13, which the calibration has no fit for
+(it was fitted on line-0..line-6)" — the known BENCH-10 line-coverage gap, not
+a camera bug. Of the 92 displayed-camera transitions, 5 changed the displayed
+camera; reading the worker's display policy (`gui_python/app.py` ~779-786), a
+`(1, IR_R)` job means IR_L traced zero points and the view fell back to IR_R —
+not a flip. The fallback-display question stays open; this log cannot answer
+it.
+
+### The residual symptom, and what the code says about it
+
+The operator reports the live cloud still shows "strange internal motion of
+reconstructed lines close to the bucket" — more precisely, "the lower part of
+lines moved diagonally upwards occasionally. More than one line at a time.
+Sometimes only one."
+
+This is separate from the (fixed) pane swap. The prior static bucket run
+(`live-2026-12-06-225141`, twenty-second section) showed **discrete multi-state
+depths per line**: line-1 took {219, 260} mm about 41 mm apart; line-3
+{221, 252, 269, 289}; line-4 six states. Discreteness is the discriminating
+evidence: a flat card holds inside 0.2 mm, so the bucket's line depths are not
+smooth averaging — the fragment set switches wholesale between surfaces, and 3-4
+lines switch together because the surface rounds share one track pool.
+
+**Derived** (from code, `engine_rust/src/pika_reconstruct.rs`): what the window
+draws per line identity is the **mean of every point triangulated for that
+line** (`gui_python/pika_debug_log.py` `_line_summary`, `depth_sum/depth_n`). A
+line fed by fragments on two surfaces (the bucket's near wall and its far
+wall/opening) gets a mean that sits between them and drifts as the fragment mix
+changes. So "the line moved" can be "a different fragment of the line is being
+drawn." The mechanism is pinned; **what drives the hop** — why fragments land on
+different surfaces frame to frame — is **not confirmed**.
+
+The strafe log's per-line spreads conflate with the strafe motion itself, so
+they cannot isolate the cause; and the prior bucket runs kept **no frames**,
+while the strafe run's two kept recordings belong to the two *refused* jobs. So
+the surface-hopping hypothesis cannot be tested on existing pixels — only with
+new instrumentation and a stationary run.
+
+### The instrumentation: every point carries the fragment that made it
+
+To turn "the line moved" into "a different fragment is being drawn", the
+tracer's per-scene fragment id now rides on every reconstructed point:
+
+- `engine_rust/src/pika_reconstruct.rs`: `ReconPoint` gains `track_id: usize`,
+  set from `track.id` — the tracer's own fragment number. `identity` is the
+  fitted line; many fragments map to one line, and that many-to-one is exactly
+  what the instrumentation exposes.
+- `engine_rust/src/lib.rs`: the point dict exposes `track_id`.
+- `tools/pika_depth.py` (the prototype and the offline path): the point dict
+  gains `track_id` from `track.get('id')` — the Python tracer numbers fragments
+  the same way (`kept.sort(key=mid)` then `track['id'] = number`), so the two
+  agree.
+- `gui_python/pika_debug_log.py`: `_line_summary` keeps, per identity, a
+  `fragments` list — one entry per `track_id` with `n`, mean/min/max depth and
+  row/column spans. The per-line mean still rides (the window draws it); the
+  fragments sit beside it.
+
+Pinned:
+
+- Rust `each_point_knows_the_fragment_that_made_it`: two fragments placed on
+  their own lines carry their tracer ids into the points.
+- Python `test_a_line_split_across_fragments_keeps_each_one`: one identity, two
+  track_ids, two depths — the record keeps the fragments apart instead of one
+  drifting mean.
+- The parity battery now compares `track_id` values on real captures
+  (flat-250 and friends), so the engine's exposure and the prototype's agree.
+
+Battery: Rust 206 lib tests (0 failed); Python 739 OK (skipped=11). The live
+path (`gui_python/pika_preview.py` ~400) runs the reconstruction in the engine
+whole and stores it as the preview's `result`, so the window's debug log reads
+engine points carrying `track_id`.
+
+### What this sets up, and what it does not settle
+
+- The next move is one short **stationary** bucket run: if line-1 carries
+  fragments at both 219 and 260 mm and the reported mean follows the mix,
+  fragment hopping is confirmed on pixels. **Not yet run** — it needs the
+  scanner.
+- The driver of the hop (why fragments land on different surfaces) is
+  **unresolved**. The instrumentation exposes it; it does not explain it.
+- The fallback display question (the hand-off to IR_R mid-strafe) stays open;
+  this log cannot answer it.
