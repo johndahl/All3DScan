@@ -2591,14 +2591,20 @@ class PikaPreviewTests(unittest.TestCase):
         )
 
     def test_the_device_slots_hold_the_panes_while_arrival_order_wanders(self):
-        """The device's own exposure numbers are what the panes follow.
+        """The two different exposure slots are the two cameras, and the lower
+        one holds the top pane.
 
         Measured over 210 periods on the bench unit, the exposure that arrives
         first changes 108 times: the stream hands the two halves over in no
-        settled order at all. The number stamped on each half does not move. So
-        the preview puts a slot in a pane and leaves it there, and carries the
-        swap into the difference so it always reads the right pane minus the
-        left one, however the pair happened to turn up."""
+        settled order at all. But a period whose two slots differ is the Pika's
+        two IR cameras, not a lit and an unlit half of one camera, so which
+        half is brighter is not the question - two viewpoints of the same scene
+        have no darker half, and their level difference is noise that moved 108
+        times in those 210 periods. The lower slot is the left camera (the
+        BENCH-08 cover test darkened every bit0 buffer over the left lens) and
+        takes the top pane every period, however the pair arrived; the swap is
+        carried into the difference so it always reads the right camera minus
+        the left one."""
         window = self.open_window()
         self.pick_pika(window)
         wait_until(lambda: window._pika_shot is not None)
@@ -2607,28 +2613,33 @@ class PikaPreviewTests(unittest.TestCase):
         window._worker.pika_frame_ready.disconnect(window._on_pika_frame)
         window.camera_panel.pika_difference.click()
 
-        # Slot 1 is the dimmer half of every period here, whichever of the two
-        # arrival slots it turns up in. Enough periods to settle the pooling.
+        # Slot 1 is the dimmer half of every period here, in both arrival
+        # orders: enough agreeing periods for the level pooling to have a
+        # majority to say with, if the ordering consulted levels. It must not.
         for slots in ((0, 1), (1, 0), (0, 1), (1, 0), (0, 1), (1, 0)):
             first, second = (200, 20) if slots == (0, 1) else (20, 200)
             window._on_pika_frame(self._labelled_shot(first, second, slots))
+        # The pooling still records which slot is the dimmer one; a stereo pair
+        # is simply not ordered by it.
         self.assertEqual(window._pika_dimmer_slot(), 1)
 
-        for slots in ((0, 1), (1, 0), (0, 1), (1, 0), (0, 1)):
+        for slots in ((0, 1), (1, 0), (0, 1), (1, 0)):
             first, second = (200, 20) if slots == (0, 1) else (20, 200)
             window._on_pika_frame(self._labelled_shot(first, second, slots))
-            self.assertEqual(window._pika_displayed_slots(), (1, 0),
+            self.assertEqual(window._pika_displayed_slots(), (0, 1),
                              "a different exposure moved into the left pane")
             left, difference, ordering = window._pika_display_images()
-            self.assertEqual(ordering, "level")
-            self.assertEqual(int(left.mean()), 20)
+            self.assertEqual(ordering, "cameras")
+            self.assertEqual(int(left.mean()), 200,
+                             "a level majority moved a camera out of its pane")
             # Never the arrival difference: the swap is carried into it, so the
-            # pattern is subtracted the same way round every period.
-            self.assertGreater(int(difference.mean()), 0)
+            # right camera is subtracted from the left the same way round every
+            # period. The right camera is the dimmer one here, so it reads low.
+            self.assertLess(int(difference.mean()), 0)
         self.assertEqual(window.camera_panel.depth_view.caption.text(),
-                         "Depth camera (darker buffer)")
+                         "Left camera (tag 0)")
         self.assertEqual(window.camera_panel.rgb_view.caption.text(),
-                         "Brighter minus darker")
+                         "Right camera minus left camera")
         # The note describes the arrival order and the panes do not follow it,
         # so the note has to say which of the two the reader is looking at.
         self.assertIn("The panes follow those numbers",
@@ -2639,10 +2650,11 @@ class PikaPreviewTests(unittest.TestCase):
 
         The levels are then no use for ordering, and the preview could give up
         and show arrival order — which would trade the panes places every other
-        period. It does not have to: the device's numbers still say which buffer
-        is which, so the panes follow those and are named by them. That claims
-        the device's own words and nothing about the scene, which is what a
-        reader needs when the difference feed is only noise."""
+        period. It does not have to: the two different slots are the two IR
+        cameras, so the panes follow the camera and are named by it, and no
+        level reading is needed to do it. That claims the device's own words
+        and nothing about the scene, which is what a reader needs when the
+        difference feed is only noise."""
         window = self.open_window()
         self.pick_pika(window)
         wait_until(lambda: window._pika_shot is not None)
@@ -2656,11 +2668,11 @@ class PikaPreviewTests(unittest.TestCase):
             self.assertEqual(window._pika_displayed_slots(), (0, 1),
                              "the panes traded places on arrival order")
             left, right, ordering = window._pika_display_images()
-            self.assertEqual(ordering, "slot")
+            self.assertEqual(ordering, "cameras")
             self.assertEqual(window.camera_panel.depth_view.caption.text(),
-                             "Depth camera (exposure 0)")
+                             "Left camera (tag 0)")
             self.assertEqual(window.camera_panel.rgb_view.caption.text(),
-                             "Depth camera (exposure 1)")
+                             "Right camera (tag 1)")
         self.assertNotIn("darker",
                          window.camera_panel.depth_view.caption.text())
 
@@ -2762,12 +2774,16 @@ class PikaPreviewTests(unittest.TestCase):
         self.assertEqual(len(window._pika_slot_votes), 0)
 
     def test_the_light_moving_to_the_other_slot_is_followed(self):
-        """A run of periods disagreeing is the stream having changed.
+        """The level pooling follows the stream; the camera panes do not.
 
         The pooling is a window, not a tally kept since the unit was opened:
         once the light is genuinely on the other half of the period, the periods
-        that say so push the older ones out and the panes follow them. One
-        disagreeing period still moves nothing."""
+        that say so push the older ones out and the recorded dimmer slot follows
+        them. One disagreeing period still moves nothing. But a period whose two
+        slots differ is the two cameras of a stereo pair, and its panes stay on
+        the camera whatever the levels say - the pooling is only consulted for a
+        period that stamped the same slot on both halves.
+        """
         window = self.open_window()
         self.pick_pika(window)
         wait_until(lambda: window._pika_shot is not None)
@@ -2783,17 +2799,19 @@ class PikaPreviewTests(unittest.TestCase):
 
         feed(True, app.MainWindow.PIKA_SLOT_VOTE_WINDOW)
         self.assertEqual(window._pika_dimmer_slot(), 1)
-        self.assertEqual(window._pika_displayed_slots(), (1, 0))
+        self.assertEqual(window._pika_displayed_slots(), (0, 1),
+                         "the level vote moved a stereo pair's panes")
 
         # A hand in front of the unit: one period the other way round.
         feed(False, 1)
         self.assertEqual(window._pika_dimmer_slot(), 1)
 
-        # A sustained run the other way is the stream, and the panes follow it.
+        # A sustained run the other way is the stream, and the recorded dimmer
+        # slot follows it - but the panes never left the left camera.
         feed(False, app.MainWindow.PIKA_SLOT_VOTE_WINDOW)
         self.assertEqual(window._pika_dimmer_slot(), 0)
         self.assertEqual(window._pika_displayed_slots(), (0, 1))
-        self.assertEqual(window._pika_display_images()[2], "level")
+        self.assertEqual(window._pika_display_images()[2], "cameras")
 
 
 class PikaStreamTests(unittest.TestCase):

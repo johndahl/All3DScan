@@ -745,7 +745,8 @@ class LiveReconstructWorker(QObject):
 
             # `camera_bits` is the window's per-camera routing request: the
             # phase runs once per bit, each run the whole scene for one IR
-            # camera, and the reconstruction with the most points is kept.
+            # camera, and the left camera's (bit 0) reconstruction is kept so
+            # the cloud stays one consistent view instead of alternating.
             # The merged difference carries both cameras' line sets in one
             # scene, which is what a moving scanner's parallax splits into
             # tracks no single calibration line fits (the strafe refusal);
@@ -756,20 +757,33 @@ class LiveReconstructWorker(QObject):
             # pipeline stays straight - CLAUDE.md): Python assembles
             # arguments, Rust does the difference to points.
             bits = list(camera_bits) if camera_bits else [None]
-            best = None
+            previews = {}
             for bit in bits:
-                preview = pika_preview.preview_for_periods(
+                previews[bit] = pika_preview.preview_for_periods(
                     periods, calibration_path, illumination=illumination,
                     distance_mm=distance_mm, label="live", tracer=LIVE_TRACER,
                     camera_bit=bit)
-                if best is None:
-                    best = preview
-                    continue
-                cloud, best_cloud = preview.get("cloud"), best.get("cloud")
-                if cloud and (not best_cloud
-                              or len(cloud[0]) > len(best_cloud[0])):
-                    best = preview
-            preview = best
+
+            def _traced(preview):
+                cloud = preview.get("cloud")
+                return len(cloud[0]) if cloud else 0
+
+            # Keep the left camera (bit 0) when it traced the scene, rather
+            # than whichever camera happened to trace more points: the two
+            # cameras see the same scene from slightly different angles, and
+            # picking the richer cloud per job alternates between them, which
+            # reads as the whole cloud leaning left and then right. Bit 0 is
+            # also the camera the video panes pin to the top pane, so the cloud
+            # and the feeds agree. A bit that traced nothing falls back to the
+            # richer cloud, so the camera that did see the scene still shows.
+            best = previews[0] if (0 in previews and _traced(previews[0])) else None
+            if best is None:
+                for bit in bits:
+                    candidate = previews[bit]
+                    if _traced(candidate) and (best is None
+                                               or _traced(candidate) > _traced(best)):
+                        best = candidate
+            preview = best if best is not None else previews[bits[0]]
         except BaseException as exc:  # as in ScanWorker.capture()
             self.failed.emit(token, describe(exc))
             return
@@ -1892,8 +1906,12 @@ class MainWindow(QMainWindow):
         Which slot the projector's light lands on is not fixed — measured over
         210 periods it moves 108 times — so no single period decides this. Each
         period that shows a real level difference votes for the dimmer of its two
-        slots, and the panes only start calling one of them darker once a slot
-        has a lead worth having over the window of periods that are remembered."""
+        slots, and a slot needs a lead worth having over the window of periods
+        that are remembered before the pooled result is trusted. It is a
+        fallback, not the primary ordering: a labelled period whose two slots
+        differ is the Pika's two cameras and keeps the lower slot on top
+        whatever these votes say, so the votes are only consulted for a period
+        that stamped the same slot on both halves."""
         first, second = shot.slots
         if first == second:
             return
@@ -1982,28 +2000,38 @@ class MainWindow(QMainWindow):
                 self._pika_orientation = expected
 
     def _pika_left_slot(self, shot: PikaPreview) -> tuple[int, str]:
-        """Which of a labelled period's two device tags goes in the top pane,
+        """Which of a labelled period's two device slots goes in the top pane,
         and what the panes may therefore be called.
 
-        On this unit the tags name cameras, not exposures: each tag's stream
-        blacks when the window its lens sits behind is covered (BENCH-08,
-        measured). So a period labelled with that pair is a stereo pair, and
-        the top pane is the left-window camera every period - no level
-        evidence consulted, because "dimmer half" is not even a question when
-        the halves are two viewpoints.
+        Two different exposure slots are the Pika's two IR cameras, not a lit
+        and an unlit half of one: every period carries one buffer per camera,
+        and the BENCH-08 cover test darkened every bit0 buffer when the left
+        lens was covered, so bit0 - the lower slot - is the left camera. The
+        lower slot takes the top pane every period, whichever half arrived
+        first, and no level evidence is consulted, because "the darker half"
+        is not even a question when the halves are two viewpoints of the same
+        scene.
 
-        Tags other than that pair (a different unit, or a future firmware)
-        keep the old reasoning. The slot the device stamped a buffer with is
-        the part of a period that does not move; which arrival slot it turns
-        up in is the part that does, 108 times in the 210 measured periods. So
-        the top pane takes a slot rather than the first buffer to arrive.
-        Until the run has pooled enough level evidence to say which slot the
-        light lands on, the panes are named by the device's own numbers and
-        ordered by them, which is a convention about which pane holds which
-        tag rather than a claim about the scene. """
+        The same slot stamped on both buffers is not a stereo pair; that keeps
+        the old reasoning. The slot the device stamped a buffer with is the
+        part of a period that does not move; which arrival slot it turns up in
+        is the part that does, 108 times in the 210 measured periods. So the
+        top pane takes a slot rather than the first buffer to arrive. Until the
+        run has pooled enough level evidence to say which slot the light lands
+        on, the panes are named by the device's own numbers and ordered by
+        them, which is a convention about which pane holds which slot rather
+        than a claim about the scene. """
         first, second = shot.slots
-        if {first, second} == set(self.PIKA_WINDOW_SLOTS):
-            return self.PIKA_WINDOW_SLOTS[0], "cameras"
+        if first != second:
+            # Two different exposure slots are the two IR cameras of a stereo
+            # pair, and the BENCH-08 cover test pinned bit0 - the lower slot -
+            # to the left lens, so the lower slot is the left camera and takes
+            # the top pane every period. No level evidence is consulted: two
+            # lit viewpoints have no darker half, and the level between them
+            # is noise that moved 108 times in 210 measured periods.
+            return min(first, second), "cameras"
+        # The same slot on both buffers is not a stereo pair. Fall back to the
+        # pooled level vote, then to the device's own numbering.
         dimmer = self._pika_dimmer_slot()
         if dimmer is not None and dimmer in (first, second):
             return dimmer, "level"
@@ -2022,9 +2050,10 @@ class MainWindow(QMainWindow):
     def _stable_pika_pair(self, shot: PikaPreview):
         """The period's two buffers and their difference, in the order the
         preview shows them, and what those panes may be called: "cameras" when
-        the device's tags name its two cameras, "level" when the darker half is
-        known, "slot" when only the device's own numbering is, and "" when
-        neither says anything.
+        the period's two exposure slots differ - the Pika's two IR cameras, the
+        lower slot the left one - "level" when the darker half is known, "slot"
+        when only the device's own numbering is, and "" when neither says
+        anything.
 
         The engine keeps arrival order because that is evidence about the
         stream. The preview does not need that evidence on screen, and leaving it
@@ -2044,11 +2073,12 @@ class MainWindow(QMainWindow):
         return shot.first, shot.second, shot.difference, ordered
 
     def _pika_display_images(self):
-        """The two arrays for the feeds, and how they are ordered: "level" when
-        the darker half is known, "slot" when the panes follow the device's own
-        exposure numbers, and "" when they are in arrival order. Both halves of
-        the period came with it, so switching costs the scanner nothing and needs
-        no new frame."""
+        """The two arrays for the feeds, and how they are ordered: "cameras"
+        when the period's two exposure slots differ, "level" when the darker
+        half is known, "slot" when the panes follow the device's own exposure
+        numbers, and "" when they are in arrival order. Both halves of the
+        period came with it, so switching costs the scanner nothing and needs no
+        new frame."""
         if self._pika_shot is None:
             return None, None, ""
         left, right, difference, ordering = self._stable_pika_pair(self._pika_shot)
@@ -2056,11 +2086,11 @@ class MainWindow(QMainWindow):
         return left, other, ordering
 
     def _apply_pika_feed_titles(self) -> None:
-        """Titles the feeds for what is in them: the two cameras when the
-        device's tags name them, the device's own exposure numbers when it
-        labelled this period and the light has not been pinned to one of them,
-        darker and brighter once it has, and plain arrival order when neither
-        says anything."""
+        """Titles the feeds for what is in them: the two cameras when this
+        period's two exposure slots differ, the device's own exposure numbers
+        when it labelled this period and the light has not been pinned to one of
+        them, darker and brighter once it has, and plain arrival order when
+        neither says anything."""
         ordering = "level" if self._pika_orientation is not None else ""
         slots = None
         shot = self._pika_shot

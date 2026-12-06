@@ -563,12 +563,13 @@ class CameraPanel(QWidget):
         Four things the window may actually know, in the order it prefers to
         say them:
 
-        "cameras" — the device's tags for this period are exactly the pair
-        that bench cover runs tied to the two windows' lenses, so the panes
-        are the two 3D cameras: the left window's (seen from behind the
-        scanner, the bench convention) on top and the right window's below.
-        The tags are printed because the mapping to the manual's IR_L and
-        IR_R is not yet a recorded fact.
+        "cameras" — this period's two exposure slots differ, which is the
+        Pika's two IR cameras rather than a lit and an unlit half of one: the
+        lower slot is the left camera (the BENCH-08 cover test darkened every
+        bit0 buffer over the left lens), so it takes the top pane and the upper
+        slot's camera sits below. The slot number is printed because the mapping
+        of the two bits onto the manual's IR_L and IR_R stores is not yet a
+        recorded fact.
 
         "level" — the run has pooled enough of the device's own level readings
         onto its own exposure numbers to say which of them carries the light.
