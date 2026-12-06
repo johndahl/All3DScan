@@ -1923,6 +1923,10 @@ mod all3dscan_engine {
             matching_dict.set_item("fitted", matching.fitted)?;
             matching_dict.set_item("matched", matching.matched)?;
             matching_dict.set_item("by_position", matching.by_position)?;
+            // Fix 2's drop report: what position matching could not
+            // place is counted here instead of refusing the scene.
+            matching_dict.set_item("dropped", matching.dropped)?;
+            matching_dict.set_item("dropped_ids", &matching.dropped_ids)?;
             dict.set_item("matching", matching_dict)?;
         }
         Ok(dict)

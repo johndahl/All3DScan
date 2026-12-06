@@ -936,15 +936,23 @@ pub fn match_tracks_multi_surface(
                 surfaces.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
             ))
         };
-        let round = walk_one_surface(&remaining, &ordered, tolerance, gate, prior,
-                                     tape_mm)?;
+        let Some(round) = walk_one_surface(&remaining, &ordered, tolerance, gate, prior,
+                                           tape_mm)
+        else {
+            // This surface placed nothing. Keep what the earlier
+            // rounds placed; the rest drops (fix 2).
+            break;
+        };
         for (index, identity) in &round.assignment {
             decoded.insert(*index, identity.clone());
         }
         surfaces.push(round.median);
         remaining.retain(|(index, _track)| !decoded.contains_key(index));
     }
-    if !remaining.is_empty() {
+    if !remaining.is_empty() && decoded.is_empty() {
+        // No surface placed anything: the historical all-or-nothing
+        // answer, so the rank fallback and the refusal paths stay
+        // exactly what they were.
         return None;
     }
     Some(
@@ -993,6 +1001,12 @@ pub struct Matching {
     pub fitted: usize,
     pub matched: usize,
     pub by_position: bool,
+    /// Tracks position matching could not place (fix 2): kept out of
+    /// the cloud, reported here so the drop is visible instead of a
+    /// whole-scene refusal.
+    pub dropped: usize,
+    /// The traced identities that dropped, sorted and deduplicated.
+    pub dropped_ids: Vec<String>,
 }
 
 /// The reconstruction of one scene. `status` is `not-fitted`,
@@ -1194,11 +1208,19 @@ pub fn reconstruct(
         })
     });
     // `by_position` reports what the matcher achieved, before any rank
-    // fallback replaced a partial answer; the prototype discards a
-    // partial assignment rather than keeping its successful half.
+    // fallback replaced a partial answer. Fix 2 (operator decision
+    // 2026-12-06): a partial assignment is kept and its unplaced
+    // tracks are reported as dropped; a matcher that placed nothing is
+    // discarded exactly as before, so the rank fallback and the
+    // refusal paths are unchanged for a scene that cannot be placed.
     let matched_by_position = matcher
         .as_ref()
         .is_some_and(|pairs| pairs.iter().all(|(_index, identity)| identity.is_some()));
+    let partial = matcher.is_some()
+        && !matched_by_position
+        && matcher.as_ref().is_some_and(|pairs| {
+            pairs.iter().any(|(_index, identity)| identity.is_some())
+        });
     let mut traced_ranks: Vec<String> = tracks
         .iter()
         .map(|track| format!("line-{}", track.id))
@@ -1219,33 +1241,38 @@ pub fn reconstruct(
             .enumerate()
             .map(|(index, track)| (index, Some(format!("line-{}", track.id))))
             .collect()
-    } else {
+    } else if !partial {
         (0..tracks.len()).map(|index| (index, None)).collect()
+    } else {
+        // Fix 2: keep the partial assignment the matcher produced.
+        matcher.clone().unwrap_or_default()
     };
     let unfitted: Vec<String> = traced_ranks
         .iter()
         .filter(|rank| !fitted_names.contains(rank))
         .cloned()
         .collect();
-    if !unfitted.is_empty() && !matched_by_position {
-        problems.push(format!(
-            "this scene traced {}, which the calibration has no fit for \
-             (it was fitted on {})",
-            unfitted.join(", "),
-            fitted_names.join(", ")
-        ));
-    } else if !tracks.is_empty() && !matched_by_position && !rank_used {
-        problems.push(format!(
-            "this scene traced {} laser line{}, but position matching could \
-             not place every one of them on the calibration ({} fitted), and \
-             its ranks ({}) are not the calibration{}, so no line can be \
-             trusted",
-            tracks.len(),
-            plural(tracks.len()),
-            calibration.lines.len(),
-            traced_ranks.join(", "),
-            if calibration.lines.len() == 1 { "" } else { "'s" }
-        ));
+    if !matched_by_position && !rank_used && !partial {
+        if !unfitted.is_empty() {
+            problems.push(format!(
+                "this scene traced {}, which the calibration has no fit for \
+                 (it was fitted on {})",
+                unfitted.join(", "),
+                fitted_names.join(", ")
+            ));
+        } else if !tracks.is_empty() {
+            problems.push(format!(
+                "this scene traced {} laser line{}, but position matching could \
+                 not place every one of them on the calibration ({} fitted), and \
+                 its ranks ({}) are not the calibration{}, so no line can be \
+                 trusted",
+                tracks.len(),
+                plural(tracks.len()),
+                calibration.lines.len(),
+                traced_ranks.join(", "),
+                if calibration.lines.len() == 1 { "" } else { "'s" }
+            ));
+        }
     }
     if let (Some(intrinsics), Some((width, height))) = (&calibration.intrinsics, frame) {
         problems.extend(check_intrinsics(intrinsics, width, height));
@@ -1258,17 +1285,23 @@ pub fn reconstruct(
     let mut depth_estimates: Vec<f64> = Vec::new();
     for (track_index, identity) in pairs.iter() {
         let track = &tracks[*track_index];
+        let Some(id) = identity else {
+            // A dropped track (fix 2): counted in the matching's
+            // 'dropped', not as a rejected position - it never had a
+            // depth to invert.
+            continue;
+        };
         let fit = calibration
             .lines
             .iter()
-            .find(|line| Some(&line.identity) == identity.as_ref());
+            .find(|line| &line.identity == id);
         for &(along, across) in &track.rows {
             if !along.is_finite() || !across.is_finite() {
                 continue;
             }
             let Some(fit) = fit else {
                 rejected.push(Rejection {
-                    identity: identity.clone(),
+                    identity: Some(id.clone()),
                     along,
                     across,
                     reason: "unknown-line".to_string(),
@@ -1282,7 +1315,7 @@ pub fn reconstruct(
                     if outside {
                         depth_estimates.push(depth);
                         rejected.push(Rejection {
-                            identity: identity.clone(),
+                            identity: Some(id.clone()),
                             along,
                             across,
                             reason: "out-of-range".to_string(),
@@ -1293,7 +1326,7 @@ pub fn reconstruct(
                 }
                 Err(reason) => {
                     rejected.push(Rejection {
-                        identity: identity.clone(),
+                        identity: Some(id.clone()),
                         along,
                         across,
                         reason,
@@ -1339,11 +1372,37 @@ pub fn reconstruct(
         format!("; the middle of those positions inverts at about {middle:.0} mm")
     };
     let matched = pairs.iter().filter(|(_index, id)| id.is_some()).count();
+    // Fix 2's drop report: tracks with a representative that no surface
+    // placed. Tracks without a representative were never candidates, so
+    // they are not drops - the prototype's assignment leaves them out.
+    let dropped_tracks: Vec<usize> = pairs
+        .iter()
+        .filter(|(index, id)| {
+            id.is_none()
+                && !tracks[*index].rows.is_empty()
+                && track_representative(&tracks[*index]).is_some()
+        })
+        .map(|(index, _)| *index)
+        .collect();
+    let dropped = dropped_tracks.len();
+    let mut dropped_ids: Vec<String> = dropped_tracks
+        .iter()
+        .map(|index| format!("line-{}", tracks[*index].id))
+        .collect();
+    dropped_ids.sort();
+    dropped_ids.dedup();
+    let dropped_ids_text = if dropped_ids.is_empty() {
+        "none".to_string()
+    } else {
+        dropped_ids.join(", ")
+    };
     let matching = Matching {
         traced: tracks.len(),
         fitted: calibration.lines.len(),
         matched,
         by_position: matched_by_position,
+        dropped,
+        dropped_ids,
     };
     if points.is_empty() && !rejected.is_empty() {
         let reasons = counts
@@ -1364,6 +1423,9 @@ pub fn reconstruct(
                 estimate_text(limits)
             )
         } else if rank_used {
+            // Rank first: when the ranks name the fitted lines, the rank
+            // assignment replaced the partial matcher's, so the drop
+            // report does not belong in this message.
             let (low, high) = limits.unwrap_or((0.0, 0.0));
             format!(
                 "this scene traced the same ranks as the calibration ({} \
@@ -1373,6 +1435,17 @@ pub fn reconstruct(
                 tracks.len(),
                 low as i64,
                 high as i64,
+                estimate_text(limits)
+            )
+        } else if partial {
+            format!(
+                "this scene traced {} tracks, position matching kept {} of them \
+                 and every kept position inverted outside the supported range; \
+                 {} dropped for want of a place ({}){}",
+                tracks.len(),
+                matched,
+                dropped,
+                dropped_ids_text,
                 estimate_text(limits)
             )
         } else {
@@ -1391,12 +1464,24 @@ pub fn reconstruct(
              range ({reasons}); {detail}"
         ));
     } else if points.is_empty() {
-        problems.push(
-            "no laser line was traced in this scene, so there was nothing to \
-             put through the calibration \u{2014} is the projector on, aimed at \
-             the target, and bright enough at this exposure?"
-                .to_string(),
-        );
+        if partial && !rank_used {
+            problems.push(format!(
+                "this scene traced {} tracks and position matching kept {} of \
+                 them, but no kept position came back as a point; {} dropped \
+                 for want of a place ({})",
+                tracks.len(),
+                matched,
+                dropped,
+                dropped_ids_text
+            ));
+        } else {
+            problems.push(
+                "no laser line was traced in this scene, so there was nothing to \
+                 put through the calibration \u{2014} is the projector on, aimed at \
+                 the target, and bright enough at this exposure?"
+                    .to_string(),
+            );
+        }
     }
     Reconstruction {
         status: if points.is_empty() { "no-points" } else { "reconstructed" }.to_string(),
@@ -1753,6 +1838,129 @@ mod tests {
         let strict = match_tracks_to_lines(&tracks, &lines, limits, None).unwrap();
         let multi = match_tracks_multi_surface(&tracks, &lines, limits, None, None).unwrap();
         assert_eq!(strict, multi);
+    }
+
+    /// One scene summary per (track id, across) pair, as the tracer
+    /// would hand it over: two rows at the track's mid, nothing else.
+    fn curve_track_summary(tracks: &[(usize, f64)]) -> SceneSummary {
+        SceneSummary {
+            min_signal: 1.0,
+            min_signal_given: false,
+            saturated_at: 250.0,
+            min_prominence: 8.0,
+            min_separation: 4,
+            pattern_mean: 0.0,
+            signal_level: None,
+            pattern_max: 0,
+            clipped_pixels: 0,
+            lit_clipped_pixels: 0,
+            shape: crate::pika_summary::Shape { blobs: 0, fields: None, note: None },
+            line_axis: "horizontal".to_string(),
+            line_axis_note: String::new(),
+            rows_with_signal: 0,
+            profile_median: 0.0,
+            profile_widest: 0.0,
+            threshold_sweep: Vec::new(),
+            lines_per_observation: Vec::new(),
+            fan_phases: Vec::new(),
+            fan_dominant: None,
+            fan_selected: None,
+            fan_unclassified: Vec::new(),
+            control: crate::pika_summary::ControlNote::default(),
+            lines: Vec::new(),
+            tracks: tracks
+                .iter()
+                .map(|(id, mid)| {
+                    (
+                        crate::pika_summary::SummaryTrack::Curve(Box::new(
+                            crate::pika_tracer::CurveTrack {
+                                points: vec![(500.0, *mid), (510.0, *mid)],
+                                row_step: 4,
+                                span: 0.5,
+                                width: 3.0,
+                                mid: *mid,
+                                mid_along: 500.0,
+                                drift: 0.0,
+                                slope: 0.0,
+                                residual: 0.0,
+                                peak: 60.0,
+                                arc: 10.0,
+                                id: *id,
+                                breaks: Vec::new(),
+                            },
+                        )),
+                        crate::pika_summary::Repeat { observations: 3, spread: 0.0, std: 0.0 },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_track_no_surface_can_place_is_dropped_and_reported() {
+        // Fix 2 (operator decision 2026-12-06): the strafe refusal was
+        // the all-or-nothing identity policy meeting the failure it was
+        // written to catch - one fragment no surface could place threw
+        // away every placed track with it. A scene that places some
+        // tracks keeps them, drops the rest, and says how many and
+        // which; a scene that places nothing is refused as before.
+        let lines = vec![
+            line("line-0", 100.0, 5000.0, (0.0, 999.0)),
+            line("line-1", 200.0, 5000.0, (0.0, 999.0)),
+        ];
+        let distance = 250.0;
+        let limits = (100.0, 400.0);
+        // line-0 sits at across 120 and line-1 at 220 at 250 mm; the
+        // third track is 80 columns from the nearest line, outside the
+        // surface walk's tolerance, so no surface can place it.
+        let tracks = vec![
+            track(0, 500.0, 120.0),
+            track(1, 500.0, 220.0),
+            track(2, 500.0, 300.0),
+        ];
+        let assignment = match_tracks_multi_surface(&tracks, &lines, limits, Some(distance), None)
+            .expect("a partial assignment");
+        assert_eq!(assignment, vec![
+            (0, Some("line-0".to_string())),
+            (1, Some("line-1".to_string())),
+            (2, None),
+        ]);
+
+        // The reconstruct-level contract: the two placed tracks come
+        // back as points, the dropped one is counted and named, and the
+        // scene is reconstructed rather than refused.
+        let calibration = Calibration {
+            axis: Some("horizontal".to_string()),
+            settings_signature: None,
+            lines,
+            intrinsics: None,
+            distances: vec![150.0, 250.0, 350.0],
+            cameras: Vec::new(),
+        };
+        let summary = curve_track_summary(&[(0, 120.0), (1, 220.0), (2, 300.0)]);
+        let got = reconstruct(&summary, &calibration, Some(distance), Some((1280, 960)), "test", None);
+        assert_eq!(got.status, "reconstructed");
+        // Two placed tracks, two rows each: four points, none from the
+        // dropped track.
+        assert_eq!(got.points.len(), 4);
+        let mut identities: Vec<&str> = got.points.iter().map(|p| p.identity.as_str()).collect();
+        identities.sort();
+        assert_eq!(identities, vec!["line-0", "line-0", "line-1", "line-1"]);
+        let matching = got.matching.as_ref().expect("matching");
+        assert_eq!(matching.matched, 2);
+        assert!(!matching.by_position);
+        assert_eq!(matching.dropped, 1);
+        assert_eq!(matching.dropped_ids, vec!["line-2".to_string()]);
+        assert!(got.problems.is_empty(), "{:?}", got.problems);
+
+        // A scene that placed nothing is still refused all-or-nothing:
+        // three stranded tracks under a two-line calibration, with
+        // ranks the calibration does not carry.
+        let stranded = curve_track_summary(&[(0, 500.0), (1, 600.0), (2, 700.0)]);
+        let none = reconstruct(&stranded, &calibration, Some(distance), Some((1280, 960)), "test", None);
+        assert_eq!(none.status, "refused");
+        assert!(none.problems.iter().any(|p| p.contains("no fit for")),
+                "{:?}", none.problems);
     }
 
     #[test]
