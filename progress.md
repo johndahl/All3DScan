@@ -7006,3 +7006,103 @@ ledger.
 - **Which bit is the store's IR_L vs IR_R** is still open (bit 0 = left camera
   is pinned by `bench08 stereo-400-covered-left`, but the store entry is not).
 - Everything the eighteenth section left open.
+
+## 2026-12-07 (latest, twentieth) — the live window's panes and cloud stop trading places while the scanner moves: two different exposure slots are the two IR cameras, and the worker keeps the left camera's cloud (twentieth)
+
+The nineteenth section closed the strafe *refusal*. The same live sessions also
+showed the view was unstable while the scanner moved — the two video panes
+traded places period to period, and the 3D cloud leaned left, then right — and
+the operator asked for it all fixed, legacy tests removed or adapted. The
+diagnosis localised three layers, and all three were the same confusion in
+different places: treating a period's two buffers as a lit and an unlit half of
+one camera, when on the Pika they are the two cameras' views of the same scene.
+
+### What was wrong
+
+**Derived** from the code and the logged run
+(`debug_logs/live-2026-12-06-182850`, 147 result events):
+
+1. **The pane ordering's "cameras" branch was dead.** `_pika_left_slot`
+   returned "cameras" only when a period's two slots were exactly
+   `{3084, 3340}` — the window-camera tag pair. But `shot.slots` can only ever
+   be `0` or `1`: the driver stamps `exposure_tag(field) = field & 1`
+   (`pika_metadata.rs`), and pairing returns `None` unless both buffers agree.
+   So the tag-set comparison never fired on the device, and the panes fell
+   through to the pooled darkness vote — not a stable signal on this hardware
+   (the level between the two lit viewpoints moved 108 times in the 210
+   measured periods). The panes swapped.
+2. **The worker kept the richest cloud.** `LiveReconstructWorker.reconstruct`
+   ran the scene once per camera bit and kept the preview with the most points.
+   The two cameras' counts sit close together (2000–2700 in the logged run), so
+   the winner alternated job to job — the cloud flipped left↔right.
+3. **The engine's `reconstruct_scene` also keeps the richer cloud**
+   (`pika_reconstruct.rs`, best by `(points.len(), matched)`). The worker's
+   per-camera routing feeds it a single camera's scene, so this was not what
+   moved the cloud, but the selector is unchanged for any caller that hands it
+   a merged multi-camera scene.
+
+### The fix
+
+- **Two different exposure slots are the two IR cameras.** Every period carries
+  one buffer per camera, so a period whose two slots differ is a stereo pair,
+  not a lit/unlit half. The BENCH-08 cover test darkened every bit0 buffer when
+  the left lens was covered, so bit0 — the lower slot — is the left camera.
+  `_pika_left_slot` now returns `min(first, second)` ("cameras") whenever the
+  two slots differ: the lower slot holds the top pane every period, whichever
+  half arrived first, and no level evidence is consulted. The
+  same-slot-on-both-buffers case keeps the old level-then-slot reasoning, so
+  the pooled dimmer vote is now only a fallback for that case.
+- **The worker keeps bit 0's cloud.** Instead of the richest, the worker keeps
+  the left camera's (bit 0) reconstruction, falling back to the richer traced
+  cloud only when bit 0 traced nothing. Bit 0 is also the camera the video
+  panes pin to the top, so the cloud and the feeds now agree — one consistent
+  view instead of a cloud that leans left then right.
+- **The difference is negated with the swap**, so it always reads right camera
+  minus left camera, however the pair arrived.
+
+### Re-pinned legacy tests
+
+Three ordering tests asserted the old level-driven pane order and were re-pinned
+to the stereo-pair model (the operator authorised removing or adapting legacy
+tests):
+
+- `test_the_device_slots_hold_the_panes_while_arrival_order_wanders` — the
+  lower slot holds the top pane whatever the arrival order and whatever the
+  levels say.
+- `test_buffers_at_the_same_level_are_still_told_apart_by_their_slots` — a flat
+  scene is ordered by camera, not abandoned to arrival order.
+- `test_the_light_moving_to_the_other_slot_is_followed` — the pooled vote still
+  follows the stream, but the camera panes do not move with it.
+
+The worker's `test_the_worker_keeps_the_camera_that_saw_the_scene` passes
+unchanged: its fixture has bit 0 empty, so the "prefer bit 0, else the richer
+traced cloud" rule still keeps bit 1.
+
+### Verdict
+
+The combined battery (`test_app` + `test_pika_preview` + `test_debug_log` +
+`tests.test_python_tools`) ran 729 tests, OK (11 skipped); the Rust suite is
+untouched and green (203 + 4 + 2). One commit (`0583f1c`) for the window, panel
+and test changes.
+
+### Unresolved, said out loud
+
+- **Not re-run on the hardware.** The strafing scanner has not been re-run since
+  this fix; "the panes no longer swap and the cloud no longer leans" is derived
+  and pinned, not observed. The operator's bench re-run is still pending, and it
+  also covers fix (2) from the nineteenth section.
+- **The engine's `reconstruct_scene` still keeps the richer cloud.** The
+  worker's per-camera routing means each live reconstruction reaches it as a
+  single camera's scene, so the layer's cross-camera choice no longer moves the
+  cloud. The selector itself is unchanged: a caller that hands it a merged
+  (`camera_bit=None`) scene with a multi-camera calibration still gets whichever
+  camera traced more points, not a fixed one.
+- **The `camera_tags` note path is vestigial.** `PIKA_WINDOW_SLOTS = (3084,
+  3340)` still keys the note's "camera tag" wording, but real hardware stamps
+  exposure bits 0/1, so the flag is always False there. It is kept and tested by
+  the synthetic 3084/3340 case but never fires on the device; it could be
+  removed or re-keyed to exposure bits.
+- **Which bit is the store's IR_L vs IR_R** is still open (the nineteenth
+  section's item): bit 0 = left camera is pinned by BENCH-08, but the store
+  entry mapping is not.
+- Everything the nineteenth section left open.
