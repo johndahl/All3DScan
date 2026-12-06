@@ -163,6 +163,46 @@ class DebugLogReplayTests(unittest.TestCase):
         self.assertEqual(record["dropped"], 2)
         self.assertEqual(record["dropped_ids"], ["line-5", "line-6"])
 
+    def test_the_line_depths_ride_in_the_record(self):
+        # The jitter question ("the distance between the reconstructed lines
+        # changes") is about which line's depth moved, so each result keeps
+        # one entry per identity: the point count and the mean depth and pixel
+        # position. Diffing consecutive log lines answers it without a frame.
+        import json
+        log = pika_debug_log.LiveDebugLog(root=self.root)
+        preview = clean_preview()
+        preview["result"]["points"] = [
+            {"identity": "line-0", "depth_mm": 300.0, "row": 100.0,
+             "column": 50.0},
+            {"identity": "line-0", "depth_mm": 302.0, "row": 110.0,
+             "column": 52.0},
+            {"identity": "line-1", "depth_mm": 310.5, "row": 120.0,
+             "column": 60.0},
+        ]
+        log.log_result(self.periods, "some/cal.json", preview, 0.2)
+        record = json.loads((log.session_dir / "log.jsonl").read_text())
+        lines = {entry["identity"]: entry for entry in record["lines"]}
+        self.assertEqual(set(lines), {"line-0", "line-1"})
+        self.assertEqual(lines["line-0"]["n"], 2)
+        self.assertEqual(lines["line-0"]["depth_mm"], 301.0)
+        self.assertEqual(lines["line-0"]["row"], 105.0)
+        self.assertEqual(lines["line-1"]["n"], 1)
+        self.assertEqual(lines["line-1"]["depth_mm"], 310.5)
+
+    def test_points_without_depth_still_log_a_line_entry(self):
+        # Defensive by the module's rule: a depth-only or field-less point
+        # must not raise into the window, it just logs a null mean.
+        import json
+        log = pika_debug_log.LiveDebugLog(root=self.root)
+        preview = clean_preview()
+        preview["result"]["points"] = [{"identity": "line-0"}, {}]
+        log.log_result(self.periods, "some/cal.json", preview, 0.2)
+        record = json.loads((log.session_dir / "log.jsonl").read_text())
+        identities = {entry["identity"] for entry in record["lines"]}
+        self.assertEqual(identities, {"line-0", ""})
+        for entry in record["lines"]:
+            self.assertIsNone(entry["depth_mm"])
+
     def test_recordings_are_capped_and_the_lines_are_not(self):
         log = pika_debug_log.LiveDebugLog(root=self.root, max_recordings=2)
         for _ in range(3):

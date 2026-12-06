@@ -66,9 +66,11 @@ README = """Pika live reconstruction debug log
 
 log.jsonl       one JSON line per live reconstruction attempt: the status,
                 the problems list, the exact warning the window showed, the
-                point counts, and - when frames were kept - the recording's
-                directory name. Grep it to count which warning keeps
-                happening:
+                point counts, a `lines` summary (each reconstructed line's
+                point count and mean depth/pixel position - diff consecutive
+                lines to see which line's distance moved), and - when frames
+                were kept - the recording's directory name. Grep it to count
+                which warning keeps happening:
                     grep -o '"problems": \\[[^]]*\\]' log.jsonl | sort | uniq -c
 
 frames-NN-*/    the periods that produced a warned or refused result, in the
@@ -84,6 +86,49 @@ frames-NN-*/    the periods that produced a warned or refused result, in the
 Frames are kept only for warned results; every attempt logs a line. At most
 %d frame recordings are kept per session, oldest deleted first.
 """ % DEFAULT_MAX_RECORDINGS
+
+
+def _line_summary(points):
+    """One entry per reconstructed line: how many points it made, and the
+    mean depth and pixel position of them.
+
+    A live result already carries every point's line identity and depth, but
+    the record used to keep only counts. "The distance between the
+    reconstructed lines changes" is a question about *which line's* depth
+    moved, so consecutive log lines can now be diffed per identity: a line's
+    mean depth jumping, a line appearing or vanishing, or identities being
+    reassigned all show up here without opening a frame. Defensive by the
+    module's rule - a point missing a field skips it, never raises into the
+    window.
+    """
+    totals: dict = {}
+    for point in points:
+        identity = str(point.get("identity") or "")
+        entry = totals.setdefault(identity, {
+            "n": 0,
+            "depth_sum": 0.0, "depth_n": 0,
+            "row_sum": 0.0, "row_n": 0,
+            "column_sum": 0.0, "column_n": 0,
+        })
+        entry["n"] += 1
+        for key, field in (("depth", "depth_mm"), ("row", "row"),
+                           ("column", "column")):
+            value = point.get(field)
+            if value is not None:
+                entry[key + "_sum"] += float(value)
+                entry[key + "_n"] += 1
+    summary = []
+    for identity in sorted(totals):
+        entry = totals[identity]
+        row = {"identity": identity, "n": entry["n"]}
+        row["depth_mm"] = (round(entry["depth_sum"] / entry["depth_n"], 3)
+                           if entry["depth_n"] else None)
+        row["row"] = (round(entry["row_sum"] / entry["row_n"], 1)
+                      if entry["row_n"] else None)
+        row["column"] = (round(entry["column_sum"] / entry["column_n"], 1)
+                         if entry["column_n"] else None)
+        summary.append(row)
+    return summary
 
 
 class LiveDebugLog:
@@ -200,6 +245,11 @@ class LiveDebugLog:
             "rejected_counts": result.get("counts") or {},
             "warning": preview.get("warning"),
             "problems": problems,
+            # Per-reconstructed-line depths/positions. The jitter question
+            # ("the distance between the reconstructed lines changes") is
+            # about which line's depth moved, and a count cannot answer it;
+            # this can, per identity, without a frame.
+            "lines": _line_summary(result.get("points") or []),
         }
         if problems or preview.get("cloud") is None:
             directory = self._write_recording(periods, slots)
