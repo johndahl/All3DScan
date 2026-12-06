@@ -7397,3 +7397,57 @@ then is the worker's decision, still open.
   itself is distance-independent, so this is coverage, not a known gap.
 - The 350 mm mapping coverage and the Milestone-12 item-7 agreement check remain
   open on their own work.
+
+## 2026-12-07 (latest, twenty-sixth) — the strafe pass gets a written capture procedure: BENCH-11, decision fixed before any log is read, analysis command verified against the pre-fix run (twenty-sixth)
+
+The twenty-fifth section landed the bit-aware selection; what it left open was
+the live confirmation - that the strafe no longer flips. That confirmation needs
+a person at the bench, so this unit is its preparation: a procedure that can be
+run as printed, with its criterion fixed before anyone reads a log.
+
+### What was written
+
+`docs/PIKA_BENCH_PROTOCOL.md` BENCH-11 - "the strafe pass: does a routed scene
+stay on its own camera?" (NOT RUN). It follows the document's conventions: what
+it decides and what a pass does *not* settle, equipment, preconditions P1-P5,
+the numbered procedure, the analysis command, the decision table fixed in
+advance, the failure modes, and leaving the unit. Its shape is the live-window
+analogue of the offline benches: the flip is a property of the live job
+sequence, so it can only be observed where those jobs are produced, and the
+debug log (`gui_python/pika_debug_log.py`, one `result` line per reconstruction
+carrying `camera_bit` and `camera`) is what makes the sequence countable.
+
+### The decision, fixed before any run
+
+The run confirms the fix iff, in the session's `log.jsonl`: **C1**
+`(camera_bit=0, camera="IR_R")` pairs = 0; **C2** `(camera_bit=1,
+camera="IR_L")` pairs = 0; **C3** routed jobs (`camera_bit` 0/1) are a clear
+majority - a merged-dominated run (`camera_bit=None` throughout) is
+*inconclusive*, not a pass, because the fix only engages on routed jobs. The
+fallback display policy is deliberately kept out of the gate: the log records
+the *chosen* camera per job, not each bit's outcome, so a fallback to bit 1
+looks like an ordinary `(1, IR_R)` job. That question is answered by watching
+the window during the strafe, or by adding per-bit observability - not by
+counting this log, and BENCH-11 says so in as many words.
+
+### Verified (observed, not inferred)
+
+The analysis command exactly as printed in the document was extracted and run
+against the pre-fix strafe log (`debug_logs/live-2026-12-06-225719/log.jsonl`).
+It reproduces the pair table the twenty-fourth section recorded: `(0, IR_L)
+x71`, `(0, IR_R) x5`, `(1, IR_R) x18`, status `preview x87 / refused x7` - so
+the command is executable as written, and the pre-fix baseline it compares
+against is the five flips, with zero inverse `(1, IR_L)` flips.
+
+### Unresolved, said out loud
+
+- The run itself is pending hardware. Until someone strafes the scanner, C1/C2
+  are criteria, not a result; the fix's live confirmation is not made by writing
+  the procedure.
+- The fallback display policy stays open. BENCH-11 records that this log cannot
+  answer it and that watching the window (or per-bit log observability) must.
+- The procedure assumes the per-camera bench10 calibration (P2/P3): a
+  single-view calibration carries no `cameras`, the log's `camera` is null for
+  every job, and the run cannot answer C1. That is stated as a precondition,
+  not pinned in code - the window offers the per-camera fit automatically, so
+  the wrong file is an operator slip, and BENCH-11 tells the operator to check.

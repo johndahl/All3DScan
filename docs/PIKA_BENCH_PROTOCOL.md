@@ -1441,3 +1441,163 @@ Unresolved and carried: the ~2-3 mm short bias at 250 mm holdout
 (the reference plane question, unchanged); whether the 260-297 mm
 band on the old ball capture is the ball face or an alias - only
 the fresh taped BENCH-07 part 2 can say.
+
+## BENCH-11 - the strafe pass: does a routed scene stay on its own camera? (NOT RUN)
+
+**What it decides.** Whether the bit-aware camera selection in the engine
+(`reconstruct_scene(camera_bit=...)`, landed with the mapping pin) removes the
+last live symptom of the rich-cloud selector: a scene routed to exposure bit 0
+answered as `IR_R` because that half happened to trace more points. The flip was
+observed five times in `debug_logs/live-2026-12-06-225719` - `(0, IR_R) x 5`
+against `(0, IR_L) x 71`. The engine now pins a routed bit to its own camera, and
+this run is the live confirmation that the flip is gone. The fix is pinned by
+unit tests and a bench-capture end-to-end test (`progress.md` twenty-fifth
+section), but those replay stored frames; "the strafe no longer flips" is a claim
+about the live window, and it has to be made there.
+
+**What a pass settles, and what it does not.** A pass settles that on this scene,
+at this distance, with this calibration, every routed reconstruction is answered
+by the camera its bit names. A pass does **not** settle the fallback display
+policy - what the window should show when bit 0 traces nothing. The debug log
+carries the *chosen* camera per job, not each bit's outcome, so a fallback is
+invisible in it; that question is watched on the window, not counted from the log
+(see "The fallback question"). And a pass is one scene at one distance: the rule
+is distance-independent and pinned elsewhere, but this run covers what it covers.
+
+**Why a live run and not an offline capture.** The flip is a property of the live
+job sequence - the selector sees one period at a time and picks per job - so it
+can only be observed where those jobs are produced. The offline replay tools
+reconstruct a stored recording with a fixed bit; they cannot show a selector
+alternating across a strafe. The debug log (`gui_python/pika_debug_log.py`) is
+what makes the live sequence countable: one `result` line per reconstruction,
+each carrying `camera_bit` (the routing request) and `camera` (the half the
+engine answered with).
+
+### Equipment
+
+- The Pika on the bus (`2bc5:0c0b`), in the IR line mode the live view runs,
+  streaming.
+- A flat matte card. The bucket scene works too, but its surface-hopping depth
+  states (`progress.md` twenty-second section) make the reconstruction noisier
+  and the pairs harder to read; the card is the cleaner first scene.
+- The bench rig, or a hand and a taped distance: the strafe is a slow lateral
+  sweep of the scanner, target held in view.
+- The window: `.venv/bin/python gui_python/app.py` from the repo root
+  (`DISPLAY=:0` where the scanner is attached).
+
+### Preconditions
+
+Record each before capturing. Any "no" stops the run.
+
+| # | Check | How |
+| --- | --- | --- |
+| P1 | Unit on the bus, IR line mode, streaming | `python3 tools/pika_state.py`; the window's IR panes show live frames |
+| P2 | Live calibration is the per-camera fit | the camera panel names `calibrations/pika_per_camera_bench10.json`, status `validated` |
+| P3 | That calibration carries both cameras | `IR_L` and `IR_R` - a single-view calibration has no `cameras`, and the log's `camera` would be null for every job, so the run could not answer C1 |
+| P4 | Target inside the fit's range, distance recorded | the bench10 per-camera fit answers 150-350 mm; place the card inside that and record the tape reading the window runs with |
+| P5 | Nothing else has moved since the calibration | the clamp and the unit's feet |
+
+P2/P3 are the ones that decide whether the run can answer anything: with a
+single-camera calibration the engine never enters the bit-aware branch, and the
+log's `camera` is null throughout.
+
+### Procedure
+
+1. Audit the unit (`python3 tools/pika_state.py`); note the mode, gates and
+   exposure. This run leaves the unit in that state, not dark.
+2. Set the target at the taped distance, square to the unit.
+3. Launch the window. Connect the Pika; the live calibration is offered
+   automatically - confirm it is the per-camera one (P2/P3).
+4. Switch on **Pika live** in the camera panel. This starts a debug-log session
+   (`debug_logs/live-<stamp>/`); note the stamp, or find the directory afterwards
+   as the newest under `debug_logs/`.
+5. Wait for the cloud to appear and settle ("gathering periods…" to a cloud).
+6. Sweep the scanner slowly and smoothly laterally - left and right,
+   perpendicular to the viewing direction - keeping the card in view, for about
+   30 seconds. The lateral motion is the point: it is what shifts the two
+   cameras' line sets against each other and gave the selector its chances to
+   flip. Do not also change distance or tilt; one motion at a time.
+7. Keep strafing until the cloud has been up for ~30 s (the prior run logged 94
+   results in that span). While you sweep, watch the cloud and note whether its
+   viewpoint ever jumps sideways mid-strafe (the fallback question).
+8. Switch live off (the last cloud is kept as a model; nothing else is needed).
+9. Record the session directory and the tape distance.
+
+### The analysis
+
+The pair table is the whole measurement. From the repo root:
+
+```sh
+.venv/bin/python -c "
+import json, collections
+pairs, status = collections.Counter(), collections.Counter()
+for line in open('debug_logs/<session>/log.jsonl'):
+    d = json.loads(line)
+    if d.get('event') == 'result':
+        pairs[(d.get('camera_bit'), d.get('camera'))] += 1
+        status[d.get('status')] += 1
+print('pairs:')
+for k, v in sorted(pairs.items(), key=lambda kv: str(kv[0])):
+    print('   bit=%-4s camera=%-6s x%d' % (k[0], k[1], v))
+print('status:', dict(status))
+print('bit0 answered IR_R  (the flip):', pairs.get((0, 'IR_R'), 0))
+print('bit1 answered IR_L  (inverse):', pairs.get((1, 'IR_L'), 0))
+"
+```
+
+On the pre-fix strafe run this prints `(0, IR_L) x 71`, `(0, IR_R) x 5`,
+`(1, IR_R) x 18`. The fix must drive the `(0, IR_R)` line to zero.
+
+### Decision, fixed before the run
+
+The run **confirms the fix** iff, in the session's `log.jsonl`:
+
+| # | Criterion | Value |
+| --- | --- | --- |
+| C1 | `(camera_bit=0, camera="IR_R")` pairs | **0** |
+| C2 | `(camera_bit=1, camera="IR_L")` pairs | **0** |
+| C3 | routed jobs (`camera_bit` 0 or 1) vs merged (`None`) | routed is a clear majority; a merged-dominated run is **inconclusive**, not a pass |
+
+Record, without gating on them: the full pair table, the status distribution
+(`preview`/`refused`/`no-points`), and the point-count range. A `refused` job
+whose frames the log kept (`frames-NN-*/`) is replayable with `tools/pika_depth.py`
+against the per-camera calibration if a refusal needs a name.
+
+C1 and C2 are the same rule seen from both bits: a routed bit is answered by its
+own camera and never by the other. C3 exists because the fix only engages on
+routed jobs - a run in which the stream never level-orders its periods sends
+`camera_bit=None` throughout, the selector runs on the merged difference, and
+there is no flip to find. That is a finding about the stream's tagging, not a
+pass of the fix.
+
+### The fallback question, kept separate
+
+Whether a bit-0 scene that traces nothing should fall back to `IR_R` or hold the
+last good view is **not** answerable from this log: `log_result` records the
+preview the window chose, so a fallback to bit 1 appears as an ordinary
+`(1, IR_R)` job, indistinguishable from a routed one. Settle it by watching the
+window during the strafe (does the cloud's viewpoint jump when one camera drops
+out?), or by adding per-bit observability to the log first. Do not read a clean
+C1/C2 as an answer to it.
+
+### If it fails
+
+- **A `(0, IR_R)` (or `(1, IR_L)`) job remains:** the bit-aware branch did not
+  engage for that job, or the selector still moves a routed scene. Replay the
+  job's kept recording against the per-camera calibration and read which camera
+  the engine reports; a recording that reconstructs the *other* camera is the
+  selector, one that refuses is the scene.
+- **Mostly `camera_bit=None`:** the stream is not level-ordering its periods
+  (`camera_bits` stays `None` in `app.py`), so nothing was routed. That is a
+  finding about period tagging; the fix is untested by this run, and the run is
+  inconclusive rather than failed.
+- **`camera` null throughout:** the calibration in use carries no cameras - the
+  run used the wrong file. Re-check P2/P3 and re-run.
+
+### Leaving the unit
+
+The scanner stays **in infrared mode and streaming** - the standing hardware
+rule, and the opposite of the offline benches' dark leave. Confirm the mode and
+gates with `python3 tools/pika_state.py` and record them in the sheet. The unit
+drops off USB and re-enumerates after the session; the code that reopens it must
+wait and retry, not fail once.
