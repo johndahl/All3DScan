@@ -3556,6 +3556,25 @@ class PikaLiveReconstructionTests(WindowTestCase):
         self.assertEqual(len(sent), 1)
         self.assertIsNone(sent[0][5])
 
+    def test_discovery_offers_the_validated_per_camera_calibration(self):
+        """With nothing chosen, the live window falls back to the repo's
+        validated per-camera fit (`calibrations/pika_per_camera_bench10.json`) -
+        the most relevant calibration - rather than the older single-view
+        calibration kept beside the captures. A calibration chosen by hand or
+        by an earlier connect still wins over it."""
+        window = self.open_window()
+        self.assertTrue(app._DEFAULT_LIVE_CALIBRATION.is_file(),
+                        "the default calibration must be committed in the repo")
+        self.assertIsNone(window._live_calibration)
+        window._discover_live_calibration()
+        self.assertEqual(window._live_calibration,
+                         app._DEFAULT_LIVE_CALIBRATION)
+        # A calibration already chosen is kept, not replaced by the default.
+        window._live_calibration = Path("hand/picked.json")
+        with mock.patch.object(type(window), "_show_live_calibration"):
+            window._discover_live_calibration()
+        self.assertEqual(window._live_calibration, Path("hand/picked.json"))
+
     def test_the_worker_keeps_the_camera_that_saw_the_scene(self):
         """The worker's per-camera orchestration, whole: the phase runs
         once per bit and the reconstruction with points is kept. The

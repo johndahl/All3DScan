@@ -103,6 +103,14 @@ from widgets import RibbonGroup
 #: to a live Pika without the user hunting for it.
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
+#: The calibration the live window falls back to when nothing else has been
+#: chosen: the repo's validated per-camera line fit (one rigid fan per IR
+#: camera), committed in `calibrations/`. It is the most validated calibration
+#: in the repo, so it is the most relevant default; a calibration chosen by
+#: hand or by an earlier connect always wins over it.
+_DEFAULT_LIVE_CALIBRATION = (_PROJECT_ROOT / "calibrations"
+                             / "pika_per_camera_bench10.json")
+
 
 def for_display(cloud: tuple) -> tuple:
     """A cloud cut down to what the viewport draws, and made contiguous so
@@ -2092,17 +2100,26 @@ class MainWindow(QMainWindow):
     # --- live 3D reconstruction -------------------------------------------------
 
     def _discover_live_calibration(self) -> None:
-        """Offers the calibration kept beside the captures, if there is one, so
-        a live Pika can be reconstructed without the user finding the file. A
-        calibration already chosen — by an earlier connect or by hand — is kept."""
+        """Offers the most relevant calibration available, so a live Pika can be
+        reconstructed without the user finding the file. The repo's validated
+        per-camera fit (`calibrations/pika_per_camera_bench10.json`) comes
+        first; the older single-view calibration kept beside the captures is
+        the fallback. A calibration already chosen — by an earlier connect or
+        by hand — is kept."""
         if self._live_calibration is None:
-            try:
-                import pika_preview
-                candidate = _PROJECT_ROOT / "captures" / "m4" / pika_preview.CALIBRATION_NAME
-            except ImportError:
-                # No analysis tools on this machine: there is nothing to offer,
-                # but the window still works and the user can load one by hand.
-                candidate = None
+            candidate = None
+            if _DEFAULT_LIVE_CALIBRATION.is_file():
+                candidate = _DEFAULT_LIVE_CALIBRATION
+            else:
+                try:
+                    import pika_preview
+                    candidate = (_PROJECT_ROOT / "captures" / "m4"
+                                 / pika_preview.CALIBRATION_NAME)
+                except ImportError:
+                    # No analysis tools on this machine: there is nothing to
+                    # offer, but the window still works and the user can load
+                    # one by hand.
+                    candidate = None
             if candidate is not None and candidate.is_file():
                 self._live_calibration = candidate
         self._show_live_calibration()
