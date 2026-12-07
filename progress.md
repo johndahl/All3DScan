@@ -7554,3 +7554,130 @@ engine points carrying `track_id`.
   **unresolved**. The instrumentation exposes it; it does not explain it.
 - The fallback display question (the hand-off to IR_R mid-strafe) stays open;
   this log cannot answer it.
+
+## 2026-12-07 (latest, twenty-eighth) — the stationary run confirms the mechanism: a stateless matcher re-assigns boundary fragments and per-line fit inversion turns it into a depth jump; the frames-kept toggle makes the trigger testable (twenty-eighth)
+
+### The stationary run, and what it rules out
+
+The operator held the scanner still on the bucket:
+`debug_logs/live-2026-12-07-004255` — 89 results, every one `status: "preview"`,
+every one `camera: "IR_R"` / `camera_bit: 1`, zero camera flips, `tape_mm: None`,
+calibration `calibrations/pika_per_camera_bench10.json` (`validated`). So the
+symptom is **stationary, single-camera** — not the camera selector, not scanner
+motion. **Observed.**
+
+The per-line depth spread over the 89 results is the symptom, quantified:
+
+| identity | depth_min | depth_max | spread | col | row |
+| --- | --- | --- | --- | --- | --- |
+| line-0 | 256.2 | 258.1 | 1.9 | 287-290 | 478-481 |
+| line-1 | 258.3 | 258.8 | 0.4 | 380-381 | 479-481 |
+| line-2 | 257.6 | 272.3 | 14.7 | 469-476 | 478-543 |
+| line-3 | 257.1 | 282.5 | 25.4 | 556-581 | 219-495 |
+| line-4 | 259.0 | 274.7 | 15.7 | 648-656 | 475-544 |
+| **line-5** | **224.8** | **306.2** | **81.4** | 681-766 | 346-554 |
+| line-6 | 255.0 | 280.8 | 25.8 | 829-852 | 304-478 |
+
+The right-most lines move; the left-most hold inside 2 mm. **Observed.**
+
+The fragment budget is conserved across the run: `traced: {11: 47, 10: 37, 9: 3,
+12: 2}`, `matched` identical per record, `fitted: {7: 89}`, `dropped: {0: 89}`,
+`dropped_ids` always `[]`. So the hop is **pure re-assignment** — no fragment
+appears or vanishes; they move between lines. **Observed.**
+
+### The decisive pair: rec05 vs rec06
+
+Two records at identical `traced: 10`, one second apart. The stable fragments keep
+position, depth *and* line; the flippers change depth exactly when they change
+line. **Observed.**
+
+- Stable: 282 mm @ c735-769 (line-5) and 281 mm @ c830-861 (line-6), both records.
+- Flipper 1, the c676-724 fragment: rec05 puts it on **line-5 at 224 mm**
+  (n142, r670-954); rec06 puts it on **line-4 at 347 mm** (n97, r759-954).
+- Flipper 2, the c772-800 fragment: rec05 on **line-6 at 210 mm** (n36); rec06 on
+  **line-5 at 369 mm** (n102) plus a 387 mm sliver (n11).
+
+Depth comes from the matched line's fit (`depth_of`/`depth_at`,
+`engine_rust/src/pika_reconstruct.rs` ~88-120:
+`depth = fit.coefficients[1] / (across − shape_at(fit, along))`). The matcher is
+stateless: `match_tracks_to_lines` / `match_tracks_multi_surface` re-derive the
+whole assignment from the current frame's tracks and keep no memory of the
+previous job's lines. So a fragment that lands on a different adjacent line is
+read through a different fit, and the depth jump is the **fit inversion**, not a
+measurement change. **Derived** (from code).
+
+The flippers localise to the line boundaries (line-4 ≈ c581-680, line-5 ≈
+c676-770, line-6 ≈ c773-862). The states flip together with line-6 leading, and
+`traced` alone does not determine the state. `row-untraced` is ruled out as the
+driver — it is a per-point rejection, not a fragment-level one. **Observed.**
+
+### What is confirmed, and what is not
+
+- **Confirmed (Observed):** the mechanism. A stateless matcher re-assigns
+  boundary fragments between adjacent lines, and per-line fit inversion turns that
+  into a depth jump. The bucket's right-most bottom line moves while the scanner
+  is held still. The twenty-seventh section's instrumentation is what made this
+  readable.
+- **Not confirmed — the trigger.** Why a boundary fragment's assignment flips from
+  frame to frame. Two candidates: the fragment's own pixels move (tracer jitter or
+  scene/illumination drift), or the pixels hold and the global assignment shifts
+  under them (matcher sensitivity to *other* tracks). The log's fragment extents
+  do change at the flip (c676-724 → c676-709, r670-954 → r759-954), but that
+  extent is measured over the fragment's *reconstructed points*, which a
+  re-assignment to a different line's extent gate can trim — so the log cannot
+  tell "pixels moved" from "gating trimmed". **This needs the pixels**, and the
+  run that best shows the symptom kept none.
+
+### Why the run kept no frames, and the toggle that fixes that
+
+The keep-condition in `LiveDebugLog.log_result` was
+`if problems or preview.get("cloud") is None:` — a clean preview logs one line and
+discards its periods, by design (the module docstring says so). A stationary scene
+produces only clean previews, so the trigger test was impossible on the very run
+that shows the symptom.
+
+`gui_python/pika_debug_log.py` gains the `ALL3DSCAN_DEBUGFRAMES` env var
+(constant `DEBUGFRAMES_ENV`, line 62) and a
+`keep_preview_frames: bool | None = None` constructor argument — `None` asks the
+environment, an explicit `True`/`False` wins. The keep-condition is now
+`if (problems or preview.get("cloud") is None or self._keep_preview_frames):`. It
+defaults **off**, so a clean result still keeps no frames and
+`test_a_clean_result_logs_a_line_and_keeps_no_frames` still passes. The env-var
+route follows the `ALL3DSCAN_FEED` / `ALL3DSCAN_MESSAGES` precedent and needs no
+app change — the window builds the log bare at `gui_python/app.py:1165`. The kept
+recordings are already in the `pika_capture.py --out` format, so they stay the
+replay path; no new capture tool is needed.
+
+Pinned:
+
+- `test_a_clean_result_keeps_frames_when_preview_frames_are_asked_for` — a clean
+  preview with `keep_preview_frames=True` keeps a recording that replays through
+  `pika_replay.load_recording` + `observations` with `rejects == []`.
+- `test_the_debugframes_environment_variable_turns_preview_frames_on` — the env
+  var turns preview frames on for a bare log; an explicit `keep_preview_frames=False`
+  overrides it.
+
+`gui_python.tests.test_debug_log`: **20 OK** (was 18).
+
+### BENCH-12, the frames-kept capture
+
+Written into `docs/PIKA_BENCH_PROTOCOL.md` with its decision and gates fixed
+before any log is read. The run is a stationary bucket capture under
+`ALL3DSCAN_DEBUGFRAMES=1`. Gates: **C1** at least one boundary-fragment flip in
+the log (else inconclusive); **C2** the boundary fragment's tracked `(row, column)`
+set before vs. after the flip — holds ⇒ re-assignment (matcher-driven), moves ⇒
+tracer/scene-driven; **C3** the log's extent change agrees with C2. Every analysis
+command was verified to run verbatim: the per-record fragment dump needs only
+`log.jsonl`, and the offline re-trace (`tools/pika_depth.py --json`) carries a
+device-settings caveat — `settings_match` in `tools/pika_scene.py` may refuse, as
+it did on the strafe recording — and a gating caveat. **Not yet run** — it needs
+the scanner and the operator.
+
+### What this sets up, and what it does not settle
+
+- The trigger test (BENCH-12) is the next move; it needs the operator.
+- The fix is gated on the trigger and is **not** attempted yet: temporal hysteresis
+  (prefer the previous job's line within tolerance) if the pixels hold, tracer or
+  scene work if they move.
+- The fallback display question (the IR_R hand-off mid-strafe) stays open; this
+  log cannot answer it.

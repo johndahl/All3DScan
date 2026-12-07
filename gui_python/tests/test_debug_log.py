@@ -145,6 +145,41 @@ class DebugLogReplayTests(unittest.TestCase):
         self.assertEqual(record["matched"], 7)
         self.assertNotIn("recording", record)
 
+    def test_a_clean_result_keeps_frames_when_preview_frames_are_asked_for(
+            self):
+        # The fragment-hop trigger question needs the pixels of a cloud that
+        # *looks* fine, so keeping frames for clean previews is the one knob
+        # that makes that capture possible. Same replay path as a warned
+        # result: the offline tools must load what it writes unchanged.
+        log = pika_debug_log.LiveDebugLog(root=self.root,
+                                          keep_preview_frames=True)
+        session, recording = self.preview_saved(log, clean_preview())
+        import json
+        record = json.loads((session / "log.jsonl").read_text())
+        self.assertEqual(record["status"], "preview")
+        self.assertEqual(record["recording"], recording.name)
+        loaded = pika_replay.load_recording(str(recording))
+        found, rejects, _summary = pika_replay.observations(loaded)
+        self.assertEqual(rejects, [])
+        self.assertEqual(len(found), len(self.periods))
+
+    def test_the_debugframes_environment_variable_turns_preview_frames_on(
+            self):
+        # The window builds LiveDebugLog bare, so the diagnostic flips it
+        # through the environment; an explicit constructor value still wins.
+        self.addCleanup(os.environ.pop, pika_debug_log.DEBUGFRAMES_ENV, None)
+        os.environ[pika_debug_log.DEBUGFRAMES_ENV] = "1"
+        log = pika_debug_log.LiveDebugLog(root=self.root)
+        session, _recording = self.preview_saved(log, clean_preview())
+        import json
+        record = json.loads((session / "log.jsonl").read_text())
+        self.assertIn("recording", record)
+        forced_off = pika_debug_log.LiveDebugLog(root=self.root,
+                                                 keep_preview_frames=False)
+        forced_off.log_result(self.periods, "some/cal.json", clean_preview(),
+                              0.2)
+        self.assertEqual(list(forced_off.session_dir.glob("frames-*")), [])
+
     def test_a_partial_result_logs_what_was_dropped(self):
         # Fix 2 (operator decision 2026-12-06): a partial cloud's log line
         # says how many tracked lines position matching could not place and

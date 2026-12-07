@@ -17,7 +17,7 @@ fact. This log keeps both halves of the evidence:
   `tools/pika_look.py` to look, `tools/pika_depth.py --calibration ...` to
   re-run the reconstruction, the GUI's File ▸ Open Pika capture once the
   folder sits under `captures/`. A clean reconstruction logs its line and
-  keeps no frames.
+  keeps no frames, unless DEBUGFRAMES_ENV is set.
 
 The manifest entries carry what the live stream knew: the device's camera
 tag (3084/3340) as a metadata record when the period arrived labelled, and
@@ -34,6 +34,7 @@ are never pruned: they are what "almost always warns" is measured against.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -50,6 +51,15 @@ DEFAULT_LOG_ROOT = ROOT / "debug_logs"
 #: a laptop disk: ~6 x 40 MB worst case. The JSONL lines are kept whatever
 #: this is.
 DEFAULT_MAX_RECORDINGS = 6
+
+#: Set to anything but "0" and the log also keeps frames for *clean preview*
+#: results, not only warned or refused ones. A clean reconstruction says
+#: nothing over the viewport, so by default its frames are the first to go -
+#: but a diagnosis that needs the pixels of a cloud that *looks* fine (for
+#: example settling which line a boundary fragment gets assigned to) turns it
+#: on. Spelled like the ALL3DSCAN_* toggles the window reads elsewhere, and
+#: read at construction so the app needs no code change to use it.
+DEBUGFRAMES_ENV = "ALL3DSCAN_DEBUGFRAMES"
 
 #: The cadence claimed for a written recording. The live stream's real rate
 #: does not survive into memory (the app keeps a window of periods, not a
@@ -83,7 +93,8 @@ frames-NN-*/    the periods that produced a warned or refused result, in the
                 or copy the directory under captures/ and open it from the
                 app's File > Open Pika capture.
 
-Frames are kept only for warned results; every attempt logs a line. At most
+Frames are kept for warned or refused results, and - when ALL3DSCAN_DEBUGFRAMES
+is set - for clean previews too. Every attempt logs a line. At most
 %d frame recordings are kept per session, oldest deleted first.
 """ % DEFAULT_MAX_RECORDINGS
 
@@ -202,9 +213,16 @@ class LiveDebugLog:
     """
 
     def __init__(self, root: Path | None = None,
-                 max_recordings: int = DEFAULT_MAX_RECORDINGS) -> None:
+                 max_recordings: int = DEFAULT_MAX_RECORDINGS,
+                 keep_preview_frames: bool | None = None) -> None:
         self._root = Path(root) if root is not None else DEFAULT_LOG_ROOT
         self._max_recordings = max(0, int(max_recordings))
+        # None means "ask the environment": the window builds this log bare,
+        # so a diagnostic turns preview frames on without touching app code.
+        # An explicit True/False (a test, a future menu item) wins over the env.
+        if keep_preview_frames is None:
+            keep_preview_frames = os.environ.get(DEBUGFRAMES_ENV, "0") != "0"
+        self._keep_preview_frames = bool(keep_preview_frames)
         self._session: Path | None = None
         self._recordings: list[Path] = []
         self._recording_seq = 0
@@ -322,7 +340,8 @@ class LiveDebugLog:
             # this can, per identity, without a frame.
             "lines": _line_summary(result.get("points") or []),
         }
-        if problems or preview.get("cloud") is None:
+        if (problems or preview.get("cloud") is None
+                or self._keep_preview_frames):
             directory = self._write_recording(periods, slots)
             if directory:
                 record["recording"] = directory

@@ -1601,3 +1601,205 @@ rule, and the opposite of the offline benches' dark leave. Confirm the mode and
 gates with `python3 tools/pika_state.py` and record them in the sheet. The unit
 drops off USB and re-enumerates after the session; the code that reopens it must
 wait and retry, not fail once.
+
+## BENCH-12 - the stationary boundary capture: when the right-most line jumps, is it holding the same pixels? (NOT RUN)
+
+**What this decides.** The residual jitter on a genuinely stationary scene —
+"the right-most bottom line is moving even though the scanner is held completely
+still" — was traced in `debug_logs/live-2026-12-07-004255` to fragment
+re-assignment. A fragment sitting near a line boundary lands on one adjacent
+line in some jobs and the other in others, and because each point's depth is
+read from the *matched* line's fit, the hand-off is a depth jump: across 89
+results, line-5's depth spread is 81.4 mm and line-6's is 25.8 mm, while
+line-0 and line-1 hold within 1.9 mm. The matcher is stateless —
+`match_tracks_to_lines` / `match_tracks_multi_surface` re-derive the whole
+assignment from the current frame's tracks every job and keep no memory of the
+previous job's lines (`engine_rust/src/pika_reconstruct.rs`). So the open
+question is not *whether* the boundary re-assigns — the log proves it does — but
+*what makes one job's assignment differ from the last*: either the boundary
+fragment's own pixels move (tracer jitter, scene or illumination drift), or the
+pixels hold and the global assignment shifts under them (matcher sensitivity to
+small changes in *other* tracks). The two have different fixes — temporal
+hysteresis versus tightening the tracer or stabilising the scene — so this bench
+exists to tell them apart before either is attempted.
+
+**Why this run must keep frames.** The debug log keeps frames only for warned or
+refused results, by design. A stationary scene produces clean *previews*, which
+log one line and discard their periods, so an ordinary run reproduces only the
+log-only evidence of `004255` and cannot answer the pixel question. This bench is
+run with `ALL3DSCAN_DEBUGFRAMES=1`, which makes `LiveDebugLog` keep frames for
+clean previews too; the toggle was added for exactly this and is pinned by
+`test_a_clean_result_keeps_frames_when_preview_frames_are_asked_for` and
+`test_the_debugframes_environment_variable_turns_preview_frames_on`. It is off by
+default, so ordinary runs are unaffected.
+
+**What a pass decides, and what it does not.** It decides the driver of the
+re-assignment hop on this scene, at this distance, with this calibration. It does
+not decide the fix: a "pixels hold" result points at temporal hysteresis, a
+"pixels move" result points at the tracer or the scene, and either way the fix is
+a separate change gated on its own evidence. It does not generalise either: the
+bucket's depth discontinuity is what makes the boundary ambiguous, and a flat
+card (BENCH-11's target) has no boundary fragment to flip, so a card run here is
+inconclusive, not a pass.
+
+### Equipment
+
+- The Pika on the bus (`2bc5:0c0b`), IR line mode, streaming.
+- The bucket scene — the one that jitters. Not the flat card.
+- A fixed stand or bench rig: neither the scanner nor the target may move during
+  the run. Any drift is a confound, and it gets noted.
+- The window, launched with the toggle:
+  `ALL3DSCAN_DEBUGFRAMES=1 .venv/bin/python gui_python/app.py` from the repo root
+  (`DISPLAY=:0` where the scanner is attached). The env var is the only
+  difference from an ordinary live run.
+
+### Preconditions
+
+Record each before the capture. A "no" stops the run.
+
+| # | Check | How |
+| --- | --- | --- |
+| P1 | Unit on the bus, IR line mode, streaming | `python3 tools/pika_state.py`; the IR pane shows live frames |
+| P2 | Live calibration is the per-camera fit | Camera panel shows `calibrations/pika_per_camera_bench10.json`, status `validated` |
+| P3 | Target and scanner fixed for the whole run | Both clamped; no hands on either during the run |
+| P4 | The right-most bottom line is in view and jittering | Watch the symptom live before starting; a run with no hop decides nothing |
+
+### Procedure
+
+1. Audit the unit (`python3 tools/pika_state.py`); note the mode, gates and
+   exposure. This run leaves the unit in that state, not dark.
+2. Fix the scanner and the bucket so neither can move during the run.
+3. Launch the window with the toggle:
+   `ALL3DSCAN_DEBUGFRAMES=1 .venv/bin/python gui_python/app.py`.
+4. Connect to the Pika; confirm the calibration is bench10 (P2).
+5. Start **Pika live**. Let the cloud appear and settle.
+6. Hold completely still for about 60 seconds — the `004255` run logged 89
+   results in that span. Touch nothing. Watch the right-most bottom line and note
+   roughly when it jumps; the `seconds` field on each result ties to the wall
+   clock, so a rough note is enough.
+7. Stop live. Note the session directory (the newest under `debug_logs/`) and
+   confirm `frames-NN-*` directories exist — with the toggle on, most results
+   should have one. If there are none, the toggle did not take and the run cannot
+   answer the question.
+
+### The analysis
+
+Two measurements, in this order. The first needs only `log.jsonl`; the second
+uses the kept frames.
+
+**1. The hop, from the log.** Dump every result's fragments sorted by column and
+watch the right-most ones. From the repo root:
+
+```sh
+.venv/bin/python -c "
+import json
+for i, line in enumerate(open('debug_logs/<session>/log.jsonl')):
+    d = json.loads(line)
+    if d.get('event') != 'result':
+        continue
+    frags = sorted(
+        (f['column_min'], ln['identity'], f['depth_mm'], f['n'],
+         f['column_min'], f['column_max'], f['row_min'], f['row_max'],
+         f['track_id'])
+        for ln in (d.get('lines') or []) for f in (ln.get('fragments') or []))
+    print('rec%02d t=%s traced=%s' % (i, d.get('seconds'), d.get('traced')))
+    for _c, ident, dep, n, c0, c1, r0, r1, tid in frags:
+        print('    %-8s tid=%-3s %6.1fmm n=%-4d c%4.0f-%-4.0f r%4.0f-%-4.0f'
+              % (ident, tid, dep, n, c0, c1, r0, r1))
+" | less
+```
+
+Find a boundary fragment — one whose column range stays put (within a few px)
+across a stretch of results — and the results where its line identity changes. In
+`004255` that is the fragment at c676-724: line-5 at 223.8 mm for rec00-05, then
+line-4 at 347 mm for rec06-07. Note whether its column/row extent moved when it
+flipped. This is suggestive but not decisive: the extent is measured over the
+fragment's *reconstructed points*, and a re-assignment to a different line's
+extent gate can trim them, so an extent change is not by itself proof the pixels
+moved.
+
+**2. The pixels, from the frames.** Reconstruct two consecutive kept recordings
+that straddle the hop and compare the boundary fragment's tracked pixel set.
+`row`/`column` on a point are the track's raw image coordinates, so:
+
+```sh
+.venv/bin/python tools/pika_depth.py \
+    --calibration calibrations/pika_per_camera_bench10.json --json \
+    debug_logs/<session>/frames-<before>-* > /tmp/before.json
+.venv/bin/python tools/pika_depth.py \
+    --calibration calibrations/pika_per_camera_bench10.json --json \
+    debug_logs/<session>/frames-<after>-*  > /tmp/after.json
+```
+
+then compare the boundary fragment's points between the two, by column range
+(`track_id` is renumbered per recording, so the column window from measurement 1
+is the join key):
+
+```sh
+.venv/bin/python -c "
+import json
+c0, c1 = 676, 724   # the boundary fragment's column range, from measurement 1
+def pts(path):
+    return sorted((round(p['row'], 1), round(p['column'], 1))
+                  for p in json.load(open(path))['points']
+                  if c0 <= p['column'] <= c1)
+b, a = pts('/tmp/before.json'), pts('/tmp/after.json')
+print('before %d pts, after %d pts, shared %d'
+      % (len(b), len(a), len(set(b) & set(a))))
+"
+```
+
+If most of the smaller set's (row, column) positions appear in both, the fragment
+held its pixels and the hop is pure re-assignment. If they sit on different
+positions, the tracer moved. Two caveats, both honest:
+
+- **Device settings.** The offline reconstruction refuses a scene whose device
+  read-back disagrees with the calibration's signature (`settings_match` in
+  `tools/pika_scene.py`: same preset and equal values on every property both
+  report). A refused re-trace still prints JSON, but with an empty `points` and a
+  `problems` entry — the comparison then shows `0 pts`, and measurement 2 cannot
+  run. If that happens, note it and fall back to measurement 1; the calibration's
+  `settings_signature` may be stripped for the comparison, since the question is
+  about pixels, not settings.
+- **Gating.** The `points` a re-trace prints are the *in-range* reconstructed
+  ones, so a fragment that changed lines may keep a different subset. That does
+  not spoil the test: points that coincide at the same positions prove the track
+  held, and a systematic shift proves it moved; only the count is affected.
+
+### Decision, fixed before the run
+
+The run **names the driver** iff the log shows at least one boundary-fragment
+flip and measurement 2 separates the two cases:
+
+| # | Criterion | Value |
+| --- | --- | --- |
+| C1 | A boundary fragment flips in the log (its line identity changes while it stays in view) | ≥ 1; a run with none is **inconclusive**, not a pass |
+| C2 | The boundary fragment's tracked (row, column) set, before vs. after the flip | **Holds** (most positions shared) ⇒ re-assignment / matcher-driven; **Moves** (positions systematically shift, > ~2 px) ⇒ tracer / scene-driven |
+| C3 | Measurement 1's extent change agrees with C2 | A disagreement resolves in C2's favour — the log extent is post-gate |
+
+C2 is the whole point: it is the one number that tells temporal hysteresis from
+tracer tightening. Record, without gating on them: the full fragment dump, the
+per-line depth-spread table, and whether the flips are discrete states (a
+fragment sits on one line for several results) or jitter (it alternates).
+
+### If it fails or is inconclusive
+
+- **No flip in the log (C1 unmet):** the scene did not exercise the boundary
+  during the run. Re-check P4 and re-run; a flat card will not produce a flip.
+- **The re-trace refuses on device settings:** see the caveat; measurement 1 alone
+  can still separate a stable-extent flip (re-assignment) from a moving-extent
+  flip (pixels), less firmly.
+- **Pixels move (C2 = Moves):** the tracer is not holding the boundary. The fix
+  is upstream of the matcher — tracer prominence or min-signal at the boundary, or
+  scene stability — and this bench has named it.
+- **Pixels hold (C2 = Holds):** the matcher re-assigns a stable fragment because
+  the global assignment shifts. The fix is temporal hysteresis (prefer the
+  previous job's line within tolerance) or refusing boundary-straddling fragments
+  — and this bench has named it.
+
+### Leaving the unit
+
+The scanner stays **in infrared mode and streaming** — the standing hardware rule.
+Confirm the mode and gates with `python3 tools/pika_state.py` and record them. The
+unit drops off USB and re-enumerates after the session; the code that reopens it
+must wait and retry, not fail once.
