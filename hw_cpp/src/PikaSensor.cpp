@@ -19,6 +19,23 @@ namespace {
 // colour camera's "RG" ones.
 constexpr const char* kDepthNodeName = "De";
 
+// The colour node's name in sysfs is "Creality Pika RG"; "RG" is what the
+// vendor's own tools match on, and it separates that node from the depth
+// camera's "De" ones.
+constexpr const char* kColorNodeName = "RG";
+
+// One YUYV 4:2:2 macro-pair (Y0 Cb Y1 Cr) to two RGB24 pixels was the first
+// plan for this node, and the bench refused it (measured with v4l2-ctl,
+// 2026-12-09): the RG node enumerates YUYV 4:2:2 and MJPG at 1280x960, but
+// YUYV streaming dies at VIDIOC_DQBUF with EINVAL at every rate tried (15,
+// 30 and 60 fps) and at 640x480 too, while MJPG delivers frames at the same
+// rates. The enumerated format is a promise the firmware does not keep; what
+// it actually streams is MJPG, so PikaColorSensor reads MJPG and hands the
+// JPEG bytes over untouched. Decoding is the caller's business: the window
+// shows it through Pillow, and the debug log writes the JPEG as it arrived -
+// evidence of a scene, not input to a replay, so nothing needs to decode it
+// twice.
+
 // Enough buffers for the driver to keep filling while the reader is busy
 // pairing, few enough that a reader which falls behind is not reading images
 // from a quarter of a second ago.
@@ -446,6 +463,91 @@ bool pikaPresent() {
     return revoscan::usb::findV4l2CaptureNodeNamed(kPikaVendorId, kPikaProductId,
                                                    V4L2_PIX_FMT_GREY, kPikaWidth,
                                                    kPikaHeight, kDepthNodeName)
+        .has_value();
+}
+
+PikaColorSensor::PikaColorSensor(std::unique_ptr<revoscan::usb::V4l2Capture> node,
+                                 uint32_t fps)
+    : node_(std::move(node)), fps_(fps), backendName_("V4L2") {}
+
+PikaColorSensor::~PikaColorSensor() {
+    if (node_) {
+        node_->stop();
+        node_->close();
+    }
+}
+
+bool PikaColorSensor::read(int32_t timeoutMs) {
+    if (!node_) {
+        lastError_ = "the Pika colour sensor is closed";
+        return false;
+    }
+    if (node_->deviceGone()) {
+        lastError_ = node_->lastError().empty() ? "the Pika is no longer connected"
+                                                : node_->lastError();
+        return false;
+    }
+    if (!node_->isStreaming() && !node_->start()) {
+        lastError_ = node_->lastError().empty() ? "could not start the stream"
+                                                : node_->lastError();
+        return false;
+    }
+    auto frame = node_->readFrame(timeoutMs);
+    if (!frame) {
+        lastError_ = node_->lastError().empty() ? "no buffer within the timeout"
+                                                : node_->lastError();
+        return false;
+    }
+    // The node streams MJPG (see the note above the YUYV history). A buffer
+    // that is not a JPEG is the device saying something other than what it
+    // enumerated, and passing it on would hand the caller a decode error far
+    // from its cause: say so here instead.
+    const auto& bytes = frame->bytes;
+    if (bytes.size() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 ||
+        bytes[bytes.size() - 2] != 0xFF || bytes[bytes.size() - 1] != 0xD9) {
+        lastError_ = "the colour node sent " + std::to_string(bytes.size()) +
+                     " bytes that are not a JPEG";
+        return false;
+    }
+    buffer_ = bytes;
+    bufferTimestampUs_ = frame->timestampUs;
+    bufferSequence_ = frame->sequence;
+    return true;
+}
+
+bool PikaColorSensor::connected() const {
+    return node_ && node_->isOpen() && !node_->deviceGone();
+}
+
+std::unique_ptr<PikaColorSensor> openPikaColorSensor(uint32_t fps) {
+    const uint32_t asked = fps > 0 ? fps : kPikaColorDefaultFps;
+    // MJPG, not the YUYV the node also enumerates: measured 2026-12-09, YUYV
+    // streaming dies at VIDIOC_DQBUF with EINVAL at every rate and resolution
+    // tried, and only MJPG delivers frames. See the note in the .cpp.
+    const auto path = revoscan::usb::findV4l2CaptureNodeNamed(
+        kPikaVendorId, kPikaProductId, V4L2_PIX_FMT_MJPEG, kPikaWidth, kPikaHeight,
+        kColorNodeName);
+    if (!path) {
+        throw std::runtime_error(
+            "no Creality Pika colour camera (2bc5:0c0b) offering 1280x960 "
+            "MJPG: it is unplugged, or another program has it open");
+    }
+    auto node = std::make_unique<revoscan::usb::V4l2Capture>();
+    if (!node->open(*path, V4L2_PIX_FMT_MJPEG, kPikaWidth, kPikaHeight, kBufferCount,
+                    asked)) {
+        throw std::runtime_error("could not open " + *path + ": " + node->lastError());
+    }
+    const uint32_t rate = negotiatedFps(*node, asked);
+    if (!node->start()) {
+        throw std::runtime_error("could not start " + *path + ": " + node->lastError());
+    }
+    return std::make_unique<PikaColorSensor>(std::move(node), rate);
+}
+
+bool pikaColorPresent() {
+    return revoscan::usb::findV4l2CaptureNodeNamed(kPikaVendorId, kPikaProductId,
+                                                   V4L2_PIX_FMT_MJPEG, kPikaWidth,
+                                                   kPikaHeight, kColorNodeName)
         .has_value();
 }
 

@@ -296,6 +296,56 @@ class PikaSensor:
     @property
     def closed(self) -> bool: ...
 
+class PikaColorSensor:
+    """The Creality Pika's colour camera — the node the vendor calls "RG" —
+    as JPEG bytes, exactly as the node delivered them.
+
+    It is the scene the scanner is looking at, not a measurement. Measured
+    2026-12-09: the node enumerates YUYV and MJPG at 1280x960, but only MJPG
+    streams — YUYV dies at VIDIOC_DQBUF with EINVAL at every rate tried — so
+    the frames arrive as JPEG and decoding is the caller's business: the
+    window shows them through Pillow, and the debug log writes the JPEG as it
+    arrived. The camera shares the rig's SuperSpeed link with the depth node,
+    so callers open it best-effort beside a PikaSensor and treat its absence
+    as "no colour", never as a fault: a unit whose colour node is held
+    elsewhere still has its infrared stream, and this class never opens in its
+    place.
+    """
+
+    def __init__(self, fps: int | None = None) -> None:
+        """Opens the colour node and starts it streaming at fps
+        (pika_color_default_fps by default), which the camera may round to the
+        rate it really runs at. Raises OSError with the reason if there is no
+        colour camera to read."""
+    def __enter__(self) -> "PikaColorSensor": ...
+    def __exit__(self, *exc_info: object) -> None: ...
+    def capture(self, timeout_ms: int = 1000) -> bytes | None:
+        """Waits up to timeout_ms for one colour frame and returns its JPEG
+        bytes; None if none came, which last_error says the reason for."""
+    @property
+    def width(self) -> int: ...
+    @property
+    def height(self) -> int: ...
+    @property
+    def fps(self) -> int:
+        """The rate the colour camera agreed to run at, which is not always
+        the one asked for."""
+    @property
+    def frame_index(self) -> int: ...
+    @property
+    def connected(self) -> bool:
+        """Whether the colour node is still there. False once the scanner has
+        unplugged, after which capture() never gives another frame."""
+    @property
+    def backend(self) -> str: ...
+    @property
+    def last_error(self) -> str:
+        """Why the last call that failed did, such as a capture returning None."""
+    @property
+    def closed(self) -> bool: ...
+    def close(self) -> None:
+        """Lets the camera go. Calls after this raise ValueError."""
+
 class Fusion:
     """Builds one point cloud out of a scan's frames.
 
@@ -373,11 +423,75 @@ def pika_default_fps() -> int:
     """The rate a Pika's depth camera is asked for when nothing was chosen. The
     camera may settle on a different one, which a PikaSensor's fps says."""
 
+def pika_color_present() -> bool:
+    """Whether a Pika's colour camera node is on the system, without opening
+    it. The colour camera shares the rig with the depth one, so this asks the
+    same question of the same device."""
+
+def pika_color_default_fps() -> int:
+    """The rate a Pika's colour camera is asked for when nothing was chosen.
+    The camera may settle on a different one, which a PikaColorSensor's fps
+    says."""
+
 def pika_illumination_presets() -> list[str]:
     """The illumination presets a PikaSensor's illuminate() takes, by name.
     "speckle-lit" is the combination measured on the bench to produce the
     alternation in level the depth camera's two buffers per period show; the
     others are the single emitters."""
+
+def pika_line_stereo(left: npt.NDArray[np.uint8], right: npt.NDArray[np.uint8], *,
+                     min_signal: float = 60.0, max_epipolar_px: float = 3.0,
+                     max_gap_mm: float = 2.0, track_dedup_px: float = 10.0,
+                     depth_range_mm: tuple[float, float] | None = None,
+                     width_refine: bool = False,
+                     adaptive_floor: tuple[float, int, float, float] | None = None) -> dict:
+    """Line stereo, whole, in one call: two IR camera views in, a point cloud
+    in the left camera's frame out.
+
+    `left` and `right` are same-shaped grayscale frames - the per-camera views
+    extracted from a two-camera recording. The function traces each frame's DOE
+    lines, matches them across the rig's epipolar geometry and triangulates,
+    end to end in this one engine call with no Python stage in between. The rig
+    calibration is the one shipped in resources/ and embedded at compile time,
+    so there is nothing to pass.
+
+    The rig is not symmetric: swapping the two cameras mis-triangulates, so the
+    caller pairs them by content (which ordering actually lands lines on the
+    other camera's epipolar curves), not by a metadata tag.
+
+    A fan line double-traced as two nearby ridges is reported once: left
+    tracks closer than `track_dedup_px` count as one line, and `tracks_left`
+    counts the distinct fan lines, keeping the longer trace of each, so a
+    split trace cannot be matched to the wrong neighbour's ridge and flip the
+    job between depth layers. `track_dedup_px = 0` disables the merge.
+
+    Returns a dict: `points` (each with `x_mm`, `y_mm`, `z_mm`, `depth_mm`,
+    `column`, `row`, `track_id`, `gap_mm`), `coverage`, `tracks_left`,
+    `tracks_right`, `short_tracks`, `median_depth_mm`, `track_assignment`
+    (which track-level assignment ran: "continuous", "epipolar" or "none")
+    and `per_track`. The
+    `min_signal` floor suits real bench captures, whose peaks sit far below a
+    synthetic test scene's. Raises ValueError if the two views differ in shape.
+
+    Two tracer upgrades are opt-in (2026-12-10 bench work, both default off
+    until a known-distance target says otherwise):
+
+    `width_refine` re-centres each traced point on the baseline-subtracted
+    centroid of the profile across the line, over a window scaled by the
+    measured line width. On a symmetric profile the Hessian centre already is
+    the centroid and nothing moves (measured depth parity <= 1.3 mm on the
+    bench captures); on a wide, blurred or partly saturated line it pulls the
+    point off the peak and onto the energy centroid.
+
+    `adaptive_floor` replaces the single global `min_signal` amplitude gate
+    with a per-block one: `clamp(k * block_median_background, lo, hi)`, with
+    the tuple read as `(k, block_px, lo, hi)`. A dim line in a dark region is
+    then judged against that region's own background instead of the whole
+    frame. On the warm debug recording (floor 20) k=1.2, block=64, lo=0.3x,
+    hi=2.5x the floor raised good tracks 8 -> 9 and coverage 0.68 -> 0.85 with
+    depth parity mean 0.9 mm; on the brighter exposure-3000 capture the same
+    settings lost tracks, so it is not a uniform win and stays off by default.
+    """
 
 def available_sensors() -> list[str]:
     """The sensors this machine can be asked for right now, by the key the

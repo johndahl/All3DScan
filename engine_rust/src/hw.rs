@@ -206,7 +206,49 @@ mod ffi {
         fn backend_name(self: &PikaSensor) -> &CxxString;
         #[cxx_name = "lastError"]
         fn last_error(self: &PikaSensor) -> &CxxString;
+
+        type PikaColorSensor;
+
+        #[cxx_name = "openPikaColorSensor"]
+        fn open_pika_color_sensor(fps: u32) -> Result<UniquePtr<PikaColorSensor>>;
+        #[cxx_name = "pikaColorPresent"]
+        fn pika_color_present() -> bool;
+        /// The rate to ask for when no rate was chosen; 0 means the same thing
+        /// to open_pika_color_sensor.
+        #[cxx_name = "pikaColorDefaultFps"]
+        fn pika_color_default_fps() -> u32;
+
+        /// Waits up to timeout_ms for the colour camera's next buffer, and
+        /// converts it to RGB24. False if none came, or the node went away;
+        /// last_error() says which.
+        fn read(self: Pin<&mut PikaColorSensor>, timeout_ms: i32) -> bool;
+        /// The newest buffer's pixels, row-major RGB24, width() * height() * 3
+        /// bytes. Valid until the next read().
+        fn buffer(self: &PikaColorSensor) -> &CxxVector<u8>;
+        /// The kernel's timestamp for that buffer, and the node's own count of
+        /// the buffers it delivered.
+        #[cxx_name = "bufferTimestampUs"]
+        fn buffer_timestamp_us(self: &PikaColorSensor) -> u64;
+        #[cxx_name = "bufferSequence"]
+        fn buffer_sequence(self: &PikaColorSensor) -> u32;
+        fn width(self: &PikaColorSensor) -> u32;
+        fn height(self: &PikaColorSensor) -> u32;
+        /// The rate the node agreed to run at, which is not always the one
+        /// asked for.
+        fn fps(self: &PikaColorSensor) -> u32;
+        fn connected(self: &PikaColorSensor) -> bool;
+        #[cxx_name = "backendName"]
+        fn backend_name(self: &PikaColorSensor) -> &CxxString;
+        #[cxx_name = "lastError"]
+        fn last_error(self: &PikaColorSensor) -> &CxxString;
     }
+}
+
+/// The frame rate the Pika's colour camera is asked for when nothing was
+/// chosen. The C++ side owns the number (kPikaColorDefaultFps); the bridge
+/// cannot reach a constexpr, so it reaches the function that returns it.
+pub fn pika_color_default_fps() -> u32 {
+    ffi::pika_color_default_fps()
 }
 
 /// The frame rate the Pika's depth camera is asked for when nothing was
@@ -231,6 +273,11 @@ unsafe impl Send for ffi::Pop4Sensor {}
 // of which is tied to the thread that opened the node. It is not thread-safe,
 // but calls go through & and &mut, so they never overlap.
 unsafe impl Send for ffi::PikaSensor {}
+
+// SAFETY: a PikaColorSensor holds one V4L2 file descriptor and plain buffers,
+// none of which is tied to the thread that opened the node. It is not
+// thread-safe, but calls go through & and &mut, so they never overlap.
+unsafe impl Send for ffi::PikaColorSensor {}
 
 /// One frame, copied out of the sensor's C++ buffers. The images are
 /// row-major, `width` x `height` pixels, but for the colour image, which is
@@ -1041,6 +1088,89 @@ impl Drop for PikaSensor {
         // stops and closes the node after this runs, so the vendor control is
         // still open to write to.
         let _ = self.dark();
+    }
+}
+
+/// The Creality Pika's colour camera (the "RG" node) over V4L2: MJPG frames
+/// handed over exactly as the node delivered them (validated as JPEG in
+/// hw_cpp). Measured 2026-12-09: the node enumerates YUYV but only MJPG
+/// streams, so decoding is the caller's business. It shares the rig's
+/// SuperSpeed link with the depth node, so callers open it best-effort beside
+/// the depth sensor and treat its absence as "no colour", never as a fault.
+pub struct PikaColorSensor {
+    inner: cxx::UniquePtr<ffi::PikaColorSensor>,
+    width: u32,
+    height: u32,
+    fps: u32,
+    frame_index: u64,
+}
+
+impl PikaColorSensor {
+    /// Opens the Pika's colour node and starts it streaming at `fps`, which
+    /// the camera may round to the rate it really runs at. Err says why there
+    /// is no colour camera to read.
+    pub fn open(fps: u32) -> Result<Self, cxx::Exception> {
+        let sensor = ffi::open_pika_color_sensor(fps)?;
+        let (width, height, fps) = (sensor.width(), sensor.height(), sensor.fps());
+        Ok(Self {
+            inner: sensor,
+            width,
+            height,
+            fps,
+            frame_index: 0,
+        })
+    }
+
+    /// Whether a Pika colour node is on the system, without opening it.
+    pub fn present() -> bool {
+        ffi::pika_color_present()
+    }
+
+    /// Waits up to `timeout_ms` for one colour buffer and copies its JPEG
+    /// bytes out. `Ok(None)` if none came in time; [PikaColorSensor::last_error]
+    /// says why, and [PikaColorSensor::connected] says whether the scanner is
+    /// still there.
+    pub fn capture(&mut self, timeout_ms: i32) -> Result<Option<Vec<u8>>, cxx::Exception> {
+        if !self.inner.pin_mut().read(timeout_ms) {
+            return Ok(None);
+        }
+        let rgb = self.inner.buffer().as_slice();
+        self.frame_index += 1;
+        Ok(Some(rgb.to_vec()))
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The rate the node agreed to run at, which is not always the one asked
+    /// for.
+    pub fn fps(&self) -> u32 {
+        self.fps
+    }
+
+    /// The sensor's frame count since it opened.
+    pub fn frame_index(&self) -> u64 {
+        self.frame_index
+    }
+
+    /// Whether the colour node is still there. False once the scanner has
+    /// unplugged, after which capture() never gives another frame.
+    pub fn connected(&self) -> bool {
+        self.inner.connected()
+    }
+
+    pub fn backend_name(&self) -> String {
+        self.inner.backend_name().to_string_lossy().into_owned()
+    }
+
+    /// Why the last call that failed did, such as a capture that returned None.
+    pub fn last_error(&self) -> String {
+        self.inner.last_error().to_string_lossy().into_owned()
     }
 }
 

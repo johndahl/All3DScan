@@ -15,9 +15,14 @@ namespace all3dscan::hw {
 
 // The Creality Pika (2bc5:0c0b). Its infrared camera - the one the vendor
 // calls "De" - offers uncompressed 8-bit greyscale at 1280x960 at up to 120
-// fps, and its colour camera ("RG") offers YUYV and MJPG at the same size.
-// Only the infrared camera is read today, so a Pika frame has no colour, and
-// no depth until the laser decoder lands.
+// fps, and its colour camera ("RG") enumerates YUYV and MJPG at the same size
+// (measured on the bench with v4l2-ctl, 2026-12-10: YUYV 4:2:2 and MJPG,
+// 1280x960, discrete rates 5 to 60 fps). PikaColorSensor reads the MJPG mode:
+// measured 2026-12-09, the node's YUYV streaming dies at VIDIOC_DQBUF with
+// EINVAL at every rate and resolution tried, while MJPG delivers - the
+// enumerated format is a promise the firmware does not keep. So a Pika frame
+// carries colour as JPEG bytes, decoded by whoever looks at it, even though
+// the infrared camera still has no depth until the laser decoder lands.
 constexpr uint16_t kPikaVendorId = 0x2bc5;
 constexpr uint16_t kPikaProductId = 0x0c0b;
 constexpr uint32_t kPikaWidth = 1280;
@@ -271,5 +276,71 @@ std::unique_ptr<PikaSensor> openPikaSensor(uint32_t fps = kPikaDefaultFps);
 
 // Whether a Pika depth node is on the system, without opening it.
 bool pikaPresent();
+
+// The rate the colour camera is asked for. Its frames are for looking at the
+// scene, not for measurement: the depth camera's stream is the one with a
+// schedule, and 15 fps of MJPG 1280x960 (about 1-2 MB/s of compressed video)
+// leaves the SuperSpeed link room for both. The node may settle on another
+// rate, which fps() says.
+constexpr uint32_t kPikaColorDefaultFps = 15;
+
+// The same, for callers that cannot see the constant.
+inline uint32_t pikaColorDefaultFps() { return kPikaColorDefaultFps; }
+
+// The Pika's colour camera - the node the vendor calls "RG" - as one JPEG per
+// frame, the bytes exactly as the node delivered them (validated as a JPEG:
+// SOI and EOI markers, nothing more). It shares the rig with the depth node:
+// both stream over the same SuperSpeed link, and this sensor is opened
+// best-effort beside the depth one, never in its place - a unit whose colour
+// node is held elsewhere still has its infrared stream. Decoding is the
+// caller's business: the window shows the frames through Pillow, and the
+// debug log writes the JPEG as it arrived.
+class PikaColorSensor {
+public:
+    explicit PikaColorSensor(std::unique_ptr<revoscan::usb::V4l2Capture> node,
+                             uint32_t fps);
+    ~PikaColorSensor();
+
+    PikaColorSensor(const PikaColorSensor&) = delete;
+    PikaColorSensor& operator=(const PikaColorSensor&) = delete;
+
+    // Waits up to timeoutMs for the next buffer, takes it if it is a JPEG,
+    // and keeps it. False when none arrived in time or the unit is gone;
+    // last_error() says which, and connected() goes False when it is the
+    // latter.
+    bool read(int32_t timeoutMs);
+
+    // The newest buffer as the JPEG bytes the node delivered. Valid until the
+    // next read().
+    const std::vector<uint8_t>& buffer() const { return buffer_; }
+    uint64_t bufferTimestampUs() const { return bufferTimestampUs_; }
+    // The node's own count of the buffers it delivered: a jump in it is a
+    // buffer that never reached this reader.
+    uint32_t bufferSequence() const { return bufferSequence_; }
+
+    uint32_t width() const { return kPikaWidth; }
+    uint32_t height() const { return kPikaHeight; }
+    uint32_t fps() const { return fps_; }
+    bool connected() const;
+    const std::string& backendName() const { return backendName_; }
+    const std::string& lastError() const { return lastError_; }
+
+private:
+    std::unique_ptr<revoscan::usb::V4l2Capture> node_;
+    std::vector<uint8_t> buffer_;  // the JPEG bytes, as delivered
+    uint64_t bufferTimestampUs_ = 0;
+    uint32_t bufferSequence_ = 0;
+    uint32_t fps_;
+    std::string backendName_;
+    std::string lastError_;
+};
+
+// Opens the Pika's colour node and starts it streaming. Throws
+// std::runtime_error saying why there is no colour camera to read - a caller
+// that treats it as best-effort keeps the infrared stream either way.
+std::unique_ptr<PikaColorSensor> openPikaColorSensor(uint32_t fps = kPikaColorDefaultFps);
+
+// Whether a Pika colour node is on the system, without opening it.
+bool pikaColorPresent();
 
 } // namespace all3dscan::hw
