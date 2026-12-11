@@ -88,7 +88,30 @@ pub const FOLLOW_MAX_GAP: usize = 12;
 /// capture gains six curves in the ball region including a 169 px arc.
 /// The follower itself is gated on light, so a weak seed that cannot
 /// keep finding lit ridge dies within a few steps.
-pub const FOLLOW_SEED_STRENGTH: f64 = 2.5;
+///
+/// 2026-12-11: lowered to 1.0 after the dim-top probe on the live
+/// records (scratch_dim_top.rs): the untracked top fragments of rec 09
+/// carry ridge strengths up to 2.82 with a single ridge >= 2.5, while
+/// the tracked top fragment medians 2.45 - the old 2.5 floor sat exactly
+/// between the two populations and blocked real full-height lines.
+/// At 1.0 all three missing fragments trace on rec 09 and the extra
+/// curve on rec 02 is likewise a real 245-sample fragment; matches rise
+/// 12-27% on all three live records with no spurious curve observed.
+/// Operator waived the geometry bench for this change; the follower's
+/// light gate still kills seeds that cannot keep finding lit ridge.
+pub const FOLLOW_SEED_STRENGTH: f64 = 1.0;
+/// The hard cap on one follow direction's steps. A real line on the
+/// Pika's 1280x960 frame is at most its diagonal (1600 px) long, and the
+/// follower moves FOLLOW_STEP (2 px) per step, so no real line needs more
+/// than 800 steps in one direction; 1200 leaves half again as much room
+/// for gap extrapolation. The cap exists for the case the break test does
+/// not catch: at a floor below the scene's signal the follower never finds
+/// a ridge dim enough to quit, so a noise trace wanders until this stops
+/// it. Measured 2026-12-10 on a dim recording at floor 13: one view's
+/// follow ran 2.61 s under the old bare 5000 and 0.22 s under 1200, with
+/// every healthy floor's coverage bit-identical. Revisit if the frame or
+/// FOLLOW_STEP changes.
+const FOLLOW_GUARD: usize = 1200;
 
 /// A grey image, row-major. The scene's lit-minus-ambient difference.
 #[derive(Clone, Debug, PartialEq)]
@@ -135,8 +158,7 @@ impl Gray {
                     let cw = TILE.min(self.cols - c0);
                     for r in 0..rh {
                         let src = (r0 + r) * self.cols + c0;
-                        tile[r * TILE..r * TILE + cw]
-                            .copy_from_slice(&self.values[src..src + cw]);
+                        tile[r * TILE..r * TILE + cw].copy_from_slice(&self.values[src..src + cw]);
                     }
                     for c in 0..cw {
                         let base = (c0 + c) * self.rows + r0;
@@ -494,7 +516,8 @@ fn convolve_axis_multi<T: Scalar>(
                     let mut sum = T::ZERO;
                     for k in 0..m {
                         let source = (c as isize + (m - 1 - k) as isize - radius as isize)
-                            .clamp(0, cols as isize - 1) as usize;
+                            .clamp(0, cols as isize - 1)
+                            as usize;
                         sum += kernel[k] * row[source];
                     }
                     out_row[c] = sum;
@@ -508,7 +531,8 @@ fn convolve_axis_multi<T: Scalar>(
                     let mut sum = T::ZERO;
                     for k in 0..m {
                         let source = (c as isize + (m - 1 - k) as isize - radius as isize)
-                            .clamp(0, cols as isize - 1) as usize;
+                            .clamp(0, cols as isize - 1)
+                            as usize;
                         sum += kernel[k] * data[r * cols + source];
                     }
                     out[(r - r0) * cols + c] = sum;
@@ -521,10 +545,18 @@ fn convolve_axis_multi<T: Scalar>(
 /// Separable derivative of the Gaussian-smoothed image; `row_kernel` runs
 /// down axis 0, `col_kernel` across axis 1. Allocating wrapper - the hot
 /// callers use [`smooth_deriv_into`] with the scratch arena.
-fn smooth_deriv(image: &[f64], rows: usize, cols: usize, row_kernel: &[f64], col_kernel: &[f64]) -> Vec<f64> {
+fn smooth_deriv(
+    image: &[f64],
+    rows: usize,
+    cols: usize,
+    row_kernel: &[f64],
+    col_kernel: &[f64],
+) -> Vec<f64> {
     let mut tmp = Vec::new();
     let mut out = Vec::new();
-    smooth_deriv_into(image, rows, cols, row_kernel, col_kernel, &mut tmp, &mut out);
+    smooth_deriv_into(
+        image, rows, cols, row_kernel, col_kernel, &mut tmp, &mut out,
+    );
     out
 }
 
@@ -597,6 +629,166 @@ thread_local! {
         std::cell::RefCell::new(TracerScratch::default());
 }
 
+/// Per-block amplitude floors for region-adaptive detection (2026-12-10
+/// bench work): the local background (block median, robust to the thin
+/// bright line crossing it) times `k`, clamped to `[lo, hi]`. A dim line
+/// in a dark region is then judged against that region's own background
+/// instead of a whole-frame constant, while a bright mat's texture is
+/// judged against the mat. The flat `amp_floor` stays the default until
+/// the bench comparison says otherwise.
+pub struct FloorMap {
+    block: usize,
+    cols_blocks: usize,
+    rows_blocks: usize,
+    floors: Vec<f32>,
+}
+
+impl FloorMap {
+    fn at(&self, row: usize, col: usize) -> f32 {
+        let rb = (row / self.block).min(self.rows_blocks - 1);
+        let cb = (col / self.block).min(self.cols_blocks - 1);
+        self.floors[rb * self.cols_blocks + cb]
+    }
+}
+
+/// Build the per-block floor map: `clamp(k * block_median, lo, hi)`.
+pub fn build_floor_map(work: &Gray, k: f64, lo: f64, hi: f64, block: usize) -> FloorMap {
+    let block = block.max(4);
+    let cols_blocks = work.cols.div_ceil(block);
+    let rows_blocks = work.rows.div_ceil(block);
+    let mut floors = Vec::with_capacity(rows_blocks * cols_blocks);
+    let mut buf: Vec<f64> = Vec::with_capacity(block * block);
+    for rb in 0..rows_blocks {
+        for cb in 0..cols_blocks {
+            buf.clear();
+            for r in (rb * block)..work.rows.min((rb + 1) * block) {
+                for c in (cb * block)..work.cols.min((cb + 1) * block) {
+                    buf.push(work.at(r, c));
+                }
+            }
+            buf.sort_by(|a, b| a.total_cmp(b));
+            let med = buf[buf.len() / 2];
+            floors.push(((k * med).clamp(lo, hi)) as f32);
+        }
+    }
+    FloorMap {
+        block,
+        cols_blocks,
+        rows_blocks,
+        floors,
+    }
+}
+
+/// Region-adaptive amplitude floor settings, see [`FloorMap`].
+#[derive(Clone, Debug)]
+pub struct AdaptiveFloor {
+    /// Floor = k x block-median background.
+    pub k: f64,
+    /// Block edge in pixels.
+    pub block: usize,
+    /// Absolute clamp, grey levels.
+    pub lo: f64,
+    /// Absolute clamp, grey levels.
+    pub hi: f64,
+}
+
+/// Tracer options beyond the plain [`trace_curves`] arguments. Both
+/// default off: the flat floor and the raw Hessian ridge stay the
+/// behaviour of record until the bench comparison (2026-12-10) promotes
+/// these.
+#[derive(Clone, Debug, Default)]
+pub struct TraceOptions {
+    /// Width-aware sub-pixel centre refinement of traced curves, see
+    /// [`refine_curve`].
+    pub width_refine: bool,
+    /// Region-adaptive amplitude floor; `None` keeps the flat floor.
+    pub adaptive_floor: Option<AdaptiveFloor>,
+    /// Seed-strength floor; `None` keeps [`FOLLOW_SEED_STRENGTH`]. The
+    /// 2026-12-11 dim-top probe measured the wall between the tracked and
+    /// untracked top fragments of a live record at the old 2.5 floor
+    /// (untracked window: max strength 2.82, one ridge >= 2.5; tracked
+    /// fragment: median 2.45); the default was lowered to 1.0 the same day
+    /// and this option lets a caller restore or raise it.
+    pub seed_strength: Option<f64>,
+}
+
+/// Width-aware sub-pixel centre refinement: re-centre each point on the
+/// baseline-subtracted centroid of the profile across the line, over a
+/// window scaled by the measured line width. The Hessian ridge locates
+/// the peak of a symmetric profile; on a wide, blurred or partly
+/// saturated line the peak sits off the energy centroid, and the
+/// centroid is what triangulation should consume (the width-precise
+/// Hessian line of work, e.g. 2024, 39 cites). Points whose peak is
+/// below the floor are left alone rather than moved on noise.
+fn refine_curve(
+    work: &Gray,
+    curve: &mut [RidgePoint],
+    width: f64,
+    floors: Option<&FloorMap>,
+    min_signal: f64,
+) {
+    // The window scales with the full measured width, not half of it:
+    // baseline subtraction makes the background samples cost nothing, and
+    // a window wide enough to cover the far shoulder is what pulls an
+    // asymmetric profile to its centroid.
+    let reach = (width.ceil() as isize).clamp(3, 8);
+    let mut vals = [0.0f64; 17];
+    for point in curve.iter_mut() {
+        let floor = match floors {
+            Some(map) => {
+                let r =
+                    (point.row.round_ties_even() as i64).clamp(0, work.rows as i64 - 1) as usize;
+                let c =
+                    (point.col.round_ties_even() as i64).clamp(0, work.cols as i64 - 1) as usize;
+                map.at(r, c) as f64
+            }
+            None => min_signal,
+        };
+        // Same normal convention as `normal_width`.
+        let normal_row = point.tx;
+        let normal_col = -point.ty;
+        let mut peak = f64::NEG_INFINITY;
+        for (idx, slot) in vals.iter_mut().enumerate() {
+            let k = idx as isize - reach;
+            *slot = sample(
+                work,
+                point.row + k as f64 * normal_row,
+                point.col + k as f64 * normal_col,
+            );
+            if *slot > peak {
+                peak = *slot;
+            }
+        }
+        if peak < floor {
+            continue;
+        }
+        // Baseline: the dimmest shoulder on either side, so a one-sided
+        // scatter halo cannot drag the centroid.
+        let last = 2 * reach as usize;
+        let baseline = vals[0].min(vals[1]).min(vals[last]).min(vals[last - 1]);
+        // Centroid on the actual (nearest-pixel) sample positions, projected
+        // onto the normal: `sample` rounds, so the k-index idealization and
+        // the sampled grid disagree by up to half a pixel, and on a profile
+        // whose energy sits asymmetrically that disagreement is the whole
+        // signal.
+        let (mut total, mut along) = (0.0, 0.0);
+        for (idx, &v) in vals[..last + 1].iter().enumerate() {
+            let k = idx as isize - reach;
+            let w = (v - baseline).max(0.0);
+            total += w;
+            let sr = (point.row + k as f64 * normal_row).round_ties_even();
+            let sc = (point.col + k as f64 * normal_col).round_ties_even();
+            along += w * ((sr - point.row) * normal_row + (sc - point.col) * normal_col);
+        }
+        if total <= 0.0 {
+            continue;
+        }
+        let offset = (along / total).clamp(-reach as f64, reach as f64);
+        point.row += offset * normal_row;
+        point.col += offset * normal_col;
+    }
+}
+
 /// Sub-pixel centers of bright ridges, with their local direction: the
 /// dominant eigenvalue of the Gaussian-Hessian tells how sharply
 /// intensity falls across the line, its eigenvector gives the normal,
@@ -605,10 +797,14 @@ thread_local! {
 /// answering strongest on scale-normalized strength (sigma^2 x
 /// eigenvalue); `min_strength` is the curvature floor stated at `sigma`
 /// (the reference), `amp_floor` a separate light-level floor on the raw
-/// pixel. Reported strengths are converted back to reference-sigma
-/// units. Identical conventions to `pika_scene.ridge_points`, including
-/// the refusal of steps past `max_offset` (scaled by the winning sigma)
-/// and the thinning along the normal.
+/// pixel. When `floors` is `Some` it replaces `amp_floor`: every pixel
+/// is gated against its block's adaptive floor instead (the gate is on
+/// the raw pixel, which no scale changes, so applying it at the ladder
+/// merge is equivalent to applying it per scale). Reported strengths are
+/// converted back to reference-sigma units. Identical conventions to
+/// `pika_scene.ridge_points`, including the refusal of steps past
+/// `max_offset` (scaled by the winning sigma) and the thinning along the
+/// normal.
 #[allow(clippy::too_many_arguments)]
 pub fn ridge_points(
     image: &Gray,
@@ -617,6 +813,7 @@ pub fn ridge_points(
     max_offset: f64,
     suppress_radius: usize,
     amp_floor: Option<f64>,
+    floors: Option<&FloorMap>,
     ladder: &[f64],
 ) -> Vec<RidgePoint> {
     let (rows, cols) = (image.rows, image.cols);
@@ -624,7 +821,14 @@ pub fn ridge_points(
         return Vec::new();
     }
     let floor_norm = min_strength * sigma * sigma;
-    let amp = amp_floor.unwrap_or(f64::NEG_INFINITY) as f32;
+    // With a floor map the per-element gate replaces the flat one: the
+    // Hessian loop sees no amplitude floor and the ladder merge applies
+    // the map.
+    let amp = if floors.is_some() {
+        f32::NEG_INFINITY
+    } else {
+        amp_floor.unwrap_or(f64::NEG_INFINITY) as f32
+    };
     let n = rows * cols;
     let mut src = vec![0.0f32; n];
     for (to, from) in src.iter_mut().zip(image.values.iter()) {
@@ -675,9 +879,26 @@ pub fn ridge_points(
                 sc.best_ny.resize(tn, 0.0);
                 sc.keep.resize(tn, false);
                 let TracerScratch {
-                    rg, rg1, rg2, lxx, lx, lxy, ly, lyy, strength, nx, ny,
-                    offset, cur, best, best_offset, best_nx, best_ny, keep,
+                    rg,
+                    rg1,
+                    rg2,
+                    lxx,
+                    lx,
+                    lxy,
+                    ly,
+                    lyy,
+                    strength,
+                    nx,
+                    ny,
+                    offset,
+                    cur,
+                    best,
+                    best_offset,
+                    best_nx,
+                    best_ny,
+                    keep,
                 } = sc;
+                let src_tile = &src[r0 * cols..r1 * cols];
                 for &scale in ladder {
                     let (g, g1, g2) = gaussian_derivatives(scale);
                     let g: Vec<f32> = g.iter().map(|v| *v as f32).collect();
@@ -687,21 +908,44 @@ pub fn ridge_points(
                     // the source in one sweep; the column passes finish
                     // the five derivative maps off them; the Hessian and
                     // the merge run per element, in the plain path's order.
-                    convolve_axis_multi(&src, rows, cols, &[&g, &g1, &g2], 0,
-                                        &mut [rg, rg1, rg2], r0, r1);
-                    convolve_axis_multi(rg, r1 - r0, cols, &[&g2, &g1], 1,
-                                        &mut [lxx, lx], 0, r1 - r0);
-                    convolve_axis_multi(rg1, r1 - r0, cols, &[&g1, &g], 1,
-                                        &mut [lxy, ly], 0, r1 - r0);
-                    convolve_axis_multi(rg2, r1 - r0, cols, &[&g], 1,
-                                        &mut [lyy], 0, r1 - r0);
+                    convolve_axis_multi(
+                        &src,
+                        rows,
+                        cols,
+                        &[&g, &g1, &g2],
+                        0,
+                        &mut [rg, rg1, rg2],
+                        r0,
+                        r1,
+                    );
+                    convolve_axis_multi(
+                        rg,
+                        r1 - r0,
+                        cols,
+                        &[&g2, &g1],
+                        1,
+                        &mut [lxx, lx],
+                        0,
+                        r1 - r0,
+                    );
+                    convolve_axis_multi(
+                        rg1,
+                        r1 - r0,
+                        cols,
+                        &[&g1, &g],
+                        1,
+                        &mut [lxy, ly],
+                        0,
+                        r1 - r0,
+                    );
+                    convolve_axis_multi(rg2, r1 - r0, cols, &[&g], 1, &mut [lyy], 0, r1 - r0);
                     eigen_and_flags(
                         tn,
                         floor_norm as f32,
                         (max_offset * scale / sigma) as f32,
                         (scale * scale) as f32,
                         amp,
-                        &src[r0 * cols..r1 * cols],
+                        src_tile,
                         lxx,
                         lyy,
                         lxy,
@@ -717,13 +961,21 @@ pub fn ridge_points(
                     // strict >, so a tie keeps the narrower scale - as in
                     // the Python.
                     for i in 0..tn {
-                        if cur[i] && strength[i] > best[i] {
-                            best[i] = strength[i];
-                            best_offset[i] = offset[i];
-                            best_nx[i] = nx[i];
-                            best_ny[i] = ny[i];
-                            keep[i] = true;
+                        if !cur[i] || strength[i] <= best[i] {
+                            continue;
                         }
+                        if let Some(map) = floors {
+                            let row = r0 + i / cols;
+                            let col = i % cols;
+                            if !(src_tile[i] >= map.at(row, col)) {
+                                continue;
+                            }
+                        }
+                        best[i] = strength[i];
+                        best_offset[i] = offset[i];
+                        best_nx[i] = nx[i];
+                        best_ny[i] = ny[i];
+                        keep[i] = true;
                     }
                 }
                 // A pixel that failed every rung keeps best = -inf (the
@@ -755,7 +1007,15 @@ pub fn ridge_points(
     // units, -inf where nothing won) along the winning scale's
     // normal - which is what lets points that won at different
     // scales still thin correctly across one wide line.
-    suppress(rows, cols, suppress_radius, &mut keep, &best_nx, &best_ny, &best);
+    suppress(
+        rows,
+        cols,
+        suppress_radius,
+        &mut keep,
+        &best_nx,
+        &best_ny,
+        &best,
+    );
 
     let mut points = Vec::new();
     for r in 0..rows {
@@ -814,7 +1074,11 @@ fn eigen_and_flags<T: Scalar>(
         let disc = (trace * trace - four * det).max(T::ZERO).sqrt();
         let lam_hi = half * (trace + disc);
         let lam_lo = half * (trace - disc);
-        let dominant = if lam_hi.abs() >= lam_lo.abs() { lam_hi } else { lam_lo };
+        let dominant = if lam_hi.abs() >= lam_lo.abs() {
+            lam_hi
+        } else {
+            lam_lo
+        };
 
         // Eigenvector of the dominant eigenvalue, from whichever of the two
         // rows of (H - lam*I) has the larger norm, so a near-degenerate
@@ -823,7 +1087,11 @@ fn eigen_and_flags<T: Scalar>(
         let (b_x, b_y) = (dominant - lyy[i], lxy[i]);
         let a_norm = (a_x * a_x + a_y * a_y).sqrt();
         let b_norm = (b_x * b_x + b_y * b_y).sqrt();
-        let (x, y) = if a_norm >= b_norm { (a_x, a_y) } else { (b_x, b_y) };
+        let (x, y) = if a_norm >= b_norm {
+            (a_x, a_y)
+        } else {
+            (b_x, b_y)
+        };
         let norm = a_norm.max(b_norm).max(tiny);
         nx[i] = x / norm;
         ny[i] = y / norm;
@@ -858,10 +1126,8 @@ fn suppress<T: Scalar>(
                     if !keep[i] {
                         continue;
                     }
-                    let near =
-                        ((r as f64) + sign * step as f64 * ny[i].to_f64()).round_ties_even();
-                    let ncol =
-                        ((c as f64) + sign * step as f64 * nx[i].to_f64()).round_ties_even();
+                    let near = ((r as f64) + sign * step as f64 * ny[i].to_f64()).round_ties_even();
+                    let ncol = ((c as f64) + sign * step as f64 * nx[i].to_f64()).round_ties_even();
                     let inside =
                         near >= 0.0 && near < rows as f64 && ncol >= 0.0 && ncol < cols as f64;
                     if inside {
@@ -922,7 +1188,19 @@ fn ridge_across(
     normal_col: f64,
     search: isize,
     min_signal: f64,
+    floors: Option<&FloorMap>,
 ) -> Option<(f64, f64, f64)> {
+    // The peak gate and the centroid baseline both use the local floor:
+    // in a dark region that is the region's own adaptive floor, not the
+    // whole-frame constant.
+    let floor = match floors {
+        Some(map) => {
+            let r = (at_row.round_ties_even() as i64).clamp(0, work.rows as i64 - 1) as usize;
+            let c = (at_col.round_ties_even() as i64).clamp(0, work.cols as i64 - 1) as usize;
+            map.at(r, c) as f64
+        }
+        None => min_signal,
+    };
     let mut best_k: isize = 0;
     let mut best_val = -1.0;
     for k in -search..=search {
@@ -936,7 +1214,7 @@ fn ridge_across(
             best_k = k;
         }
     }
-    if best_val < min_signal {
+    if best_val < floor {
         return None;
     }
     let low = (-search).max(best_k - 1);
@@ -948,7 +1226,7 @@ fn ridge_across(
             at_row + k as f64 * normal_row,
             at_col + k as f64 * normal_col,
         );
-        let weight = (value - min_signal).max(0.0);
+        let weight = (value - floor).max(0.0);
         total += weight;
         weighted += weight * k as f64;
     }
@@ -1005,7 +1283,10 @@ fn join_curves(first: &[RidgePoint], second: &[RidgePoint], reach: f64) -> Vec<R
     let (start, end) = far;
     let axis_row = end.row - start.row;
     let axis_col = end.col - start.col;
-    let norm = { let n = (axis_row * axis_row + axis_col * axis_col).sqrt(); if n == 0.0 { 1.0 } else { n } };
+    let norm = {
+        let n = (axis_row * axis_row + axis_col * axis_col).sqrt();
+        if n == 0.0 { 1.0 } else { n }
+    };
     let (axis_row, axis_col) = (axis_row / norm, axis_col / norm);
     // Stable sort, as Python's is: ties keep the incoming order.
     points.sort_by(|a, b| {
@@ -1071,14 +1352,32 @@ pub fn follow_curves(
     search: isize,
     max_gap: usize,
     seed_strength: f64,
+    floors: Option<&FloorMap>,
 ) -> Vec<Vec<RidgePoint>> {
     let mut seeds = seeds.unwrap_or_else(|| {
-        ridge_points(work, RIDGE_MIN_STRENGTH, sigma, RIDGE_MAX_OFFSET, RIDGE_SUPPRESS_RADIUS, Some(min_signal), &RIDGE_SIGMA_LADDER)
+        ridge_points(
+            work,
+            RIDGE_MIN_STRENGTH,
+            sigma,
+            RIDGE_MAX_OFFSET,
+            RIDGE_SUPPRESS_RADIUS,
+            if floors.is_some() {
+                None
+            } else {
+                Some(min_signal)
+            },
+            floors,
+            &RIDGE_SIGMA_LADDER,
+        )
     });
     seeds.retain(|seed| seed.strength >= seed_strength);
     // Stable descending sort by strength: ties keep the detector's order,
     // as Python's stable sort does.
-    seeds.sort_by(|a, b| b.strength.partial_cmp(&a.strength).unwrap_or(Ordering::Equal));
+    seeds.sort_by(|a, b| {
+        b.strength
+            .partial_cmp(&a.strength)
+            .unwrap_or(Ordering::Equal)
+    });
 
     // A seed this close to an already-followed point is on that line and
     // does not need its own follow. The radius is the search half-width
@@ -1096,12 +1395,15 @@ pub fn follow_curves(
         // the line moves by (ty, tx) in (row, col) order.
         let mut dir_row = sign * seed.ty;
         let mut dir_col = sign * seed.tx;
-        let norm = { let n = (dir_row * dir_row + dir_col * dir_col).sqrt(); if n == 0.0 { 1.0 } else { n } };
+        let norm = {
+            let n = (dir_row * dir_row + dir_col * dir_col).sqrt();
+            if n == 0.0 { 1.0 } else { n }
+        };
         dir_row /= norm;
         dir_col /= norm;
         let mut misses = 0usize;
         let mut guard = 0usize;
-        while misses <= max_gap && guard < 5000 {
+        while misses <= max_gap && guard < FOLLOW_GUARD {
             guard += 1;
             let ahead_row = row + dir_row * step;
             let ahead_col = col + dir_col * step;
@@ -1109,7 +1411,16 @@ pub fn follow_curves(
             // prediction's accumulated uncertainty (step 9); while
             // tracking, it stays at its stated half-width.
             let widen = (misses / 2).min(4) as isize;
-            let found = ridge_across(work, ahead_row, ahead_col, -dir_col, dir_row, search + widen, min_signal);
+            let found = ridge_across(
+                work,
+                ahead_row,
+                ahead_col,
+                -dir_col,
+                dir_row,
+                search + widen,
+                min_signal,
+                floors,
+            );
             match found {
                 None => {
                     misses += 1;
@@ -1118,10 +1429,16 @@ pub fn follow_curves(
                 }
                 Some((new_row, new_col, level)) => {
                     let (step_row, step_col) = (new_row - row, new_col - col);
-                    let step_norm = { let n = (step_row * step_row + step_col * step_col).sqrt(); if n == 0.0 { 1.0 } else { n } };
+                    let step_norm = {
+                        let n = (step_row * step_row + step_col * step_col).sqrt();
+                        if n == 0.0 { 1.0 } else { n }
+                    };
                     dir_row = 0.6 * dir_row + 0.4 * step_row / step_norm;
                     dir_col = 0.6 * dir_col + 0.4 * step_col / step_norm;
-                    let dir_norm = { let n = (dir_row * dir_row + dir_col * dir_col).sqrt(); if n == 0.0 { 1.0 } else { n } };
+                    let dir_norm = {
+                        let n = (dir_row * dir_row + dir_col * dir_col).sqrt();
+                        if n == 0.0 { 1.0 } else { n }
+                    };
                     dir_row /= dir_norm;
                     dir_col /= dir_norm;
                     row = new_row;
@@ -1142,7 +1459,10 @@ pub fn follow_curves(
 
     for index in 0..seeds.len() {
         let seed = seeds[index];
-        if followed.iter().any(|point| sq_distance(&seed, point.row, point.col) <= reach) {
+        if followed
+            .iter()
+            .any(|point| sq_distance(&seed, point.row, point.col) <= reach)
+        {
             continue;
         }
         let forward = follow(&seeds, index, 1.0);
@@ -1162,10 +1482,7 @@ fn straightness(samples: &[(f64, f64)]) -> (f64, f64) {
     if samples.len() < 2 {
         return (0.0, 0.0);
     }
-    if !samples
-        .iter()
-        .all(|(x, y)| x.is_finite() && y.is_finite())
-    {
+    if !samples.iter().all(|(x, y)| x.is_finite() && y.is_finite()) {
         return (0.0, 0.0);
     }
     let n = samples.len() as f64;
@@ -1175,8 +1492,11 @@ fn straightness(samples: &[(f64, f64)]) -> (f64, f64) {
     if denominator == 0.0 {
         return (0.0, 0.0);
     }
-    let slope: f64 =
-        samples.iter().map(|s| (s.0 - mean_x) * (s.1 - mean_y)).sum::<f64>() / denominator;
+    let slope: f64 = samples
+        .iter()
+        .map(|s| (s.0 - mean_x) * (s.1 - mean_y))
+        .sum::<f64>()
+        / denominator;
     let intercept = mean_y - slope * mean_x;
     let residual = samples
         .iter()
@@ -1290,6 +1610,24 @@ pub fn trace_curves(
     axis: Option<&str>,
     min_length: Option<f64>,
 ) -> (Vec<CurveTrack>, String) {
+    trace_curves_opts(
+        values,
+        min_signal,
+        axis,
+        min_length,
+        &TraceOptions::default(),
+    )
+}
+
+/// [`trace_curves`] with [`TraceOptions`]: the region-adaptive floor and
+/// the width-aware centre refinement, both off by default.
+pub fn trace_curves_opts(
+    values: &Gray,
+    min_signal: f64,
+    axis: Option<&str>,
+    min_length: Option<f64>,
+    opts: &TraceOptions,
+) -> (Vec<CurveTrack>, String) {
     let min_length_param = min_length;
     let axis = axis
         .map(|a| a.to_string())
@@ -1305,8 +1643,25 @@ pub fn trace_curves(
     };
     let extent = work.rows;
     let floor = RIDGE_MIN_STRENGTH;
-    let points = ridge_points(&work, floor, RIDGE_SIGMA, RIDGE_MAX_OFFSET, RIDGE_SUPPRESS_RADIUS, Some(min_signal), &RIDGE_SIGMA_LADDER);
-    let curves = follow_curves(
+    let floor_map = opts
+        .adaptive_floor
+        .as_ref()
+        .map(|af| build_floor_map(&work, af.k, af.lo, af.hi, af.block));
+    let points = ridge_points(
+        &work,
+        floor,
+        RIDGE_SIGMA,
+        RIDGE_MAX_OFFSET,
+        RIDGE_SUPPRESS_RADIUS,
+        if floor_map.is_some() {
+            None
+        } else {
+            Some(min_signal)
+        },
+        floor_map.as_ref(),
+        &RIDGE_SIGMA_LADDER,
+    );
+    let mut curves = follow_curves(
         &work,
         min_signal,
         RIDGE_SIGMA,
@@ -1314,8 +1669,20 @@ pub fn trace_curves(
         FOLLOW_STEP,
         FOLLOW_SEARCH,
         FOLLOW_MAX_GAP,
-        FOLLOW_SEED_STRENGTH,
+        opts.seed_strength.unwrap_or(FOLLOW_SEED_STRENGTH),
+        floor_map.as_ref(),
     );
+    if opts.width_refine {
+        for curve in curves.iter_mut() {
+            let width = median(
+                curve
+                    .iter()
+                    .map(|point| normal_width(&work, point, min_signal))
+                    .collect(),
+            );
+            refine_curve(&work, curve, width, floor_map.as_ref(), min_signal);
+        }
+    }
     let min_length = min_length.unwrap_or(0.0);
     let use_width_rule = min_length_param.is_none();
 
@@ -1347,9 +1714,7 @@ pub fn trace_curves(
             continue;
         }
         let mut samples: Vec<(f64, f64)> = curve.iter().map(|p| (p.row, p.col)).collect();
-        samples.sort_by(|a, b| {
-            a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
-        });
+        samples.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
         let alongs: Vec<f64> = samples.iter().map(|s| s.0).collect();
         let acrosses: Vec<f64> = samples.iter().map(|s| s.1).collect();
         let min_along = alongs.iter().fold(f64::INFINITY, |a, &b| a.min(b));
@@ -1368,7 +1733,9 @@ pub fn trace_curves(
         let reach_bound = FOLLOW_STEP + FOLLOW_SEARCH as f64 + 0.01;
         let breaks: Vec<[f64; 4]> = samples
             .windows(2)
-            .filter(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt() > reach_bound)
+            .filter(|w| {
+                ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt() > reach_bound
+            })
             .map(|w| [w[0].0, w[0].1, w[1].0, w[1].1])
             .collect();
         let (slope, residual) = straightness(&samples);
@@ -1422,8 +1789,11 @@ mod tests {
             assert_eq!((out.rows, out.cols), (cols, rows));
             for r in 0..rows {
                 for c in 0..cols {
-                    assert_eq!(out.values[c * rows + r], values[r * cols + c],
-                               "at {rows}x{cols} {r},{c}");
+                    assert_eq!(
+                        out.values[c * rows + r],
+                        values[r * cols + c],
+                        "at {rows}x{cols} {r},{c}"
+                    );
                 }
             }
         }
@@ -1447,9 +1817,11 @@ mod tests {
             let values: Vec<f64> = (0..rows * cols).map(|_| next() * 4.0).collect();
             let image = Gray::new(rows, cols, values);
             for &min in &[0.0, 1.0, 2.0, 100.0] {
-                assert_eq!(column_profile(&image, min),
-                           row_profile(&image.transposed(), min),
-                           "at {rows}x{cols} min {min}");
+                assert_eq!(
+                    column_profile(&image, min),
+                    row_profile(&image.transposed(), min),
+                    "at {rows}x{cols} min {min}"
+                );
             }
         }
     }
@@ -1488,19 +1860,42 @@ mod tests {
             let mut rg = Vec::new();
             let mut rg1 = Vec::new();
             let mut rg2 = Vec::new();
-            convolve_axis_multi(&src, rows, cols, &[&g, &g1, &g2], 0,
-                                &mut [&mut rg, &mut rg1, &mut rg2], 0, rows);
+            convolve_axis_multi(
+                &src,
+                rows,
+                cols,
+                &[&g, &g1, &g2],
+                0,
+                &mut [&mut rg, &mut rg1, &mut rg2],
+                0,
+                rows,
+            );
             let mut lxx = Vec::new();
             let mut lx = Vec::new();
             let mut lxy = Vec::new();
             let mut ly = Vec::new();
             let mut lyy = Vec::new();
-            convolve_axis_multi(&rg, rows, cols, &[&g2, &g1], 1,
-                                &mut [&mut lxx, &mut lx], 0, rows);
-            convolve_axis_multi(&rg1, rows, cols, &[&g1, &g], 1,
-                                &mut [&mut lxy, &mut ly], 0, rows);
-            convolve_axis_multi(&rg2, rows, cols, &[&g], 1,
-                                &mut [&mut lyy], 0, rows);
+            convolve_axis_multi(
+                &rg,
+                rows,
+                cols,
+                &[&g2, &g1],
+                1,
+                &mut [&mut lxx, &mut lx],
+                0,
+                rows,
+            );
+            convolve_axis_multi(
+                &rg1,
+                rows,
+                cols,
+                &[&g1, &g],
+                1,
+                &mut [&mut lxy, &mut ly],
+                0,
+                rows,
+            );
+            convolve_axis_multi(&rg2, rows, cols, &[&g], 1, &mut [&mut lyy], 0, rows);
             let mut strength = vec![0.0f32; n];
             let mut nx = vec![0.0f32; n];
             let mut ny = vec![0.0f32; n];
@@ -1537,7 +1932,15 @@ mod tests {
         for i in 0..n {
             keep[i] = best[i].is_finite();
         }
-        suppress(rows, cols, suppress_radius, &mut keep, &best_nx, &best_ny, &best);
+        suppress(
+            rows,
+            cols,
+            suppress_radius,
+            &mut keep,
+            &best_nx,
+            &best_ny,
+            &best,
+        );
         let mut points = Vec::new();
         for r in 0..rows {
             for c in 0..cols {
@@ -1598,7 +2001,7 @@ mod tests {
         ];
         for (name, image) in cases {
             for ladder in [&RIDGE_SIGMA_LADDER[..], &[1.2][..], &[0.8, 2.4, 4.0][..]] {
-                let got = ridge_points(&image, 1.0, 2.0, 1.0, 2, Some(1.0), ladder);
+                let got = ridge_points(&image, 1.0, 2.0, 1.0, 2, Some(1.0), None, ladder);
                 let want = reference_ridge_points(&image, 1.0, 2.0, 1.0, 2, Some(1.0), ladder);
                 assert_eq!(got, want, "{name} at ladder {ladder:?}");
             }
@@ -1634,13 +2037,7 @@ mod tests {
     #[test]
     fn ridge_localizes_a_straight_line_whichever_way_it_runs() {
         for slope in [0.1, 1.0, 0.0] {
-            let (image, _centers) = curve_image(
-                |row| 40.0 + slope * row,
-                60,
-                80,
-                40.0,
-                1.6,
-            );
+            let (image, _centers) = curve_image(|row| 40.0 + slope * row, 60, 80, 40.0, 1.6);
             let points = ridge_points(
                 &image,
                 RIDGE_MIN_STRENGTH,
@@ -1648,12 +2045,15 @@ mod tests {
                 RIDGE_MAX_OFFSET,
                 RIDGE_SUPPRESS_RADIUS,
                 None,
+                None,
                 &RIDGE_SIGMA_LADDER,
             );
             assert!(points.len() > 40, "slope {slope}: {} points", points.len());
-            let error: f64 =
-                points.iter().map(|p| (p.col - (40.0 + slope * p.row)).abs()).sum::<f64>()
-                    / points.len() as f64;
+            let error: f64 = points
+                .iter()
+                .map(|p| (p.col - (40.0 + slope * p.row)).abs())
+                .sum::<f64>()
+                / points.len() as f64;
             assert!(error < 0.5, "slope {slope}: mean error {error}");
         }
     }
@@ -1676,20 +2076,30 @@ mod tests {
                     40.0 * (-0.5 * ((column as f64 - 40.0) / 1.6).powi(2)).exp();
             }
         }
-        let (tracks, _axis) =
-            trace_curves(&Gray::new(height, width, values), 1.0, Some("vertical"), None);
-        assert_eq!(tracks.len(), 1, "{} tracks, expected one across the break",
-                   tracks.len());
+        let (tracks, _axis) = trace_curves(
+            &Gray::new(height, width, values),
+            1.0,
+            Some("vertical"),
+            None,
+        );
+        assert_eq!(
+            tracks.len(),
+            1,
+            "{} tracks, expected one across the break",
+            tracks.len()
+        );
         let track = &tracks[0];
         eprintln!("points: {:?}", track.points);
         eprintln!("breaks: {:?}", track.breaks);
         assert_eq!(track.breaks.len(), 1, "breaks: {:?}", track.breaks);
         let [row_a, _ca, row_b, _cb] = track.breaks[0];
-        assert!(row_a < 28.0 && row_b > 39.0,
-                "break {:?} should span the occlusion", track.breaks[0]);
+        assert!(
+            row_a < 28.0 && row_b > 39.0,
+            "break {:?} should span the occlusion",
+            track.breaks[0]
+        );
         // No measured point sits inside the gap.
-        assert!(track.points.iter()
-              .all(|&(r, _)| r < 28.0 || r > 39.0));
+        assert!(track.points.iter().all(|&(r, _)| r < 28.0 || r > 39.0));
         // Both sides are on the track.
         assert!(track.points.iter().any(|&(r, _)| r < 10.0));
         assert!(track.points.iter().any(|&(r, _)| r > 50.0));
@@ -1715,15 +2125,24 @@ mod tests {
                 }
             }
             let (tracks, _axis) = trace_curves(
-                &Gray::new(height, width, values), 1.0, Some("vertical"), None);
+                &Gray::new(height, width, values),
+                1.0,
+                Some("vertical"),
+                None,
+            );
             if keep_expected {
                 assert_eq!(tracks.len(), 1, "sigma {} dropped", sigma);
                 assert!(tracks[0].width < 4.0);
                 assert!(tracks[0].arc >= 8.0 * tracks[0].width - 0.01);
                 assert!(tracks[0].breaks.is_empty());
             } else {
-                assert!(tracks.is_empty(), "sigma {} kept at arc {:.1}, width {:.1}",
-                        sigma, tracks[0].arc, tracks[0].width);
+                assert!(
+                    tracks.is_empty(),
+                    "sigma {} kept at arc {:.1}, width {:.1}",
+                    sigma,
+                    tracks[0].arc,
+                    tracks[0].width
+                );
             }
         }
     }
@@ -1741,14 +2160,26 @@ mod tests {
             let row = 8.0 + 44.0 * theta.sin();
             let col = 8.0 + 44.0 * theta.cos();
             truth.push((row, col));
-            for r in (0isize).max(row as isize - 3) as usize..(height as isize).min(row as isize + 4) as usize {
-                for c in (0isize).max(col as isize - 3) as usize..(width as isize).min(col as isize + 4) as usize {
+            for r in (0isize).max(row as isize - 3) as usize
+                ..(height as isize).min(row as isize + 4) as usize
+            {
+                for c in (0isize).max(col as isize - 3) as usize
+                    ..(width as isize).min(col as isize + 4) as usize
+                {
                     values[r * width + c] += 40.0
-                        * (-0.5 * (((r as f64 - row).powi(2) + (c as f64 - col).powi(2)) / 1.6f64.powi(2))).exp();
+                        * (-0.5
+                            * (((r as f64 - row).powi(2) + (c as f64 - col).powi(2))
+                                / 1.6f64.powi(2)))
+                        .exp();
                 }
             }
         }
-        let (tracks, axis) = trace_curves(&Gray::new(height, width, values), 1.0, Some("vertical"), None);
+        let (tracks, axis) = trace_curves(
+            &Gray::new(height, width, values),
+            1.0,
+            Some("vertical"),
+            None,
+        );
         assert_eq!(axis, "vertical");
         assert_eq!(tracks.len(), 1, "{} tracks", tracks.len());
         let track = &tracks[0];
@@ -1784,7 +2215,12 @@ mod tests {
                 values[row * width + col] = 40.0;
             }
         }
-        let (tracks, _axis) = trace_curves(&Gray::new(height, width, values), 1.0, Some("vertical"), None);
+        let (tracks, _axis) = trace_curves(
+            &Gray::new(height, width, values),
+            1.0,
+            Some("vertical"),
+            None,
+        );
         assert_eq!(tracks.len(), 1, "{} tracks", tracks.len());
         assert!((tracks[0].mid - 40.0).abs() < 2.0);
     }
@@ -1801,7 +2237,12 @@ mod tests {
                 values[row * width + col] = 40.0;
             }
         }
-        let (tracks, _axis) = trace_curves(&Gray::new(height, width, values), 1.0, Some("vertical"), None);
+        let (tracks, _axis) = trace_curves(
+            &Gray::new(height, width, values),
+            1.0,
+            Some("vertical"),
+            None,
+        );
         assert_eq!(tracks.len(), 2, "{} tracks", tracks.len());
         assert_eq!(tracks[0].id, 0);
         assert_eq!(tracks[1].id, 1);
@@ -1818,8 +2259,8 @@ mod tests {
     #[ignore = "needs saved bench captures; prints stage timings"]
     fn stage_timings_on_a_saved_m4_frame() {
         use std::time::Instant;
-        let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../captures/m4/flat-250mm");
+        let directory =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../captures/m4/flat-250mm");
         let recording = match crate::pika_replay::load_recording(&directory) {
             Ok(recording) => recording,
             Err(reason) => {
@@ -1829,8 +2270,7 @@ mod tests {
         };
         let width = recording.negotiated["width"].as_u64().unwrap() as usize;
         let height = recording.negotiated["height"].as_u64().unwrap() as usize;
-        let replayed =
-            crate::pika_replay::observations(&recording, None, true).expect("grouping");
+        let replayed = crate::pika_replay::observations(&recording, None, true).expect("grouping");
         let observation = replayed
             .observations
             .iter()
@@ -1871,8 +2311,16 @@ mod tests {
             let _ = (&lxx, &lyy, &lxy, &lx, &ly);
             let floor = RIDGE_MIN_STRENGTH;
             let started = Instant::now();
-            let points =
-                ridge_points(&work, floor, RIDGE_SIGMA, RIDGE_MAX_OFFSET, RIDGE_SUPPRESS_RADIUS, Some(1.0), &RIDGE_SIGMA_LADDER);
+            let points = ridge_points(
+                &work,
+                floor,
+                RIDGE_SIGMA,
+                RIDGE_MAX_OFFSET,
+                RIDGE_SUPPRESS_RADIUS,
+                Some(1.0),
+                None,
+                &RIDGE_SIGMA_LADDER,
+            );
             let ridge_time = started.elapsed().as_secs_f64();
             let ridge_count = points.len();
             let started = Instant::now();
@@ -1885,6 +2333,7 @@ mod tests {
                 FOLLOW_SEARCH,
                 FOLLOW_MAX_GAP,
                 FOLLOW_SEED_STRENGTH,
+                None,
             );
             let follow_time = started.elapsed().as_secs_f64();
             let started = Instant::now();
@@ -1902,6 +2351,188 @@ mod tests {
                 follow_time * 1e3,
                 total_time * 1e3,
             );
+        }
+    }
+
+    /// A thin bright line crossing a block must not move that block's
+    /// floor: the median ignores it, so the line is judged against the
+    /// background it sits on.
+    #[test]
+    fn the_floor_map_follows_the_local_background() {
+        let mut values = vec![0.0; 64 * 128];
+        for r in 0..64 {
+            for c in 0..128 {
+                values[r * 128 + c] = if c < 64 { 8.0 } else { 100.0 };
+            }
+            values[r * 128 + 32] = 250.0;
+        }
+        let image = Gray::new(64, 128, values);
+        let map = build_floor_map(&image, 1.2, 5.0, 200.0, 32);
+        assert!((map.at(0, 0) as f64 - 9.6).abs() < 0.01);
+        assert!((map.at(0, 96) as f64 - 120.0).abs() < 0.01);
+    }
+
+    /// The reason the map exists: a dim line on a dark background sits
+    /// below any flat floor that also catches a bright mat's texture. The
+    /// adaptive floor sees the line and rejects the texture; the flat
+    /// floor does the opposite.
+    #[test]
+    fn an_adaptive_floor_finds_a_dim_line_and_rejects_bright_texture() {
+        let mut values = vec![0.0; 96 * 128];
+        for r in 0..96 {
+            for c in 0..128 {
+                let mut v = if c < 64 { 8.0 } else { 100.0 };
+                if c < 64 {
+                    // Weak line: peak 16, only 8 above the dark background.
+                    v += 8.0 * (-0.5 * ((c as f64 - 32.0) / 1.5).powi(2)).exp();
+                } else {
+                    // Smooth bright texture, peaks ~108.
+                    v += 4.0 * (0.9 * c as f64).sin() * (0.7 * r as f64).sin();
+                }
+                values[r * 128 + c] = v;
+            }
+        }
+        let image = Gray::new(96, 128, values);
+        let flat = ridge_points(
+            &image,
+            RIDGE_MIN_STRENGTH,
+            RIDGE_SIGMA,
+            RIDGE_MAX_OFFSET,
+            RIDGE_SUPPRESS_RADIUS,
+            Some(20.0),
+            None,
+            &RIDGE_SIGMA_LADDER,
+        );
+        assert!(
+            flat.iter().all(|p| p.col > 40.0),
+            "flat floor found {} points on the dim line",
+            flat.iter().filter(|p| p.col <= 40.0).count()
+        );
+        let map = build_floor_map(&image, 1.2, 5.0, 200.0, 32);
+        let adaptive = ridge_points(
+            &image,
+            RIDGE_MIN_STRENGTH,
+            RIDGE_SIGMA,
+            RIDGE_MAX_OFFSET,
+            RIDGE_SUPPRESS_RADIUS,
+            None,
+            Some(&map),
+            &RIDGE_SIGMA_LADDER,
+        );
+        let dim = adaptive.iter().filter(|p| p.col <= 40.0).count();
+        let mat = adaptive.iter().filter(|p| p.col >= 68.0).count();
+        assert!(dim > 10, "adaptive floor missed the dim line: {dim} points");
+        assert_eq!(
+            mat, 0,
+            "adaptive floor accepted the bright mat: {mat} points"
+        );
+    }
+
+    /// On a symmetric profile the Hessian center is already the centroid;
+    /// refinement must not move it (nor anything else).
+    #[test]
+    fn width_refine_is_unbiased_on_a_symmetric_line() {
+        let (image, _centers) = curve_image(|_row| 48.0, 64, 96, 200.0, 1.5);
+        let points = ridge_points(
+            &image,
+            RIDGE_MIN_STRENGTH,
+            RIDGE_SIGMA,
+            RIDGE_MAX_OFFSET,
+            RIDGE_SUPPRESS_RADIUS,
+            Some(20.0),
+            None,
+            &RIDGE_SIGMA_LADDER,
+        );
+        assert!(points.len() > 20);
+        let width = median(
+            points
+                .iter()
+                .map(|p| normal_width(&image, p, 20.0))
+                .collect(),
+        );
+        let mean_error = |pts: &[RidgePoint]| -> f64 {
+            pts.iter().map(|p| (p.col - 48.0).abs()).sum::<f64>() / pts.len() as f64
+        };
+        let before = mean_error(&points);
+        let mut refined = points.clone();
+        refine_curve(&image, &mut refined, width, None, 20.0);
+        let after = mean_error(&refined);
+        assert!(
+            after <= before + 0.02,
+            "symmetric: before {before} after {after}"
+        );
+        assert!(after < 0.3);
+    }
+
+    /// Two overlapping Gaussians: the Hessian peak sits on the strong
+    /// lobe, the energy centroid between them. Refinement must move the
+    /// points toward the centroid, not away from it.
+    #[test]
+    fn width_refine_moves_an_asymmetric_profile_toward_its_centroid() {
+        let mut values = vec![0.0; 64 * 96];
+        for r in 0..64 {
+            for c in 0..96 {
+                let x = c as f64;
+                values[r * 96 + c] = 200.0 * (-0.5 * ((x - 48.0) / 1.5).powi(2)).exp()
+                    + 60.0 * (-0.5 * ((x - 52.0) / 1.5).powi(2)).exp();
+            }
+        }
+        let image = Gray::new(64, 96, values);
+        let row: Vec<f64> = image.values[..96].to_vec();
+        let total: f64 = row.iter().sum();
+        let centroid: f64 = row
+            .iter()
+            .enumerate()
+            .map(|(c, &v)| c as f64 * v)
+            .sum::<f64>()
+            / total;
+        let points = ridge_points(
+            &image,
+            RIDGE_MIN_STRENGTH,
+            RIDGE_SIGMA,
+            RIDGE_MAX_OFFSET,
+            RIDGE_SUPPRESS_RADIUS,
+            Some(20.0),
+            None,
+            &RIDGE_SIGMA_LADDER,
+        );
+        assert!(points.len() > 20);
+        let width = median(
+            points
+                .iter()
+                .map(|p| normal_width(&image, p, 20.0))
+                .collect(),
+        );
+        let mean_error = |pts: &[RidgePoint]| -> f64 {
+            pts.iter().map(|p| (p.col - centroid).abs()).sum::<f64>() / pts.len() as f64
+        };
+        let before = mean_error(&points);
+        let mut refined = points.clone();
+        refine_curve(&image, &mut refined, width, None, 20.0);
+        let after = mean_error(&refined);
+        assert!(
+            after < before,
+            "asymmetric: before {before} after {after} (centroid {centroid})"
+        );
+    }
+
+    /// The options struct with defaults must reproduce `trace_curves`
+    /// exactly - the upgrades are opt-in until the bench says otherwise.
+    #[test]
+    fn default_trace_options_reproduce_trace_curves() {
+        let (image, _centers) = curve_image(|row| 48.0 + 0.3 * row, 64, 96, 200.0, 1.5);
+        let plain = trace_curves(&image, 20.0, Some("vertical"), None);
+        let opts = trace_curves_opts(
+            &image,
+            20.0,
+            Some("vertical"),
+            None,
+            &TraceOptions::default(),
+        );
+        assert_eq!(plain.1, opts.1);
+        assert_eq!(plain.0.len(), opts.0.len());
+        for (a, b) in plain.0.iter().zip(opts.0.iter()) {
+            assert_eq!(a.points, b.points);
         }
     }
 }
