@@ -4,6 +4,287 @@ All notable changes to All3DScan are logged here, newest first. Versions
 follow `Alpha-vYYYYMMDD-HHMM` (local time at the point of the change) — this
 project is pre-release reverse-engineering work, not semver.
 
+## Alpha-v20261211-2035
+
+### Added
+- **The short shadow-edge lines now get matched, on ridges no full line
+  uses** (`engine_rust/src/pika_line_stereo.rs`). A left track the
+  regularizer left unassigned may claim a right ridge in a fragment stage:
+  the ridge must be unused by any assigned track (so no full line is
+  displaced), the pair must carry `fragment_min_matches` (12) corroborated
+  samples with `min_pair_inband_frac` of them in the depth band, and the
+  pair's depth must sit within `band_jump_mm` of the depth median of the
+  band's already-matched lines (a fragment belongs to a surface the band
+  already has). Measured on recs 02/09/10: tr4->R6 (212.3 mm) and
+  tr7->R8 (212.2 mm) match on all three records, coverage 0.88/0.88/0.89
+  (was 0.85-0.87), and both new matches re-project through the factory
+  calibration at 0.13-0.40 px. tr10 stays unmatched on purpose: its pairs
+  to unclaimed ridges triangulate at 156/180 mm while its band lives at
+  ~210, so the surface test rejects them instead of inventing a partner.
+  The lowered floor is *not* safe in the regularizer's depth table: with
+  12 there, shadow fragments with wrong-but-in-band depths displaced full
+  tracks (tr4->R1 said 160.9 mm while tr1->R1 on the same ridge said
+  205.5; coverage fell to 0.68-0.82), so `min_pair_matches` stays at 64
+  there. A per-ridge "strongest pair wins" agreement gate was also tried
+  and rejected: long wrong tracks hog ridges with more samples than the
+  true owner, and curved scenes vary more than the tolerance per ridge.
+  Also added `min_pair_inband_frac` (default 0.85): share of a pair's
+  assigned samples that must triangulate inside `depth_range_mm` for the
+  pair to supply a depth. Noise guard; measured on recs 02/09/10 the pair
+  DP only assigns in-band samples, so the share is 1.0 everywhere there.
+
+## Alpha-v20261211-1937
+
+### Fixed
+- **The 33 mm A/B misalignment is gone: track assignment no longer forces
+  interleaved surfaces through one monotone chain**
+  (`engine_rust/src/pika_line_stereo.rs`). The depth table showed the true
+  partners were present and wall-consistent all along (tr5->R5 210.7 mm,
+  tr8->R9 212.6, tr10->R10 214.9); the globally monotone one-to-one DP
+  could not express them because the lower box lines interleave the upper
+  wall lines in left column order while the right camera orders them
+  differently, so its only feasible chain was the 33 mm zig-zag. Left
+  tracks now cluster into surface bands by trace start
+  (`band_split_rows`); the continuous regularizer runs globally and only
+  bands whose chain steps more than `band_jump_mm` are re-solved per
+  surface, yielding a right ridge already used by a kept band. Per-band
+  regularisation alone was tried and rejected: it preferred a smooth wrong
+  surface (145 mm stub plane, 2 mm spread) over the true box lines (4 mm
+  spread). Factory calibration only - `pika_stereo_store.json` as shipped.
+
+### Added
+- `scratchpad/ab_consistency.py`: the A<->B check - same lines at the same
+  time. Per matched track it reports the row coincidence of the two sides
+  and the factory-model reprojection residual of the triangulated point in
+  both cameras. recs 02/09: residuals 0.1-0.4 px, row offset uniform
+  19-27 px across every track - no mispaired line survives the check.
+
+### Changed
+- Per-record medians now agree across recs 02/09/10 to <=0.4 mm (wall
+  203.1-213.7 smooth family, box 195.5-199.6); the 177-180 mm zig-zag and
+  the 145-150 mm stub chain are gone; coverage 0.76 -> 0.85-0.87; tr10
+  stays unmatched (its true right ridge is occlusion-untraced) instead of
+  being guessed at. 230 lib tests pass, including the miniature regression
+  `banded_assignment_keeps_wall_lines_on_the_wall_across_surfaces`.
+  `scratchpad/pipeline_stages.png` re-rendered from the new dump.
+
+## Alpha-v20261211-1830
+
+### Changed
+- **Stage 4 labels every matched line** (`scratchpad/pipeline_stages.py`).
+  Stages 4 and 5 are parsed from the same MATCH set (verified: identical
+  track sets, empty diff), but stage 4 drew unlabelled curves, so a matched
+  line like tr5/tr8/tr10 was unfindable while stage 5 showed it plainly.
+  4a now labels each segment's deepest point and 4b each curve's end with
+  its track id, making the invariant "everything matched in stage 5 is in
+  stage 4" visible at a glance.
+
+## Alpha-v20261211-1821
+
+### Changed
+- **Stage figure is scene-agnostic** (`scratchpad/pipeline_stages.py`).
+  Record and dump path come from argv (`pipeline_stages.py [rec] [dump]`,
+  dump defaults to /tmp/dump<rec>.txt); the 4b title now derives the
+  unpaired-track list from the dump's assignment instead of hard-coding
+  "tr7 has no partner in this record". Verified by rendering rec 02 and
+  rec 09 from the same dump.
+
+## Alpha-v20261211-1816
+
+### Fixed
+- **Unpaired right tracks no longer render grey in the stage figure**
+  (`scratchpad/pipeline_stages.py`). The two cam-B shadow-band stubs (R6/R8)
+  are traced but unpaired, and 2b drew them grey-dashed, which read as
+  "untracked" next to the pink/purple verticals. Unpaired right tracks now
+  keep their own palette colour, dashed, so both cameras show the short
+  lines; grey is gone from the track palette.
+
+## Alpha-v20261211-1755
+
+### Fixed
+- **Track dedup deleted real shadow-band fragments**
+  (`dedup_duplicate_tracks`, `pika_line_stereo.rs`). Single-linkage on mean
+  column alone merged row-disjoint fragments of one fan line (the bright
+  dashes at the shadow-band edge, rec09 cols 778/865) with their neighbours
+  and kept only the longer trace, deleting two short vertical lines from the
+  reconstruction. Dedup now requires the row spans to touch or overlap:
+  overlapping spans are a double-trace (the 2026-12-09 regression, still
+  deduped), disjoint spans are separate segments and each survives.
+- **Support gate raised 16 -> 64 so fragments stay out of the DP**
+  (`min_pair_matches`). With the fragments surviving as tracks, a 16-sample
+  gate let their ambiguous depths into the smoothness DP, which then skipped
+  three full tracks (rec09 coverage 0.88 -> 0.64). Bench over rec02/09/10:
+  fragments corroborate <= 45 samples, true partners >= 106; a gate in
+  46..=106 is identical. At 64 every full track is assigned again
+  (coverage 0.85-0.87) and the fragments stay traced but unpaired. The stage
+  figure now shows both short vertical lines as labelled tracked curves.
+  Full suite after: 228 Rust + 466 Python, green.
+
+## Alpha-v20261211-1740
+
+### Fixed
+- **Track assignment sent rec09's two right fragments to 3-4-sample
+  shadow-edge stubs; `min_pair_matches` default 3 -> 16**
+  (`pika_line_stereo.rs`). The track-level DP saw each pair's median depth
+  and mean epipolar error but not its sample count, so stubs won whenever
+  their depths happened to sit smoother on the column-rank chain (rec09:
+  L7/L8 assigned stubs R6/R8 at Σ|Δdepth| 43 mm over the true R7/R9 at
+  88 mm) and corroborated 4 and 3 samples instead of 176 and 250. Bench over
+  rec02/09/10: stubs corroborate 3-4 samples, every true partner >= 106; any
+  gate in 8..=64 gives identical results and lifts coverage 0.73-0.76 ->
+  0.88-0.89 (rec09 matched 2065 -> 2484; assignment now L7->R7, L8->R9).
+  Default 16 sits four times above the stub noise, six times below the
+  weakest true support seen. Full suite after: 228 Rust + 466 Python, green.
+- **The stage figure marked two tracked, matched top fragments as
+  "untracked"** (`scratchpad/pipeline_stages.py`). Its coverage rule demanded
+  >= 80 samples and >= 150 rows of span per bright cluster; tr1 is sparse in
+  the top (58 samples) and tr10 enters the 1014-1023 window over 127 rows,
+  so both failed the figure's threshold despite real matched partners
+  (106/107 and 461/480). Rule loosened to 40/60; the dashed "2 UNTRACKED dim
+  top fragments" annotation is gone. The earlier "below detection floor"
+  reading of the right sliver measured rows where no line exists - retracted.
+
+## Alpha-v20261211-1716
+
+### Changed
+- **Tracer seed-strength floor lowered from 2.5 to 1.0** (`FOLLOW_SEED_STRENGTH`,
+  `pika_tracer.rs`). The dim-top probe on the live records showed the old floor
+  sat exactly between two populations: rec 09's untracked top fragments carry
+  ridge strength up to 2.82 with a single ridge >= 2.5, while the tracked top
+  fragment medians 2.45. At 1.0 all three of rec 09's missing fragments trace,
+  and rec 02's extra curve is likewise a real 245-sample fragment; matched
+  samples rise 12-27% on all three live records (rec 09: 1846 -> 2065) with no
+  spurious curve observed. The follower's light gate still kills seeds that
+  cannot keep finding lit ridge. The geometry bench was not run for this
+  change (operator waived it); `TraceOptions::seed_strength` lets a caller
+  restore or raise the floor. Full suite after: 228 Rust + 466 Python, all
+  green.
+
+### Fixed
+- **The line-stereo window/coverage filter read the track tuple backwards**
+  (`track_pixels`, `pika_line_stereo.rs`): `(along, across)` was swapped, so a
+  vertical line's column window was tested against its row extent. The swap
+  silently corrupted every window/coverage decision the pairer made about
+  orientation; fixed. With both fixes in, the live records pair 2065-2409
+  samples at floor 20.
+
+### Known limitation
+- The recovered dim top fragments trace on both sides but the depth-continuity
+  assignment still skips them on rec 09 (`DBG depths rank2` shows L2's
+  triangulated depth only against out-of-order right ranks; the geometric
+  partner breaks the chain's rank order). Matched samples rise while the
+  coverage *ratio* dips on that record, because the denominator now includes
+  real-but-unconfirmed lines. Relaxing the DP without depth ground truth is
+  open work.
+
+## Alpha-v20261210-0803
+
+### Fixed
+- **Line stereo no longer stalls on a frame whose floor sits below the scene's
+  signal.** The matcher's cost was unbounded in one pathological case: when the
+  ridge floor (`min_signal`) is below the scene's signal, the tracer's follower
+  never finds a ridge dim enough to quit, so noise traces *wander* — one "track"
+  accumulated 16 456 samples against a 25 100-sample one on a dim recording at
+  floor 13 (measured 2026-12-10). That blows the cost up twice over: the
+  candidate allocator builds an n×m matrix over the two views' sample pairs
+  (16 456 × 25 100 ≈ 413 M cells, ~3.3 GB, per camera ordering), and the
+  follower itself runs thousands of steps per wandering seed. Before the fix a
+  floor the scene could not resolve ran past 25 s without finishing, and the
+  ladder's 2 s abandonment (`MATCH_TIMEOUT_S`) was the only thing keeping the
+  live window alive.
+
+  The cost is now bounded by two physical facts rather than tuned constants:
+
+  - **A track longer than the frame cannot be a line** (`pika_line_stereo.rs`).
+    `drop_wandering_tracks` drops any traced track longer than the frame's long
+    edge (1280 px). The follower moves `FOLLOW_STEP` (2 px) per step, so a
+    full-frame line is ~640 samples; 1280 is ~2× headroom. Dropping rather than
+    truncating is deliberate — a truncated wanderer would stay in the geometry
+    as a physically impossible object, and truncation left the clustered-pool
+    candidate blow-up in place.
+  - **A follow cannot run further than the frame is wide** (`pika_tracer.rs`).
+    `FOLLOW_GUARD = 1200` caps one follow direction's steps. A real line on the
+    1280×960 frame is at most its diagonal (1600 px), i.e. 800 steps at 2 px
+    each; 1200 leaves 1.5× headroom for gap extrapolation. The bare cap it
+    replaces was 5000 — over six times the physical maximum.
+
+  Measured after both bounds (2026-12-10): the worst case (dim recording, floor
+  13) went from running past 25 s to **0.33 s with a poor result**; per-phase
+  instrumentation put the match phase itself at **35 ms**, the residual being
+  tracing, which `FOLLOW_GUARD` now bounds. Healthy floors are **bit-identical**
+  (floor 25 on the 2026-12-10 session: 0.86 coverage / 1033 points before and
+  after; floor 30 on the dim recording: 0.97). The 2 s Python timeout stays as a
+  safety net but no longer needs to fire. Full Rust suite: 223 passed, 0 failed.
+
+## Alpha-v20261210-0014
+
+### Added
+- **The live line-stereo floor is now chosen per scene ("Auto").** The floor —
+  the ridge-strength threshold (`min_signal`) the line-stereo matcher traces
+  against — was a fixed constant, and measured 2026-12-09 it was wrong in both
+  directions across real scenes: the dark-box bench scene wants 30 (coverage
+  0.52 → 0.85), brighter scenes want 50–62, and no single scene statistic
+  predicts the optimum (p99 33.3 wants ~46–50, p99 36.9 wants 30). The app now
+  measures the floor instead of assuming it: a small ladder of candidate floors
+  around a p99-seeded guess is run through the matcher — both camera orderings
+  at every rung — and the best result is kept, coverage first with a points
+  guard so a near-empty high-coverage read cannot win. The Live panel's floor
+  knob reads **Auto** at 0 (the new default); any manual value still overrides
+  and is pinned for the session.
+  - The ladder is paid **once per session**, not per job: ~0.8 s on the first
+    stereo job (measured 2026-12-09), cached, and re-run only when the scene's
+    p99 drifts far enough to be a new scene.
+  - Candidate floors are whole grey levels: the tracer's response is a
+    staircase at integer thresholds (measured: floor 29.9 covers 0.24, floor
+    30.0 covers 0.64 on the same scene), so a fractional floor can sit in the
+    gap below a cliff and miss the scene's optimum.
+  - The chosen floor is reported on the result and written to the debug log
+    (`stereo_floor`), so a log says which floor the scene picked.
+  - Robustness: a candidate that overruns 2 s is abandoned — a floor below the
+    scene's signal can make the tracer's track count explode (measured: floor
+    13 on a dim session ran past 25 s without finishing) — and a scene with no
+    structure above the noise skips the ladder and runs one candidate.
+
+## Alpha-v20261209-1751
+
+### Added
+- **The Pika's colour camera gives the debug log one picture per session.**
+  The app no longer keeps the RGB node streaming. A continuous colour capture
+  was measured on the bench unit 2026-12-09 to make the *projected* laser
+  lines flicker at roughly 10 Hz (colour off → no flicker; colour on at 5 or
+  15 fps → flicker), so the GUI now grabs **exactly one frame when a
+  debug-log session starts** — open the RG node best-effort, capture one
+  JPEG, close it — and keeps that frame for the session's log entries. The
+  node is dormant the rest of the session. A unit whose colour node is held by
+  another program — or has none — simply gets no `color.jpg`: no colour is
+  never a fault, and the colour path never blocks or slows the depth path.
+  - The engine hands over the JPEG bytes as the node delivered them (the RG
+    node's enumerated YUYV mode does not stream — measured — so MJPG is the
+    only mode the hardware has); 1280x960, the node's only mode.
+  - The live-reconstruction debug log writes the frame beside the recording
+    as `color.jpg`, verbatim: a reader who has never held the unit can see
+    what the scanner was looking at when a period was captured or refused.
+    A node that refuses to open is said on stderr and skipped; a frame that
+    arrives corrupt — some do while the depth stream runs, measured
+    2026-12-09 — is retried up to five times before giving up, so the picture
+    lands even when the first frame is bad. The recording stands without it
+    only if the node truly gives nothing.
+  - **Confirmed on the bench 2026-12-09: the flicker is gone** with one frame
+    per session. What remains open is the *mechanism* (firmware gating vs.
+    power-protection cycling); the continuous encoder load that was the
+    trigger is gone either way.
+  - New engine surface: `PikaColorSensor`, `pika_color_present()`,
+    `pika_color_default_fps()`.
+
+### Fixed
+- **Switching away from a Pika no longer lets an in-flight frame put its
+  captions back.** A depth period still in the GUI queue when the device was
+  switched to another scanner could re-apply the Pika's feed captions over
+  the scanner that replaced it; frames that arrive after the Pika is gone
+  are now dropped, and a colour grab in flight when the session ends drops
+  its frame (the session counter invalidates it) rather than writing it into
+  the next session's log.
+
 ## Alpha-v20261018-1400
 
 ### Added

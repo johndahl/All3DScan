@@ -75,6 +75,96 @@ written up under "Milestone 2 acceptance" below.
 | 5 Laser depth offline | **the tool exists and has been run on real captures** — `pika_depth.py` reconstructs a distance the fit never saw and validates it, and the window previews one recorded capture. **Not qualified**: no stepped or curved target has been reconstructed, no observation has been rejected on purpose to see what happens, the lateral scale has never been measured so XYZ is provisional where depth is right, and the float-millimetre audit has not been done |
 | 6–10 Native backend, tracking, app, fusion, qualification | not started |
 
+## 2026-12-09 (latest) — the Pika's colour camera joins the app: one picture beside the debug log, and the laser flicker it exposed
+
+Not part of the laser-line milestones — a second scanner's feature, built so
+that an agent reading a debug log or a live scenario can see what the scanner
+was actually looking at. Everything below was measured on the bench unit
+(`2bc5:0c0b`, on the bus at port `2-1`) on 2026-12-09.
+
+**Observed — the RG node's enumerated format is a lie.** The colour camera is
+`/dev/video2,3` ("Creality Pika RG"); it enumerates YUYV 4:2:2 1280x960, and
+`v4l2-ctl --stream-mmap` in that format fails with `VIDIOC_DQBUF: Invalid
+argument` at 15, 30 and 60 fps (640x480 opens and writes zero bytes). MJPG at
+the same rates streams. The full account, with the frame sizes and the control
+list, is in `docs/protocol/RE_NOTES.md` under the 2026-12-09 section. The
+corollary the code is built on: **read MJPG and hand the JPEG over untouched**
+— decoding is the consumer's business, and the engine copies the frame through
+after checking its SOI/EOI markers.
+
+**Observed — what the streams do together.** Depth at 60 fps on one thread,
+colour at 15 fps on another: depth 60.0 fps, colour 13.5 fps, neither losing
+frames (depth alone in the same session: 52.0 fps). A colour frame is a
+155–556 kB JPEG, handed over as bytes and written verbatim beside the
+recording — decoding is the consumer's business, and cv2 is not available nor
+libturbojpeg installed (the same absence that makes the C++ side's build.rs
+warn).
+
+**Built.** `hw_cpp`'s `PikaColorSensor` (non-copyable, `read()` validates the
+markers, `openPikaColorSensor()` searches for the RG node and opens MJPG);
+the Rust `hw.rs` bridge and a frozen `engine.PikaColorSensor` pyclass
+(`capture()` → `PyBytes`, width/height/fps cached outside the capture lock,
+`frame_index` atomic); `pika_color_present()` / `pika_color_default_fps()`
+(= 15). In the app: when a debug-log session starts, a background thread
+opens the RG node best-effort, grabs **exactly one** JPEG, and closes it — the
+node is dormant the rest of the session — and that frame is kept for the
+session's `log_result`/`log_failure` entries, which write `color.jpg` verbatim
+beside the recording, naming it in the manifest and the log line. A node that
+refuses to open, or a frame that will not decode, is said on stderr and
+dropped, never fatal, and never blocks the infrared path.
+
+**Verified, layer by layer.** Unit: 4 debug-log tests (the JPEG lands
+byte-for-byte, no frame leaves no file and no error, a non-JPEG frame is said
+and skipped while the recording still replays, a failure keeps its picture)
+and 4 window tests (the session grabs exactly one frame and closes the node,
+closing the window joins the grab and releases the depth camera, a refusing
+colour node leaves the session and the infrared stream alone, and the
+`ALL3DSCAN_PIKA_COLOR=0` / `_FPS=0` switches never reach the opener) — the
+refusal and switch tests exist because the first draft had two real bugs: a
+frame in flight when the device was switched re-applied the Pika's feed
+captions over the scanner that replaced it, and a zero colour rate was
+silently swapped by the C++ open for the node's 15 fps default and streamed
+at full rate. Both are fixed (`Fixed` in the changelog): late frames are
+dropped, and "off" now means the opener is never called. Full Python suite:
+384 tests, the only failures being the two `test_viewport3d` render tests that
+fail the same way on the clean tree (a theme-state leak between tests,
+unrelated to this work). C++: 62 979 assertions. Rust: 222 tests.
+
+**Observed — and the trigger for a redesign — the projected laser flickers
+while the colour node streams.** The bench unit's projected blue laser lines
+flickered at roughly 10 Hz, visible to the naked eye. A/B: colour node off
+(`ALL3DSCAN_PIKA_COLOR_FPS=0`) → no flicker; on at 5 fps, and at the 15 fps
+default → flicker (the RG preview flickers with it). Rate, resolution, the MJPG
+encoder, USB bandwidth and auto-exposure were each eliminated; what is left is
+that the sensor being active at all is the trigger. That is why the continuous
+stream was replaced by the one-frame-per-session grab above: the encoder now
+runs for a couple of hundred milliseconds per session instead of continuously.
+**Confirmed on the bench 2026-12-09: the flicker is gone** with the one-frame
+grab. What remains unconfirmed is the *mechanism* (firmware gating vs.
+power-protection cycling) — both predict the same A/B result.
+
+**Observed — the colour frame was missing, and why.** The first bench run of
+the one-frame design (`--sample-frames 0.5`, session
+`live-2026-12-09-191705`) logged seven recordings and **no `color.jpg`**.
+Reproduced on the bench: with the depth node streaming, some RG frames arrive
+corrupt — the engine's marker check rejects them and `capture()` returns None
+with "the colour node sent N bytes that are not a JPEG" (1 of 6 consecutive
+captures corrupt, the rest clean 170–375 kB JPEGs; with depth idle the same
+grab is always clean). The single grab calls `capture()` once, so a corrupt
+first frame — roughly a 1-in-6 chance — logs nothing. **Fixed:** the grab now
+retries up to five times and keeps the first clean frame (corrupt frames come
+back in a fraction of a second); bench-verified 3 of 3 simulated sessions
+clean, one needing three tries. Pinned by
+`test_the_grab_retries_past_a_corrupt_colour_frame`. The full suite is now 385
+tests with the same two pre-existing `test_viewport3d` failures.
+
+**Unresolved, and said so.** The RG node's `auto_exposure` and `gain` controls
+were listed and left alone; what they do to a frame was not measured. The RG
+node's metadata pair was not examined. `color.jpg` is evidence for a reader,
+not input to a replay: no tool yet opens a recording's picture, and the
+DE→RGB extrinsics in the factory calibration are not used to overlay colour
+on depth — that would be a next step, not a claim this work made.
+
 ## 2026-12-06 (latest) — BENCH-07 shaped target: scorer run, tape typed, and the decoder fails at close range
 
 **Procedure.** Step 1 ran clean first: `tools/pika_state.py` reported all emitter
@@ -3189,9 +3279,10 @@ where parallax is sub-pixel. So **IR-IR stereo IS present** (left/right IR), and
   stereo pair: the property system is the whole calibration surface, and we have
   read all of it that this firmware answers.
 
-Reinterpretation of 4026: with a single IR camera, the `baseline_mm` -67.9075 is
-the **projector<->IR-camera triangulation baseline**, not an IR-IR stereo
-baseline. `focal_pix` 1497.5122 is the IR camera focal length, and the OB
+Reinterpretation of 4026 (superseded - the single-camera premise was ruled out
+by the lens-occlusion test above, and -67.9 mm matches the param store's 67.8 mm
+IR-IR extrinsic): the `baseline_mm` -67.9075 is the **IR-IR stereo baseline**,
+not a projector<->IR-camera baseline. `focal_pix` 1497.5122 is the IR camera focal length, and the OB
 equation `Z = focal_pix * baseline_mm / (disparity + disp_offset)` is the
 **structured-light (projector-column) triangulation** equation - the same
 principle as our per-stripe model `Z = B_i / (u - S_i(v))`, just with the
@@ -4910,9 +5001,13 @@ New measurements from existing raw frames (no new capture):
 
 ## 2026-12-04 (later still): stream structure decoded on disk; the 425-vs-79 "contradiction" was depth
 
-> **Superseded the same evening** - the slot-to-slot "parallax" measured
-> in this entry is projector-pattern geometry, not camera disparity.
-> See "BENCH-08 part 1: the two 'views' are two projector phases".
+> **Superseded - and the supersession's own reason was later corrected.** The
+> slot-to-slot "parallax" here **is** camera disparity, not projector-pattern
+> geometry: the rig is toe-in, so the offsets converge near the ~425 mm axis
+> crossing instead of growing toward the unit. The same-evening "projector-
+> pattern geometry, not camera disparity" reading was superseded by the vendor
+> manual's two-3D-cameras entry and the stereo-200 replay (200.05 mm); see the
+> corrected "BENCH-08 part 1" note.
 
 `pika_capture.py` manifests carry each frame's UVCH metadata, and record
 field[1] is the imager slot: 3340 / 3084 (November's occlusion run ties
@@ -4956,6 +5051,13 @@ Resolved by measurement, no new capture:
   architecture, not output.
 
 ## 2026-12-04 (evening): BENCH-08 part 1 - the two "views" are two projector phases, not two camera viewpoints
+
+**[SUPERSEDED - the two-camera model stands. The "converging near ~425 mm"
+separations below are a toe-in rig's disparity (zero at the ~425 mm axis
+crossing, growing to either side), not evidence against a baseline; and
+`captures/bench08/stereo-200` triangulates through the IR-IR rig to 200.05 mm
+at 99% coverage, which a "two phases of one sensor" stream cannot do. Read the
+title as "unresolved at the time", not as a refutation.]**
 
 BENCH-08's first runs falsified their own premise. Four recordings,
 wall scene, `pika_dualcam_test.py`, all numbers from raw frames.
@@ -5009,14 +5111,15 @@ Derived (from the above, no extra assumptions):
   phase-A exposure - flagged, checkable against that capture.
 
 Still unknown, said plainly:
-- One IR imager with two exposure phases, or two imagers gated per
-  phase? The steady-cover capture fits both models; slot tags track
-  the phase either way. The param store's separate IR_L/IR_R intrinsics
-  and 67.78 mm extrinsic remain unexplained by any measurement here.
+- **One-imager-vs-two is settled: two.** The lens-occlusion run
+  (2026-11-27: covering one window drove its slot dark while the other
+  stayed lit) and the stereo-200 replay (200.05 mm through the IR-IR rig,
+  99% coverage) rule out the one-sensor model. The param store's IR_L/IR_R
+  intrinsics and 67.78 mm extrinsic are that stereo pair's calibration.
 - Which of the three front windows feeds which slot (today's steady
-  cover: left window ↔ slot 3084 light; but whether 3084 is an imager
-  behind that window or the exposure phase lit by an emitter behind it
-  is not settled), and where the IR sensor(s) sit among the windows.
+  cover: left window ↔ slot 3084 light), and where the two IR cameras
+  sit among the windows. The two-camera model is settled; what remains
+  open is the window-to-slot mapping, not whether a second imager exists.
 - The reference-plane offset and the true depth scale: BENCH-08's
   stereo route as written is invalid; the tape-vs-fan-fit ~7 mm and
   the stereo-vs-fan 60-900 mm disagreements were largely the pattern
@@ -7681,3 +7784,582 @@ the scanner and the operator.
   scene work if they move.
 - The fallback display question (the IR_R hand-off mid-strafe) stays open; this
   log cannot answer it.
+
+## 2026-12-07 (latest, twenty-ninth) — live line-stereo: the verification burst proves the two-camera split, and the window grows a second live mode that needs no calibration (twenty-ninth)
+
+The operator chose option A: real live stereo, not an offline recording. Two
+things landed - the measurement that makes it possible, and the mode itself.
+
+### The burst (observed)
+
+`tools/pika_dualcam_test.py --capture captures/live-stereo-verify --frames 32`
+on the connected scanner (already in `Laser Lines Scan`, so no mode write and
+no DEVICE_BUSY; `tools/pika_state.py` had probed clean first, exit 0). 32
+frames from `/dev/video0`, 0 short, `frames.raw` 39,321,600 B, gates restored
+to dark afterwards.
+
+Census: exposure slot (field 4) `{0: 17, 1: 15}`; camera tag (field 1)
+`{3084: 16, 3340: 16}`; the (slot, tag) pairs are crossed on 9/32 frames -
+the tag is noise, the slot is exact, exactly as `tools/pika_depth.py`'s
+retraction of 2026-12-07 said.
+
+Verification (`/tmp/verify_stereo.py`, kept in the session log): average the
+views each way, `np.correlate` the column lag, run `pika_line_stereo`:
+
+| Split | Column lag | Result | Verdict |
+|---|---|---|---|
+| exposure slot | **217 px** | cov 0.646, **277.2 mm** (883 pts); reversed → 548.6 mm | real inter-camera stereo |
+| camera tag | 0 px | cov 0.18–0.27, medians 271–521 mm | views are identical blends |
+
+Slot 0 = the left camera, matching the `stereo-200` convention. **The 277 mm
+verifies the mechanism, not accuracy** - the target was not tape-measured -
+so the ±10 mm claim stays with M13.2.
+
+### The mode (built)
+
+Strictly additive; the fan path (`preview_for_periods` → `pika_reconstruct`)
+is untouched, byte for byte.
+
+- `gui_python/pika_preview.py`: `preview_for_stereo_periods(periods)` - the
+  live counterpart of `preview_for_stereo_directory`. Averages every slot0
+  frame into one camera's view and every slot1 into the other's (float64
+  sums → u8), runs `all3dscan_engine.pika_line_stereo` in **both orderings**,
+  keeps the higher-coverage one (content decides left/right, never the tag),
+  stamps `"identity": "line-N"` per point, reuses M13.2's 25% gate as the
+  weak-stereo line, and rides the gauge off the points with no centre marker
+  (no fan calibration frame to read).
+- `gui_python/panels.py`: a `Live line-stereo` checkable button under
+  `Reconstruct live 3D`, enabled with the device (not with a calibration),
+  reset signal-blocked by `clear_pika` like its fan neighbour.
+- `gui_python/app.py`: `live_stereo_requested(token, periods)` signal;
+  `LiveReconstructWorker.reconstruct_stereo` slot (lazy engine import, same
+  two answer signals as the fan job); `_on_live_stereo_toggled` flips
+  `_live_stereo` and lifts the live button's calibration gate while stereo is
+  on; `_offer_live_reconstruct` dispatches the slot-ordered periods to the
+  stereo signal, **refuses a period whose two buffers are not two different
+  exposure slots** (`stereo-slot` note in the debug log - a guessed half
+  blended into the averages is the zero-lag view that matches nothing), and
+  needs no calibration at all (the rig is embedded via
+  `PikaStereo::from_resource`); `_keep_live_frame` and `_clear_pika` carry
+  the mode through.
+
+### Pinned (observed)
+
+- `gui_python.tests.test_pika_preview.LiveStereoPreviewTests`: **7 OK** -
+  averaging into one view per camera, both orderings run with content
+  deciding, line identities, the weak-stereo line, the no-periods refusal,
+  the shape refusal, the gauge.
+- `gui_python.tests.test_app.PikaLiveStereoTests`: **7 OK** - the stereo
+  dispatch, no-calibration dispatch, the slot refusal, the worker slot, the
+  toggle flag, a stereo result presenting like any other cloud, and the
+  panel button riding with the device not the calibration.
+- Full GUI suite: **350 tests, the same 2 pre-existing `test_viewport3d`
+  gradient failures as before the change** (confirmed by stashing: 336 tests,
+  identical 2 failures; they pass in isolation - an ordering artifact of the
+  suite, not of this work).
+- Offscreen wiring: button exists/disabled-by-default, one receiver on each
+  new signal, fan signal and button intact, `set_pika`/`clear_pika` sync.
+- **The burst through the new path**: the 28 slot-ordered adjacent pairs of
+  `captures/live-stereo-verify` through `preview_for_stereo_periods` →
+  status `preview`, **889 points, median 281.6 mm, coverage 0.652**, no
+  problems. Same mechanism as the scratch verification (277.2 mm / 0.646);
+  the small difference is the averaging window (28 adjacent pairs here vs
+  the full-buffer average there).
+
+### What it does not settle
+
+- The metric scale of live line-stereo is **unverified** - no tape-measured
+  live distance yet. M13.2's multi-distance evidence still needs the
+  operator and a tape (150/250/300 mm); `stereo-200` remains the only clean
+  offline distance.
+- Only slot-labelled periods are used; a stream whose metadata never
+  validates will gather nothing (the `stereo-slot` note says why).
+- The toggle takes effect on the next job; periods gathered under the fan
+  mode are (slot0, slot1) pairs either way, so nothing is wasted by a
+  mid-session switch.
+
+## 2026-12-08 (latest, thirtieth) — the line-stereo audit comes back clean and the smoothness regularizer lands: the burst's outliers are gone and its spread halves, but its scale is still untaped (thirtieth)
+
+### The audit (operator's, this session)
+
+The line-stereo implementation was audited before any change: the rig maths
+in `pika_stereo.rs`, the epipolar polyline and both `dp_assign` DPs
+(sample-level and track-level) are **correct** — there is no coding bug.
+The ±30 mm errors and the job-to-job flips are **fundamental**: the parallel
+DOE fan makes per-pair correspondence ambiguous (a neighbouring ridge sits
+at near-zero epipolar distance, and the ray-gap cannot separate them
+either), which lets the track-level rank assignment pick wrong pairings off
+an ambiguous cost — made worse by extra/flickering tracks (10–12 detected
+vs ~7 real lines) and a narrow usable `min_signal` band. **Observed /
+derived** as stated by the audit; the mechanism below is what the fix had
+to work around.
+
+### What landed (engine_rust/src/pika_line_stereo.rs)
+
+- `assign_tracks_continuous`: among monotone, one-to-one left→right track
+  pairings, the one whose per-pair median depths (triangulated from each
+  pair's matched samples, gap- and band-gated, via `pair_depth_summary`)
+  are smoothest along the column order wins. Cost = skip penalty ×
+  unmatched tracks + Σ |Δdepth| + a small epipolar tie-break; the DP runs
+  over (left rank, its right rank), paying skips between consecutive
+  matches on the transition.
+- `LineStereoConfig` grows `track_smoothness` (default on — every M13.1
+  gate now exercises the regularizer), `min_pair_matches` (3: a pair must
+  triangulate at least this many in-band samples to supply a depth) and
+  `smoothness_tie_break` (0.05 px per mm — can never override a 1 mm
+  roughness difference, since per-match epipolar distance tops out near
+  `max_epipolar_px`).
+- `LineStereoResult` grows `track_assignment` ("continuous" / "epipolar" /
+  "none"), exposed in the `pika_line_stereo` dict and the `.pyi`: the same
+  observability move the chosen camera got, so a log can say which path
+  ran.
+
+### One deliberate deviation from the approved plan
+
+The plan said: fall back to the epipolar-only matching if **any** left
+track lacks a usable pair. Built as specified, that veto fired on the
+burst and threw the regularizer away for every good track. Temporary
+instrumentation showed why: the refusing rank was a junk track with 2
+candidate pairs and zero usable depths — and the "safe" epipolar fallback
+is exactly what had been matching things to 216 mm. The safety property
+the fallback exists for (never guess about an unplaceable track) the DP
+already provides structurally: a rank with no usable pair stays unmatched.
+The refusal now fires only when **no pair anywhere** supplies a depth.
+Recorded here because the ledger's job is to keep the plan honest.
+
+### Measurements (observed, `.venv` + `maturin develop --release` from the repo root)
+
+Burst — `captures/live-stereo-verify`, 28 slot-ordered pairs through
+`preview_for_stereo_periods` (the same harness that produced 281.6 mm /
+0.652):
+
+| | before | after |
+|---|---|---|
+| track_assignment | epipolar | **continuous** |
+| coverage | 0.652 | **0.813** |
+| median depth | 281.6 mm | 281.0 mm |
+| per-track medians | 216.3, 217.5, 254.0, 274.1, 275.8, 285.0, 288.7, 294.9 | 254.0, 274.1, 275.8, 277.1, 277.3, 285.0, 288.7, 294.9 |
+| per-track spread | 78.6 mm | **40.9 mm** |
+
+The 216/217 mm outliers are gone; the chain the DP chose (274.1 → 275.8 →
+277.1 → [skip] → 254.0 → 277.3 → [skip] → 285.0 → 288.7 → 294.9) is what
+the diagnostics predicted before the code ran. The median did **not** move
+toward the fan's ~255 mm, and it could not: the fan path **refuses** this
+capture (`preview_for_periods` against `pika_per_camera_bench10.json`:
+"taken at different device settings than the calibration"), and the target
+was never tape-measured — the 277 mm burst has always verified the
+mechanism, not accuracy. The 254.0 track sits ~23 mm under its column
+neighbours: true geometry (the bucket run showed real per-line motion of
+that order) or a residual mis-pairing is **unresolved** without a tape.
+
+`captures/bench08/stereo-200` (tape-typed 200 mm): 200.05 → 200.1 mm
+through the **continuous** path, spread 1.1 mm, unchanged.
+
+### Suites and artifacts
+
+- `pika_line_stereo` module: **13 tests** (7 existing, all now running
+  with the regularizer on by default — the M13.1 gates pass unchanged —
+  plus 6 new: skip-vs-roughen, tie-break, pair-less-rank-skipped,
+  nothing-usable refusal, continuous-path-runs, fallback equivalence).
+- Full Rust: **219 lib** (baseline 213) + 4 + 2 integration + scratch
+  files, all green. GUI suite: 350 tests, the same 2 pre-existing
+  `test_viewport3d` failures (suite-ordering artifact, unchanged).
+- Wheel: `maturin build --release` from the repo root (the root
+  `pyproject.toml` is the correct build config — `module-name =
+  all3dscan_engine`; a first `maturin develop` misstep cost one
+  uninstall/reinstall cycle, the known trap, resolved) →
+  `engine_rust/target/wheels/all3dscan-0.1.0-cp314-cp314-linux_aarch64.whl`
+  with the stub.
+
+### What stays open
+
+- **The burst's absolute scale.** No tape on that target; the fan
+  cross-check is impossible on this capture. M13.2's 150/250/300 mm tape
+  runs remain the gate for any metric claim, regularizer or not.
+- **The remaining 40.9 mm spread**, including the 254.0 track's 23 mm dip
+  under its neighbours — unresolved between true geometry and residual
+  mis-pairing.
+- **Job-to-job stability on hardware** — the flips the audit named are a
+  live-window symptom; the offline burst cannot show whether the
+  regularizer also stabilises them. The strafe/stationary re-run through
+  the live window still needs the scanner.
+- The narrow usable `min_signal` band the audit named is untouched by this
+  change — it is a capture-side knob, not an assignment-side one.
+
+## 2026-12-09 (latest, thirty-first) — the job-to-job depth flip was a double-traced fan line pressuring the skip-minimising matcher: a temporal gate withholds the jump, and left-track dedup removes the cause (thirty-first)
+
+### The flip, observed
+
+The thirtieth section left "job-to-job stability on hardware" open: the audit
+named flips, and the offline burst could not show whether the regularizer
+stabilised them. The scanner answered. Session
+`debug_logs/live-2026-12-09-094514` (162 results, ~31 s, a floor sweep ending
+at 25) shows the median depth flipping bimodally between ~218 mm and ~185 mm
+every ~1-2 s while the rig and the scene are static. **Observed** from the
+session's `log.jsonl`: at floor 25, 47 jobs / 350 line readings, layering
+254 box (206-230 mm) / 93 desk (170-195 mm) / 3 other; 20 of the 47 jobs
+contain a desk-layer dip. The box-vs-desk identification is **inferred** (the
+target was not re-taped); the flip itself is measured.
+
+The working hypothesis at this point was that the tracer's filter
+"discriminates too much". That was wrong — `pika_tracer.rs` is purely
+image-domain. The fix belongs in the matcher's track model.
+
+### The mechanism, measured
+
+A temporary, env-gated (`ALL3DSCAN_LS_DEBUG`) dump was compiled into
+`pika_line_stereo` to print, per left track, every candidate right track's
+assigned-sample depth range. It was removed before shipping; production output
+is byte-identical without the env var. On the session's two flip frames:
+
+- **Observed** — the left camera traces **8** tracks in both frames, but two of
+  them (col 1036 and 1039) sit 3 px apart with `span=0`: one fan line
+  double-traced. The right camera traces 8 tracks in frames-56 but **9** in
+  frames-57 — it splits a line into fragments (252 + 260).
+- **Observed** — the dump shows the straddling left track L1 (col 595)
+  committed to a desk-only right fragment in frames-57 (168-194 mm) while a
+  straddling right track (189-245 mm) sat available — and the straddling pair
+  is exactly what frames-56 chose (188-246 mm).
+- **Derived** — the cause is `TRACK_SKIP_PENALTY = 1.0e6`: skips are minimised
+  first and roughness only breaks ties. The extra left track plus the
+  right-camera fragments pressured the DP into the all-8-matched i-th→i-th
+  chain, committing the straddling tracks to desk-only fragments. The
+  straddling solution lost on **skip count**, not roughness. Camera ordering
+  is not the cause: the reverse ordering measures worse (coverage 0.15-0.18,
+  median ~545 mm).
+
+### The stopgap: a temporal gate
+
+Before the matcher could be fixed, the flip had to stop reaching the cloud.
+`StereoTemporalGate` (`gui_python/pika_preview.py`) holds each live line to
+its recent depths: lines are tracked by **image column** (the engine's
+`track_id` churns job to job; the fan's columns do not), a short window of the
+line's recent accepted depths is its reference — a median, so a stray reading
+cannot drag it — and a reading that jumps more than `max_jump_mm` (10 mm) while
+its column holds (within `max_column_px`, 15) is withheld from the job. The
+first `window` (5) observations are accepted unconditionally (seeding). The
+gate is result-level policy at the phase boundary, owned by the live worker
+and reset via a queued signal; the per-job Rust matcher stays stateless, as
+its contract requires.
+
+**Observed**, scored against the flip log's absolute layering (box 206-230 /
+desk 170-195), never the gate's own output: 87 of 93 desk-layer readings
+suppressed (93.5%), 0 of 254 box-layer readings falsely dropped (0.0%), 0 of
+3 "other", one dip job of 47 surviving (the seeding transient).
+
+The user field-tested the gated build: the lines were "stationary, which is an
+improvement" — but they "come and go". **Observed** from
+`live-2026-12-09-103605` (108 results): 95 of the 108 withheld lines
+**vanished** (no kept line within 15 px of their column). Withholding a wrong
+depth cannot substitute for producing the right one. The gate suppresses the
+flip's symptom; it does not reconstruct both surfaces of a straddling line.
+That is the matcher's job.
+
+### The fix: left-track dedup
+
+The originally authorised fix was a literal edge-aware split (a straddling
+track divides into two fragments at a depth discontinuity, each assigned to
+its own right track). The instrumented diagnosis showed a narrower cause —
+the track-count mismatch — so the narrower fix landed first.
+
+`engine_rust/src/pika_line_stereo.rs` grows `track_dedup_px` (default 10.0,
+`0` disables) and `dedup_duplicate_tracks`: left tracks whose mean columns
+fall within a single-linkage run of `track_dedup_px` are one physical line,
+and the run's **longest** trace is kept. The shorter duplicate is dropped,
+not merged — merging would need the samples re-sorted and risks duplicate rows
+tripping `dp_assign`'s strict-increase uniqueness constraint (the 2026-12-07
+pile-up). The fan's lines sit ~85-90 px apart, so 10 px cannot merge two real
+lines. Dedup runs before any pairing, so the DP sees one track per line;
+`tracks_left` / `per_track` now report distinct lines. The cost model is
+untouched.
+
+**Observed**, on the session's six recorded frame pairs (the same
+`pika_line_stereo`, both-orderings harness as the thirtieth):
+
+| frames | before | after |
+|---|---|---|
+| 56 | 212 mm (straddle) | 217.7 mm (straddle) |
+| 57 | **187 mm — desk commit, the flip** | **218.6 mm (straddle)** |
+| 58-61 | (bimodal) | 218.2 / 217.4 / 217.4 / 218.4 mm (all straddle) |
+
+Every left track now straddles (points on both the desk and box layers), the
+median holds within ~1.2 mm across all six jobs, and `tracks_left` falls 8→7
+(the double-trace is gone). Re-running the shipped gate over the same six jobs
+**withholds 0 lines** — it was withholding in every dip job: the matcher
+straddles stably, so the gate has nothing to catch. It stays as a safety net.
+
+### Suites and artifacts
+
+- `pika_line_stereo` module: **16 tests** (the thirtieth's 13, plus 3 new dedup
+  tests — keeps-the-longer-of-a-double-trace, leaves-well-separated-tracks-
+  alone, disabled-at-zero). `cargo test --release --lib` green.
+- Full Python suite: 365 tests, the same 2 pre-existing `test_viewport3d`
+  OpenGL failures (suite-ordering artifact, unchanged).
+- The env-gated diagnostic was removed before shipping; the installed editable
+  wheel carries the clean build. The `.pyi` documents that `tracks_left`
+  counts distinct fan lines.
+
+### What stays open
+
+- **Hardware re-validation.** The fix is proven offline on recorded frames; the
+  live sessions after the install (`live-2026-12-09-112703*`) are single-job
+  tests that were refused (weak stereo / file-not-found), not a field run. The
+  strafe/stationary re-run through the live window still needs the scanner.
+- **The 10 px threshold** is tuned for this fan's ~85-90 px spacing. Whether it
+  generalises is unresolved, and `track_dedup_px` is not yet a Python parameter.
+- **The right camera still splits lines** (the 252 + 260 fragments). Left-dedup
+  was sufficient here; right-fragment grouping is the next lever if another
+  scene still flips.
+- **The literal edge-aware split** remains the general solution for a straddling
+  track whose other layer is not available on any right track; it was not needed
+  for these frames.
+- The desk identification (~185 mm) and the box/desk absolute scale remain
+  **untaped** (M13.2's gate). Why col 500 was immune to the flip (0/108
+  withheld) is unresolved.
+
+## 2026-12-10 (latest, thirty-second) — the live line-stereo floor is no longer a constant: the scene measures its own, and the ladder is validated against every recording on disk (thirty-second)
+
+Follow-up to the thirtieth and thirty-first. The floor (`min_signal`) handed
+to `pika_line_stereo` was a single constant — `AUTOSTART_PIKA_FLOOR = 25`, or
+the operator's spinbox. Measured 2026-12-09 with `tools/pika_floor_study.py`
+over the dark-box session (`live-2026-12-09-193014`, seven recordings) and a
+diverse set of sessions on disk, the constant is wrong in both directions, and
+the response that makes it wrong is not smooth.
+
+**Observed — the floor is not a pure gate.** `min_signal` plays a triple role
+in the ridge tracer (`engine_rust/src/pika_tracer.rs`): the seed amplitude
+floor, the follower's break threshold (`ridge_across` returns None once the
+profile drops below it), and — through `normal_width` — the follower's search
+width. Changing it changes the follower's geometry, not just what it admits.
+Coverage's response to it is non-monotonic and matcher-driven: on frames-01 of
+the dark-box session, floor 25 gives coverage 0.52, floor 20 gives 0.68, floor
+30 gives 0.85.
+
+**Observed — the response is a staircase at integer grey levels.** On the
+2026-12-08 box scene (`live-2026-12-08-220514`), floor 29.9 gives coverage
+0.24 while floor 30.0 gives 0.64: a 0.1 grey-level shift flips the follower's
+geometry. A fractional floor can therefore sit in the gap below a cliff and
+miss the scene's optimum by a hair. The ladder's seed and rungs are whole
+levels for this reason.
+
+**Observed — no single statistic predicts the optimum.** Across the diverse
+set: p99 33.3 (the 2026-12-07 high-contrast session) wants ~46–50, while p99
+36.9 (the box scene) wants 30; the background is pinned near 16 everywhere
+while p99 spans 16.3–49.4 and local contrast spans 0.12–4.06. A formula
+fitted on this data would be a tuned constant in disguise — the dark-box scene
+alone wants 30, so "30" fitted there is that constant again. The floor is
+chosen by measurement instead.
+
+**Built — `gui_python/pika_floor.py`.** The seed is `p99 + 3` (whole levels),
+the ladder is `{seed−10, seed, seed+10}` clamped to [10, 90], and a scene with
+no structure above the noise (`p99 ≤ bg + 2σ`, the m4 flat-field frames) runs
+one candidate instead of six. `choose_floor(run, view_a, view_b, ...)` takes
+the matcher as a callable — no engine or Qt import — runs both orderings at
+every rung, and keeps the best by `(coverage, points, −floor)` under a points
+guard (`MIN_POINTS_FRACTION = 0.5`): coverage alone would crown the dim
+session's 29-point single track (coverage 0.97) over the 190-point six-track
+run. A run that raises — or overruns `MATCH_TIMEOUT_S = 2.0` — is skipped, not
+fatal. The worker caches the chosen floor and re-ladders only when p99 drifts
+by more than `P99_DRIFT = 8`; `reset_temporal` clears the cache. `average_
+periods` was extracted from the live preview so the worker's statistics and
+the matcher read byte-identical views.
+
+**Built — the knob.** The Live panel's floor spinbox now reads **Auto** at 0
+(range 0–255); `AUTOSTART_PIKA_FLOOR = 0`. Auto is normalised to `None` at the
+emit point so 0 never reaches the engine, and `live_stereo_requested` /
+`reconstruct_stereo` carry the floor as `object` (a `float` signal type would
+coerce `None`). A manual value stays an override. The chosen floor is written
+to the result (`stereo_floor`) and to the debug log.
+
+**Observed — a floor below the scene's signal can hang the matcher.** Floor 13
+on the dim 2026-12-06 session (`live-2026-12-06-101626`) ran past 25 s without
+finishing: at a floor that admits noise the tracer's track count explodes. The
+binding releases the GIL during the call (`py.detach`), so the ladder runs each
+candidate in a daemon thread and abandons one that overruns 2 s. This is a
+safety net, not the plan — the proper fix is a track cap in the Rust matcher,
+which is open below.
+
+**Validated against every recording on disk** (replaying through the real
+engine, `/tmp/ladder_validate.py`). No hangs; the chosen floors:
+
+| session | scene | p99 | ladder | chosen | coverage | points |
+|---|---|---|---|---|---|---|
+| 193014 | dark box | 27.5 | 20/30/40 | **30** | 0.85 | 1405 |
+| 220514 | box scene | 36.9 | 30/40/50 | **30** | 0.64 | 1055 |
+| 000124 | high contrast | 33.3 | 26/36/46 | 46 | 0.93 | 1447 |
+| 011924 | bright | 49.4 | 42/52/62 | 62 | 0.81 | 461 |
+| 101626 | dim (degenerate) | 19.7 | 13/23/33 | 23 | 0.70 | 150 |
+| 202821 | garbage | 28.8 | 22/32/42 | 22 | 0.00 | 0 |
+
+The dark-box and box scenes land on their measured optimum (30); the bright
+scene's 62 covers more than the study's swept 50 (0.81 vs 0.79); the dim scene
+completes (floor 13 timed out and was skipped) and the points guard correctly
+refused its degenerate 29-point track in favour of the 150-point run; the
+garbage scene completes with an empty result that the weak-stereo warning
+catches downstream.
+
+**Suites.** `gui_python/tests/test_pika_floor.py`: 14 hermetic tests (the
+selection rule with the matcher replaced by a table, the whole-level ladder,
+the clamps, the degenerate-scene guard, and the timeout skip). The live-preview
+and window tests gained the Auto-floor cases (the scene picks and reports it,
+a flat scene runs one candidate, a manual floor is recorded, the cache holds
+across the session and re-picks on drift, `reset_temporal` clears it). Full
+Python suite: 405 tests; the failures are the two pre-existing
+`test_viewport3d` render tests and the scanner-presence-dependent colour test
+(`findData("pika")`), neither related to this work.
+
+### What stays open
+
+- **The matcher hang is worked around, not fixed.** `pika_line_stereo` should
+  cap its track count (or bound its matching) so a low floor degrades instead
+  of running forever. That is a Rust change; the Python timeout is the stopgap.
+- **Camera A's missing lines are scene-side.** On the dark-box session the
+  slot-0 camera resolves only 4 of the 7 fan lines at any floor (a fan-fit
+  sweep, 2026-12-09); matting spray or a lighter target is the lever, not code.
+- **The ladder's rungs are tuned to the scenes measured.** ±10 around the seed
+  bracketed every optimum on disk and each rung proved load-bearing, but a
+  scene whose optimum sits further from the seed would be missed. The timeout
+  and points guard keep such a scene from being *wrong*, only from being
+  suboptimal.
+- **Hardware re-validation.** The ladder is validated offline on recorded
+  frames; the live window under Auto has not been run on the bench since the
+  change (the scanner is off the bus).
+
+## 2026-12-10 (latest, thirty-third) — the matcher's worst case is bounded by a physical fact, not a tuned constant: a wandering track cannot outlive the frame, and a follow cannot outlive the diagonal (thirty-third)
+
+Follow-up to the thirty-second. The adaptive floor runs the matcher at several
+candidate floors, and the ladder's 2 s abandonment (`MATCH_TIMEOUT_S`) was
+holding the live window together while a too-low floor hung underneath it. This
+section removes the hang at its source and records where the cost actually was.
+
+**Observed — the hang is wandering tracks, not track count.** On the dim
+2026-12-06 recording at floor 13, the tracer returned a 16 456-sample track
+against a 25 100-sample one (measured 2026-12-10, `pika_trace_curves`). The
+matcher's candidate allocator (`dp_assign`) builds an n×m matrix over the two
+views' sample pairs — 16 456 × 25 100 ≈ 413 M cells, ~3.3 GB, per ordering —
+and the run never finished (past 25 s, measured 2026-12-09). At floor ≥18 both
+scenes are clean (8–9 tracks, max 160–480 samples) and the matcher is ~135 ms.
+
+**Observed — the residual cost is tracing, not matching.** Per-phase
+instrumentation (`Instant` inside `line_stereo`, added and since removed) put
+the match phase at 35 ms and the trace at 3.14 s of a 3.18 s total on floor 13.
+An earlier out-of-band `pika_trace_curves` probe had read tracing as 0.32 s and
+sent the investigation to the wrong phase; measuring inside the function is what
+settled it. A first bound — dropping tracks longer than the frame — took the
+worst case to 3.15 s by killing the candidate blow-up, leaving tracing as the
+residual.
+
+**The fix — two physical bounds, no tuned constants.**
+- `drop_wandering_tracks` (`pika_line_stereo.rs`) drops any track longer than
+  the frame's long edge (1280 px): the follower moves 2 px per step, so a
+  full-frame line is ~640 samples and 1280 is ~2× headroom. Drop, not
+  truncate — a truncated wanderer stays in the geometry as an impossible object
+  and keeps the clustered-pool blow-up.
+- `FOLLOW_GUARD = 1200` (`pika_tracer.rs`) caps one follow direction's steps.
+  A real line is at most the 1280×960 frame's diagonal (1600 px), 800 steps at
+  2 px each; 1200 leaves 1.5× for gap extrapolation. The bare cap it replaces
+  was 5000. Phase timing before/after: one view's follow ran 2.61 s under 5000
+  and 0.22 s under 1200.
+
+**Measured — the worst case is bounded and the healthy floors are untouched.**
+Floor 13 on the dim recording: 0.33 s (was >25 s). Floor 25 on the 2026-12-10
+session: 0.86 coverage / 1033 points, bit-identical before and after; floor 30
+on the dim recording: 0.97, unchanged. Full Rust suite: 223 passed, 0 failed,
+3 ignored. The 2 s Python abandonment stays as a safety net but no longer fires.
+
+**What stays open.** The bounds are sized for the Pika's fixed 1280×960 frame
+and `FOLLOW_STEP = 2`; a different frame or step would need them revisited
+(noted in the code). The shaky reconstruction the operator reported (35.5 mm
+median fragment depth spread over 1084 fragments in the same session) is a
+separate thread and is not addressed here.
+
+## 2026-12-11 - the seed gate was the wall; lowering it recovers the dim top, the DP is the next wall
+
+**Observed - the untracked top fragments sit below the old seed floor.** The
+dim-top probe (`engine_rust/tests/scratch_dim_top.rs`) measured the window of
+rec 09's missing top fragments (cols 750-990): ridge strength up to 2.82 with
+exactly one ridge >= 2.5, while the tracked top fragment medians 2.45. The
+old `FOLLOW_SEED_STRENGTH = 2.5` sat between the two populations and refused
+the seeds. At 1.0 all three fragments trace on rec 09 and rec 02's extra curve
+is a real 245-sample fragment (`[c754-811 r1-495 n245]`), not noise; matched
+samples rise 12-27% on all three live records (rec 09: 1846 -> 2065; rec 02:
+1901 -> 2405). The operator waived the geometry bench for the promotion; the
+follower's light gate still kills seeds that cannot keep finding lit ridge.
+Full suite after the default change: 228 Rust unit/integration + 466 Python,
+all green.
+
+**Observed - the next wall is the depth-continuity DP, not the tracer.** The
+recovered fragments trace on both sides, but rec 09's assignment leaves L2
+(250 samples, cols 754-811) unassigned and L7/L8 confirm 4 and 3 samples.
+`DBG depths rank2` shows L2's triangulated depth only against right ranks out
+of the chain's order (its geometric partner, the top fragment at B cols
+590-630, sits at rank 9 while L3 must take rank 2), and
+`assign_tracks_continuous` (`pika_line_stereo.rs:407`) skips rather than
+roughens - the documented protective behaviour. Consequence for the metric:
+the coverage *ratio* dips on rec 09 (0.85 -> 0.73) because the denominator now
+includes real-but-unconfirmed lines, while matched samples rise 12%. The
+stage figure (`scratchpad/pipeline_stages.png`, regenerated from the new dump)
+shows the fragments as traced curves; the remaining untracked top clusters are
+a 50 px and a 10 px sliver.
+
+**Unresolved - relaxing the DP needs ground truth.** Accepting dim top pairs
+despite the rank-order/continuity cost (per-row ordering, or a margin-based
+accept) would put real 3D lines back on rec 09's top, but without depth ground
+truth it risks emitting wrong lines. Left open on purpose; the seed option
+(`TraceOptions::seed_strength`) stays as the caller-side knob.
+
+## 20261211-1740 - the last two short lines: DP support blind spot, fixed
+
+Operator question: why are the last two short lines not tracked/matched.
+First answer chased the two dashed top slivers and was wrong twice: they are
+tracked and matched (tr1 106/107, tr10 461/480); the figure's "untracked"
+markers were a coverage-rule artifact (>=80 samples / >=150-row span per
+cluster; tr1 is sparse up top, tr10 enters the narrow window over 127 rows).
+Figure rule loosened to 40/60 and the annotation removed.
+
+The real miss was tr7/tr8 (rec09 cols 870-991, the two right fragments):
+traced 191/253 samples but confirmed 4 and 3. Root cause: the track-level
+smoothness DP is blind to pair support - it sees median depth and mean
+epipolar error per pair, not the sample count - so the 45/33-sample
+shadow-edge stubs R6/R8 won the roughness contest (Σ|Δdepth| 43 mm) against
+the true partners R7/R9 (88 mm), and the stubs' row ranges barely overlap
+the fragments, so the per-sample gates confirmed almost nothing.
+
+Fix: `min_pair_matches` default 3 -> 16 (the pair must corroborate with 16
+passing samples to inform the assignment). Bench rec02/09/10: stubs
+corroborate 3-4, true partners >= 106; gate 8..=64 identical; coverage
+0.75/0.73/0.76 -> 0.88/0.88/0.89; rec09 matched 2065 -> 2484; assignment
+now L7->R7, L8->R9. Suite: 228 Rust + 466 Python green. Figure regenerated:
+pairing panel joins both fragments left<->right.
+
+Still unresolved: rec09 t2 (the recovered top fragment) remains skipped -
+it has usable pairs but the roughness DP leaves it unassigned; coverage
+0.88 is capped by it. Open, needs the same ground truth the 1716 entry
+wanted. The 1716 entry's "remaining untracked top clusters (50 px and 10 px
+sliver)" is superseded: those clusters are tracked and matched.
+
+## 20261211-1755 - the two short vertical lines: dedup deleted them
+
+Follow-up to the 1740 entry. The operator meant the bright dashes at the
+shadow-band edge (rec09 cols 774-782 rows 496-569 and 859-869 rows 501-581),
+not tr7/tr8. They were traced (37/41 samples) but `dedup_duplicate_tracks`
+dropped them: single-linkage on mean column merged row-disjoint fragments of
+one fan line with their neighbours and kept only the longest trace.
+
+Fix 1: dedup requires row spans to touch/overlap. Overlapping = double-trace
+(2026-12-09 regression, still deduped); disjoint = separate segment, survives.
+Fix 2: with fragments surviving, the 16-sample support gate let their depths
+into the smoothness DP and it skipped three full tracks (cov 0.88 -> 0.64 on
+rec09, verified optimal by an independent Python DP - the DP is not buggy,
+the fragment depths genuinely displaced the full lines). Gate raised to 64,
+middle of the measured gap (fragments <= 45, true partners >= 106; plateau
+46..=106 identical on rec02/09/10). Result: every full track assigned again,
+coverage 0.85-0.87, fragments traced but unpaired; figure shows both short
+lines as labelled curves (L4/L7). Suite green; CHANGELOG Alpha-v20261211-1755.
+
+Unresolved: the fragments are physically the ends of the full lines (same
+line broken by the shadow band: L5+L4+L6 and L8+L7+L9 chain with mean-column
+gaps <= 27 px vs >= 60 px between distinct lines). Merging them into one
+track per line, symmetrically on both cameras, would match the short lines
+end-to-end; not attempted - it changes pairing support on both sides and
+needs its own bench. Still open from before: rec09 t2 skipped by the DP.

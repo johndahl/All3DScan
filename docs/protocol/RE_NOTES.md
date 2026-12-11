@@ -6,6 +6,125 @@ Status: **Phase B in progress.** Device identified and enumerated
 "Step 1" and "Step 3" below. This changes the implementation plan (see
 bottom of this doc).
 
+## Line stereo: the fragment stage generalizes off the rotation set (2026-12-11)
+
+The fragment stage and the two gates were swept over ten captures beyond
+rec 02/09/10 (means built from `debug_logs/*/frames-NN-*` with
+`exposure_slot` as the camera tag - verified byte-exact against
+`scratchpad/live_avgs/recNN_*.bin`; bench `scratch_generalize`).
+
+**Observed - coverage tracks scene quality, not the gate.** Laser-on
+captures: 0.60, 0.64, 0.70, 0.77, 0.87, 0.88, 0.95 (rotation set 0.88-0.89).
+Dark captures behave as they should: one with no laser at all (frame max
+19) stays at 0.00, one with only ambient streaks (max 42) at 0.20. One
+capture has an asymmetric projection - box stripes reach the left camera,
+cylinder stripes the right - and the engine matches only the tracks with a
+right-side counterpart (0.33) instead of fabricating the rest.
+
+**Observed - fragment claims fire where the surface test passes, and
+nowhere else.** Claims on 4 captures (L1->R0; L2->R2, L7->R6, L10->R9;
+L18->R3; L6->R4), each re-projecting through the factory calibration at
+0.09-0.45 px with depths on their band's median (e.g. 210.3/212.2 mm in a
+205-212 band; 136.4 in a 132-138 band). The 0.87 capture made no claim.
+
+**Unresolved:** the 0.60-0.70 captures were not dissected - whether their
+coverage ceiling is scene complexity, laser reach or pairing is open.
+
+## Line stereo: fragment claims on unclaimed ridges (2026-12-11)
+
+The two unmatched short lines in the stage figure (tr4, tr7 - shadow-edge
+fragments of real lines, ~33-41 samples) stayed unmatched at every floor
+until the fragment stage. Two threshold variants were measured and rejected
+before the one that works:
+
+**Observed - a lowered floor in the regularizer's table displaces full
+tracks.** With `min_pair_matches` 12 in the depth table, shadow fragments
+entered and the band chain preferred them: tr4->R1 said 160.9 mm while
+tr1->R1 on the same ridge said 205.5 mm; tr1 and tr3 went to 0 matched,
+coverage 0.85 -> 0.68-0.82 on recs 02/09/10. Their depths are wrong but
+in band, so an in-band share gate cannot drop them - measured, every
+assigned sample of every pair is in band (the pair DP only assigns samples
+that triangulate), the share is 1.0 everywhere.
+
+**Observed - a per-ridge "strongest pair wins" agreement gate is worse.**
+Excluding any pair whose depth contradicts the strongest pair on its right
+ridge (within `band_jump_mm`) dropped coverage to 0.43-0.54 and broke the
+curved/flat synthetic gates: a long wrong track can carry more samples on
+a ridge than its true owner (tr12's spurious pair on R5 outnumbered tr5's
+genuine one), and curved scenes vary more than 25 mm per ridge legitimately.
+
+**What works: an unclaimed-ridge fragment stage.** A left track the
+regularizer left unassigned may claim a right ridge only if (a) no assigned
+track uses it, (b) the pair carries >= 12 corroborated samples with >=
+0.85 of them in the depth band, and (c) the pair's depth sits within
+`band_jump_mm` of the median depth of the band's already-matched lines. The
+surface test is what makes the lowered floor safe: a fragment's triangulation
+landing off every surface in its band means the pair is a guess.
+
+**Observed - result on recs 02/09/10.** tr4->R6 (212.3 mm) and tr7->R8
+(212.2 mm) match on all three records; coverage 0.88/0.88/0.89; both new
+matches re-project through the factory calibration at 0.13-0.40 px (same
+residuals as the full tracks). tr10 stays unmatched on purpose: its pairs
+to unclaimed ridges triangulate at 156/180 mm while its band lives at ~210,
+so (c) rejects them. 230 lib tests green.
+
+## Line stereo: the -33 mm mid-chain mispair is a pairing error, not calibration (2026-12-11)
+
+The live rec 09 reconstruction puts tracks 5/8/10 ~33 mm closer than tracks
+0/1/12 on what looks like one background wall. Two candidate explanations
+were tested with **factory calibration values only** (the device's own
+parameter store; no bench fit, no custom calibration) and the distinction
+is now made:
+
+**Observed — the factory calibration is exact on this scene.** Re-projecting
+the matched right pixels with the store's intrinsics and extrinsics
+reproduces the engine's triangulation to 0.01 mm and re-projects the wall
+tracks onto their own right pixels at 0.5 px rms (tr0/tr1) and 2.4 px
+(tr12). The store's second, unused model pair differs in focal length by
+0.8% (~1.6 mm at 200 mm), an order of magnitude too small to matter.
+
+**Observed — the mispaired tracks sit ~90 px off the wall plane.** For each
+match, the right column where the left ray meets the tr0/tr1 wall plane is
+~89-93 px away from the matched right pixel for tr5/8/10 (vs ~0 for
+tr0/1). +90 px lands on the *next* right ridge group (tr5->R5's columns,
+tr8->R9's, tr10->R10's): the mid-chain is off by one right ridge, i.e. a
+track-assignment error, not a ray error.
+
+**Derived — why the regularizer accepts it.** The left camera never traced
+tr3's upper fragment (the box occludes it), so the right camera's upper
+ridge set carries ridges whose left counterpart is untraced; the monotone
+one-to-one DP can only slot tr5/8/10 onto ridges that *do* exist, and the
+depth-roughness term prefers the wrong chain because that chain is smooth
+among itself. The epipolar gap gate cannot see it: the rays still intersect
+(a gap of 0.04-0.07 px), just at the wrong depth.
+
+**Resolved 2026-12-11 (same day), engine-side.** The depth table showed the
+true partners were present and usable all along (tr5->R5 210.7 mm, tr8->R9
+212.6, tr10->R10 214.9 - the wall plane continued 203->205->...->215 through
+them). What forbade them was the *global* monotone one-to-one chain: the
+lower box lines interleave the upper wall lines in left column order
+(tr6 follows tr5 on the left) while the right camera orders the same lines
+differently (tr6's true partner R4 sits left of tr5's true partner R5), so
+the true pairing is not globally monotone and the monotone DP's only
+feasible chain was the zig-zag. Fix in `pika_line_stereo.rs`: cluster left
+tracks into surface bands by trace start (gap > `band_split_rows`), run the
+continuous regularizer globally, and re-solve only the bands whose chain
+steps more than `band_jump_mm` between neighbouring lines (the jump is the
+signal that surfaces interleave); a re-solved band's claims yield a right
+ridge already used by a kept band, unmatched left tracks stay unmatched.
+Per-band regularisation alone was tried first and rejected: on the lower
+band it preferred two 145 mm stub-plane ridges (2 mm spread) over the true
+box lines (4 mm spread) - smoothness alone cannot name the surface.
+
+Verified with factory calibration only, recs 02/09/10: per-track median
+depths now agree across records to <=0.4 mm (wall 203.1-203.3 / 204.8-205.5
+/ 209.1 / 210.2-210.7 / 212.5-212.6 / 213.3-213.7; box 195.5-199.6), the
+177-180 mm zig-zag and the 145-150 mm stub chain are gone, coverage rose
+0.76 -> 0.85-0.87, and 230 lib tests pass including a miniature of the
+failure (`banded_assignment_keeps_wall_lines_on_the_wall_across_surfaces`).
+tr10's true right ridge is untraced on the right (occlusion shadow), so
+tr10 now stays unmatched - left unmatched, never guessed at.
+
 ## Creality Pika: the projector answers, over an Orbbec protocol that is not the POP 4's (2026-11-20)
 
 First protocol work on a second scanner. A Creality Pika (`2bc5:0c0b`) was
@@ -926,6 +1045,117 @@ capture's 0x83 gaps are regular 5 s silences in an otherwise healthy session.
 One unit, one session each. The names, the addresses and the counts are what
 this unit did in these two captures; none of it is a claim about what another
 Pika will do.
+
+### The colour node streams MJPG; the format it enumerates is a promise the firmware does not keep (2026-12-09)
+
+**Observed — the nodes.** The Pika (`2bc5:0c0b`) presents four capture nodes:
+`/dev/video0,1` as "Creality Pika De" (the two IR depth buffers) and
+`/dev/video2,3` as "Creality Pika RG" (the colour camera). The RG node
+enumerates **YUYV 4:2:2 at 1280x960**, and its controls are the ordinary UVC
+ones: brightness, contrast, saturation, sharpness, gain (1000..16000),
+power line frequency, `white_balance_automatic`, and an `auto_exposure` menu
+(0..3, Auto Mode by default). `white_balance_temperature` is present but
+inactive. None of them were touched.
+
+**Observed — YUYV does not stream.** `v4l2-ctl --set-fmt-video=...pixelformat=YUYV
+--stream-mmap` on the RG node fails with `VIDIOC_DQBUF: failed: Invalid
+argument` at 15, 30 and 60 fps, and at 640x480 the stream opens and writes
+zero bytes. The same node at the same frame rates streams **MJPEG** without
+complaint. The enumerated format is a promise the firmware does not keep; the
+JPEG mode is the one the hardware has.
+
+**Observed — what MJPG delivers.** 1280x960 at 15 fps (the rate `v4l2-ctl`
+and the vendor app's own preset agree on), JPEG frames of 155 645 to 556 018
+bytes, each with a valid SOI (`ff d8`) and EOI (`ff d9`) marker. A sample
+frame decodes (Pillow, the only decoder in reach — no cv2, and libturbojpeg
+is not installed) to a (960, 1280, 3) RGB array with mean channel values
+[46.5, 59.9, 70.5] and 55% of pixels blue-dominant (B - R > 25) in the scene
+that was on the bench. Sustained rate 13.6 fps on its own thread.
+
+**Observed — the two streams coexist.** With the depth node streaming at its
+60 fps on one thread and the colour node at 15 fps on another, both hold:
+depth 60.0 fps, colour 13.5 fps (depth alone measured 52.0 fps in the same
+session; an earlier 12.9 fps colour reading was an artifact of a serial
+polling loop, not of the link). The SuperSpeed connection carries both at
+these rates with room to spare at the default 15 fps colour rate.
+
+**Derived — the app reads MJPG and hands the JPEG over untouched.** Since the
+hardware only streams JPEG, the engine (`hw_cpp`'s `PikaColorSensor`, exposed
+as `engine.PikaColorSensor`) validates the markers and copies the frame
+through as bytes; decoding is the consumer's business. The app no longer keeps
+the node streaming: a continuous colour capture was measured to make the
+*projected* laser lines flicker (next section), so the GUI grabs **exactly one
+frame when a debug-log session starts** — open the RG node, capture one JPEG,
+close it — and keeps that frame for the session's `log_result`/`log_failure`
+entries, which write it verbatim beside the recording as `color.jpg`. The node
+is dormant the rest of the session. A unit whose RG node is held elsewhere — or
+has none — simply gets no `color.jpg`: absence is "no colour", never a fault,
+and never blocks the infrared path.
+
+**Unknown.** What the `auto_exposure` and `gain` controls do to the frame in
+practice was not measured; the defaults were left alone. Whether the RG node's
+metadata pair (`/dev/video3`) carries anything useful was not examined.
+
+### The colour node's continuous stream makes the projected laser flicker; one frame per session is the candidate fix (2026-12-09)
+
+**Observed — the flicker is real and the colour node is its trigger.** The
+bench unit's projected blue laser lines flickered at roughly 10 Hz, visible to
+the naked eye. A/B on the bench unit: with the colour node off
+(`ALL3DSCAN_PIKA_COLOR_FPS=0`) the flicker is **gone**; with it on at 5 fps —
+and at the 15 fps default — the flicker is **present**, and the RG preview
+flickers along with it. The rate is irrelevant (5 and 15 both flicker), the
+resolution is irrelevant (1280x960 is the only mode), and the MJPG encoder, USB
+bandwidth and auto-exposure were each eliminated as the cause. What is left is
+that **the sensor being active at all** is the trigger: the RG node's
+always-running MJPG encoder — or the sensor's power draw — is load that reaches
+the laser driver.
+
+**Inferred — two mechanisms, not yet distinguished.** Either the firmware gates
+the laser against the colour sensor's activity, or the colour sensor's power
+draw trips a protection cycle that dips the laser. Neither is confirmed; both
+predict the same A/B result.
+
+**Derived — the one-frame design removes the continuous load.** The earlier
+design kept the RG node streaming for the whole session (the encoder running
+continuously). The current design opens the node, grabs one frame when a log
+session starts, and closes it: the encoder runs for a couple of hundred
+milliseconds per session, not continuously. **Confirmed on the bench (2026-12-09): with this design the user saw no
+flicker** — though in that run the grab's frame arrived corrupt (next section),
+so the node was only open a few hundred milliseconds. The sharpest remaining
+discriminator — whether merely *opening* the node without STREAMON still
+flickers — has not been measured.
+
+
+### Some of the colour node's frames arrive corrupt while depth streams; a one-frame grab must retry (2026-12-09)
+
+**Observed — corrupt frames while depth streams.** With the depth node
+streaming, some MJPG frames from the RG node arrive corrupt: the engine's
+SOI/EOI check rejects them and `capture()` returns `None` with "the colour node
+sent N bytes that are not a JPEG". Measured on the bench unit with depth active:
+1 of 6 consecutive captures was corrupt (158488 bytes, not a JPEG); the other 5
+were clean JPEGs of 170–375 KB. With depth *not* streaming the same grab returns
+a clean frame every time (188 KB). The corruption is sporadic, not sustained —
+a retry lands a clean frame.
+
+**Derived — a single capture misses the frame often enough to matter.** The
+debug log's one-frame colour grab calls `capture()` once. If that one frame is
+corrupt — roughly a 1-in-6 chance while depth streams — it logs nothing. That
+is why session `live-2026-12-09-191705` (7 recordings, `--sample-frames 0.5`)
+has no `color.jpg`: its single grab landed on a corrupt frame.
+
+**Fixed — retry until clean (verified).** `_grab_one_color_frame` now retries
+`capture()` up to 5 times and keeps the first clean frame. Corrupt frames come
+back in a fraction of a second and clean frames are the majority, so it lands
+on the first or second attempt. Bench-verified with depth streaming: 3 of 3
+simulated sessions got clean JPEGs (one needed 3 tries). Pinned by
+`test_the_grab_retries_past_a_corrupt_colour_frame`.
+
+**Note for the flicker.** Retrying keeps the RG node open a little longer than
+a single failed grab did (up to ~1.5 s on a corrupt burst), still far short of
+the continuous stream that caused the flicker. The no-flicker confirmation
+above was made with the grab returning a corrupt frame — the node open only a
+few hundred milliseconds — so a quick re-check that the slightly longer open
+still does not flicker is worth making.
 
 
 ## The vendor's tracking is geometry, on the host; markers are not tracked here (2026-10-31)

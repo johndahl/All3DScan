@@ -23,55 +23,51 @@ built yet.
 | 8 App workflow | not started (the window previews one recorded capture; that is all) |
 | 9 Fusion, meshing, saving, export | not started |
 | 10 Qualification, then `2bc5:0c0b` into `DRIVABLE` | not started |
+| 12 Two-camera stereo rig | **done** (section below) — store calibration + `pika_stereo.rs` primitive, golden-pinned; drive-down items 6, 7, 9, 10 remain open |
+| 13 Line stereo (second depth channel) | **in progress** — section below; the current single-camera fan mode is kept untouched |
 | 11 GPU compute for the Pika pipeline (Vulkan-first) | 11a, 11b done; 11c closed as a measured null (real Pika `Fusion::add` is 1.2–3.1 ms, downsample 0.13 ms — the 320 ms figure was a mock artifact, see `progress.md` 2026-12-04); tracer CPU work landed (arena + f32, 51→33 ms/frame); 11d (ridge on GPU) re-scoped by step 8: the ridge stage is now the 80 ms scale-space ladder, not the 24 ms single-sigma detector (`progress.md` 2026-12-05) |
 
-## Key finding (settled, keep for context)
+## Key finding: two IR imagers (settled - the operator is right)
 
-The Pika is **structured light**: at least one projector pattern and
-at least one IR imager behind three front windows. "Two IR cameras"
-is the operator's physical observation (2026-12-04) and the param
-store's shape; our own measurements no longer separate two-imager from
-one-imager-with-two-exposure-phases (see below).
+The Pika is **structured light**: one DOE projector fan, **two IR imagers**
+behind the three front windows, and one RGB camera. The two IR cameras are a
+**real stereo pair** with a ~67.8 mm baseline - the param store's IR_L/IR_R
+extrinsics, and property 4026's `baseline_mm -67.9075` is that same IR-IR
+baseline (its sign is a convention, not a second projector baseline).
 
-- **Two IR imagers: operator's physical observation, still possible,
-  but no longer our evidence.** The November lens-occlusion run and its
-  repeat today (steady cover, 16/16 black slot) each darken one slot
-  while the other stays lit - but that is equally consistent with ONE
-  imager whose exposures alternate between two projector-pattern
-  phases. Which of the three front windows is imager and which are
-  projector outputs is unmeasured.
-- **Raw frames (measured 2026-12-04, `captures/bench08/`): the stream
-  alternates two projector line-sets, not two camera views.** Sets A
-  and B (7 lines each) sit 426 px apart at 150 mm, 287 px at 200 mm,
-  29 px at 400 mm - they **converge near 425 mm**, the opposite of
-  camera disparity (which grows toward the unit). Steady cover of the
-  left window makes set B absent from every frame. The two sets are
-  read out slot-tagged (3340/3084) with the phase-lock tight at short
-  range and a period-4 beat at 400 mm. The param store's IR_L/IR_R
-  intrinsics and 67.78 mm extrinsic are not explained by any measured
-  number yet.
-- The "two projector fans with a half-pitch phase offset" reported by
-  BENCH-03's analysis was the A/B pattern pair: 425 mod 87.5 = 76, the
-  phase offset the fan classifier found. It is the second projector
-  set, not a second fan and not parallax.
-- What survives of the old claim: depth in laser mode is **active**
-  (fan-plane triangulation, property 4026's `baseline_mm -67.9075`,
-  `disp_offset 250`), the modes are Laser Lines Scan / Speckle Scan /
-  Factory Calibration, and the DUAL_CAMERA_PARAMS properties (4045-4047)
-  are refused on the live unit. "IR_R is the projector model" stays
-  withdrawn - IR_R is the vendor's second IR model, but whether it is a
-  second physical imager is, again, unmeasured; the projector's fan
-  model is what our line calibration fits.
-- **Withdrawn 2026-12-04 (same evening)**: the "resolved on disk"
-  stereo reading above. The slot-to-slot offsets it used (426.5 px in
-  cell A, 80.5 px in the ball scene, 287 px at 200 mm) are **pattern
-  separations**, not disparity - see the two-bullets above. The
-  implied stereo depths (238/1261/354 mm) are void, and the ball-arc
-  "+385 px pairing" is suspect until re-measured phase-aware. What
-  stands: the fan-phase filter selects a pattern phase, which is why
-  m4-era single-phase fits stayed coherent and validated. The
-  remaining real disagreement is **fan-fit depth vs tape (~7 mm)**;
-  fan fit is the only working depth scale, provisional.
+Measured, not inferred (`progress.md` 2026-11-27 lens-occlusion and finger
+parallax; 2026-12-04 raw-frame re-test):
+
+- **Lens occlusion.** Covering the left IR window drove metadata slot 3340 dark
+  (4 lit / 11 dark) while slot 3084 stayed lit (12 lit / 3 dark). Two separate
+  imagers: the darkening is spatial and independent of the exposure field, so it
+  is not two exposures of one sensor.
+- **Finger parallax.** A finger moved in front of one camera changed only that
+  buffer, never both - two spatially-separated viewpoints, i.e. a baseline.
+- **The baseline triangulates.** `captures/bench08/stereo-200` through the
+  IR-IR rig replays to **200.05 mm at 99% coverage** (typed 200 mm); the
+  reversed camera order collapses to 503 mm. The pair is real, and its identity
+  is settled by content, not by the noisy slot tag.
+
+**The line-set separations are stereo disparity, not projector phases.** The
+two buffers' line sets sit ~426 px apart at 150 mm, ~287 px at 200 mm, ~29 px
+at 400 mm. That shrink-with-distance was once read as proof against a baseline,
+but the argument assumes a *parallel* rig. This rig is **toe-in**: its optical
+axes cross near ~425 mm, so disparity runs as `B*fx*|1/Z - 1/Z_cross|` - zero at
+the crossing and growing to either side - which is the measured shape. The
+decisive point is empirical regardless: a "two phases of one sensor" stream does
+not triangulate to the typed distance through a two-camera rig, and stereo-200
+does.
+
+**Withdrawn, corrected here.** The 2026-12-04 claims that "our measurements no
+longer separate two-imager from one-imager-with-two-exposure-phases," that "the
+stream alternates two projector line-sets, not two camera views," and that "IR_R
+is the projector model / one IR camera" were wrong. IR_R is the second physical
+imager. What genuinely stands: depth in laser mode is **active** fan-plane
+triangulation; the modes are Laser Lines Scan / Speckle Scan / Factory
+Calibration; DUAL_CAMERA_PARAMS (4045-4047) is refused on this firmware; and the
+fan-fit-vs-tape disagreement (~7 mm) is the provisional error bar on the only
+working depth scale.
 
 ## Superseded: the speckle self-calibration approach
 
@@ -447,6 +443,13 @@ onward. With increment G (step 4) closed, the gate on advertising scanning is
 milestone 5's qualification — a rank mis-assignment is a wrong 3-D point, not a
 cosmetic miss, and step 4 removed the silent path to one.
 
+Off-plan, done 2026-12-09: the Pika's colour camera joined the app — a pane
+beside the infrared feeds and a `color.jpg` beside every debug-log recording
+(evidence and measurements in `progress.md` same date; the protocol finding in
+`docs/protocol/RE_NOTES.md`). One follow-up came out of it and is not built:
+a tool that opens a recording's `color.jpg` beside its frames, and the DE→RGB
+extrinsics that would one day overlay colour on depth are unused.
+
 ## Milestone 12 - two-camera stereo: driving down the 2026-12-04 consequences
 
 Closed the same night (full ledger in `progress.md`; do not re-litigate
@@ -643,6 +646,125 @@ the bit inverts between captures and varies in tightness at the same
 distance); the content key is the exposure BIT (field 4), which routes
 every frame perfectly at 150/200/350/400 mm. "Which camera" is argued
 from the bit, never from the tag, at any range.
+
+## Milestone 13 — line stereo: a second depth channel, built beside the current mode
+
+Opened 2026-12-07 on the operator's instruction: *keep the current mode and
+build and evaluate stereo-with-lines too*. This is the correspondence half
+that Milestone 12 item 7 asked for and that RE_NOTES 2026-10-30 named as
+the only depth path for line-only illumination ("sub-pixel line-centre
+detection in both images, matching line segments along epipolar lines,
+triangulating those, and accumulating across a sweep").
+
+**What exists already** (do not rebuild): `pika_stereo.rs` carries the
+validated rig — store intrinsics + extrinsics, `project_point`,
+`triangulate` with the ray-gap as its own validity signal, golden-pinned
+to the 2026-12-05 store dump. `pika_tracer.rs` carries the sub-pixel ridge
+tracer. What is missing is the middle: **correspondence** — which ridge
+sample in IR_R is the same physical line point as this one in IR_L — and
+the bookkeeping that turns matched pairs into a point cloud with honest
+rejection counts.
+
+**Ground rules:**
+
+- The current mode (`pika_summary` → `pika_reconstruct`, single-camera
+  fan triangulation) is **not modified**. The new subsystem is additive:
+  a new module, new tests, no change to any existing code path's
+  behaviour. Existing gates keep passing unchanged.
+- Camera identity is argued from content, never from the slot tag
+  (Milestone 12 item 3's correction, 2026-12-07). The pair selector below
+  uses the rig's own zero-disparity plane to tell a same-camera pair from
+  a two-camera pair, and the column prediction to name cameras.
+- Tolerances below are fixed **before** any capture is scored. The m4
+  captures already exist, so this is not a post-hoc fit; the ball captures
+  get their gate before the run too.
+
+### M13.1 — the matcher (engine module + synthetic coverage)
+
+`engine_rust/src/pika_line_stereo.rs`: trace curves in both frames, build
+each left sample's epipolar line in the right image from the rig, find
+right ridge samples on it within tolerance, keep continuity along the
+track, triangulate, reject on ray-gap and depth band. Per-track stats and
+a coverage number come out with it.
+
+Synthetic tests: a scene built by projecting known 3D lines through the
+real rig into both frames, ridges drawn at the projected pixels.
+
+- **Gate 13.1a**: flat scenes at 150/200/250/400 mm — per-line median
+  depth error **< 1.5 mm**, sample coverage **≥ 85%** on every line.
+- **Gate 13.1b**: occlusion — a line half-missing in IR_R matches on its
+  visible half, unmatched counts are honest, no panic.
+- **Gate 13.1c**: rig sanity — a deliberately wrong rig collapses the
+  match (gap rejects or coverage < 50%); a same-frame pair (L used as
+  both cameras) lands on the zero-disparity plane (> 420 mm), which is
+  the selector's tell.
+
+### M13.2 — replay on the m4 flat walls (tape ground truth)
+
+Integration test over `captures/m4/flat-{150,250,300}mm`: lit buffers
+grouped by exposure bit, every lit-frame pair traced once and matched,
+pair selected by the zero-disparity tell, depth scored against the tape
+reading **as read** in the capture.
+
+- **Gate 13.2a**: selected pair's per-line median depth within
+  **± 10 mm** of tape at every placement (the fan-fit-vs-tape ambiguity
+  is ~7 mm and z0 ~2–3 mm, so 10 mm is the honest band, not a fudge).
+- **Gate 13.2b**: coverage **≥ 25%** of left samples on the selected
+  pair, and no same-camera pair passes the selector.
+- **Gate 13.2c**: the two-channel seed — where a line exists in the
+  single-camera reconstruction too, stereo and fan depths agree within
+  **5 mm** (Milestone 12 item 7's agreement check, first instance).
+
+### M13.3 — curved targets (step5-ball, bench07 ball-lit)
+
+No tape on a ball, so the gate is internal consistency, fixed before the
+run: the stereo cloud and the single-camera cloud of the same capture
+agree within **5 mm** wherever both produce points, depths stay in
+(100, 420) mm, and nothing panics on dropout.
+
+### M13.4 — evaluation report
+
+A metrics table (captures × coverage × depth error × rejections × time)
+written to `artifacts/line_stereo_eval.json` by the bench test, summarised
+in `progress.md`. Known limits stated out loud: phase alignment between
+the two cameras' lit frames at long range (the period-4 beat), tag
+unreliability, and the ~7 mm fan-vs-tape ambiguity this milestone does
+**not** claim to resolve.
+
+**Definition of done for the whole milestone**: every gate above green in
+`cargo test`, the current mode's tests untouched and still passing, and
+the report written. Anything short of that stays open and is named as
+such — the blue-laser payoff (RE_NOTES 2026-10-30) is explicitly **not**
+part of this milestone: it needs the matcher proven on IR captures first.
+
+Dependencies: M13.1 before M13.2 (matcher before replay); M13.2 before
+M13.3 (flat walls before curved); M13.4 last. Nothing here gates on
+hardware — every input is a collected capture or synthetic.
+
+**2026-12-08 — the track-level regularizer (post-audit addition to M13.1).**
+The 2026-12-08 audit found the rig maths, the epipolar polyline and both
+dynamic programs correct: the ±30 mm errors and the job-to-job flips are
+fundamental to the parallel DOE fan, which leaves per-pair correspondence
+ambiguous (a neighbouring ridge sits at near-zero epipolar distance; the
+ray-gap cannot separate them either), so ranking track pairings by the
+ambiguous epipolar cost picks wrong ones — worst when extra/flickering
+tracks shift the ranks. The fix is the one cue a per-pair cost cannot
+see: `assign_tracks_continuous` chooses, among monotone one-to-one
+left→right pairings, the one whose per-pair median depths are smoothest
+along the column order, with the epipolar cost as a small tie-break and a
+skip penalty that dominates roughness. A left track whose pairs are all
+unusable is skipped by the DP (left unmatched, never guessed at); the
+epipolar-only assignment remains the fallback when smoothness is off or no
+pair anywhere supplies a depth. The result carries `track_assignment`
+("continuous"/"epipolar"/"none") so the logs can say which path ran. On
+the burst (`captures/live-stereo-verify`, slot-split): coverage 0.652 →
+0.813, per-track spread 78.6 → 40.9 mm, the 216/217 mm outliers gone;
+`stereo-200` unchanged at 200.1 mm through the continuous path. The M13.1
+synthetic gates all pass with the regularizer on by default (13 module
+tests, 219 lib). What stays open is unchanged: the burst's absolute scale
+still has no tape (the fan path refuses that capture — its device settings
+differ from the bench10 calibration), so M13.2's tape gate is still the
+next hardware step. Ledger: progress.md, thirtieth section.
 
 ## Milestone 11 — GPU compute for the Pika pipeline (Vulkan-first)
 
