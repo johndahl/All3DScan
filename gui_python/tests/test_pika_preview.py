@@ -417,5 +417,332 @@ class DarkTargetLiveTests(CaptureFixture):
         np.testing.assert_allclose(xyz[:, 2], 250.0, atol=1.0)
 
 
+class LiveStereoPreviewTests(unittest.TestCase):
+    """The live line-stereo path: in-memory (slot0, slot1) period pairs.
+
+    `preview_for_stereo_periods` is the live counterpart of
+    `preview_for_stereo_directory`. What the matcher says on a real rig
+    scene is pinned by the Rust suite and the bench captures; these pin
+    the path around it - the averaging, the both-orderings rule, the
+    weak-stereo line, the gauge and the refusals - with the matcher itself
+    mocked, so they run without a scanner and without pretending to know
+    what the matcher would say."""
+
+    def _result(self, coverage=0.9, depth=200.0):
+        return {"coverage": coverage, "median_depth_mm": depth,
+                "tracks_left": 7, "tracks_right": 7, "short_tracks": 0,
+                "per_track": [],
+                "points": [{"x_mm": x, "y_mm": y, "z_mm": depth,
+                            "depth_mm": depth, "column": 5, "row": 6,
+                            "track_id": track, "gap_mm": 0.1}
+                           for x, y, track in ((-5.0, -5.0, 0), (5.0, -5.0, 0),
+                                               (-5.0, 5.0, 1), (5.0, 5.0, 1))]}
+
+    def _periods(self, n=2):
+        return [(np.full((24, 32), 10 * i, np.uint8),
+                 np.full((24, 32), 100 + 10 * i, np.uint8))
+                for i in range(n)]
+
+    def test_the_periods_average_into_one_view_per_camera(self):
+        calls = []
+
+        def fake(left, right, min_signal=60.0):
+            calls.append((float(left.mean()), float(right.mean()), min_signal))
+            return self._result(
+                coverage=0.9 if left.mean() < right.mean() else 0.1)
+
+        periods = [(np.full((24, 32), 10, np.uint8),
+                    np.full((24, 32), 100, np.uint8)),
+                   (np.full((24, 32), 20, np.uint8),
+                    np.full((24, 32), 110, np.uint8))]
+        with mock.patch("all3dscan_engine.pika_line_stereo", fake):
+            out = pp.preview_for_stereo_periods(periods, min_signal=55.0)
+        # (10+20)/2 and (100+110)/2: each side averaged into one view, and
+        # both orderings run - content decides which one is kept.
+        self.assertEqual(calls[0], (15.0, 105.0, 55.0))
+        self.assertEqual(calls[1], (105.0, 15.0, 55.0))
+        self.assertEqual(out["status"], "preview")
+        self.assertEqual(out["problems"], [])
+        self.assertAlmostEqual(out["result"]["coverage"], 0.9)
+        self.assertEqual(len(out["cloud"][0]), 4)
+
+    def test_the_higher_coverage_ordering_is_kept(self):
+        # Here the reversed ordering matches better; the slot says nothing.
+        def fake(left, right, min_signal=60.0):
+            return self._result(coverage=0.2 if left.mean() < right.mean()
+                                else 0.8)
+
+        with mock.patch("all3dscan_engine.pika_line_stereo", fake):
+            out = pp.preview_for_stereo_periods(self._periods())
+        self.assertAlmostEqual(out["result"]["coverage"], 0.8)
+
+    def test_the_points_carry_a_line_identity_for_the_viewport(self):
+        with mock.patch("all3dscan_engine.pika_line_stereo",
+                        lambda left, right, min_signal=60.0: self._result()):
+            out = pp.preview_for_stereo_periods(self._periods())
+        identities = {p["identity"] for p in out["result"]["points"]}
+        self.assertEqual(identities, {"line-0", "line-1"})
+
+    def test_weak_stereo_says_so(self):
+        with mock.patch("all3dscan_engine.pika_line_stereo",
+                        lambda left, right, min_signal=60.0:
+                        self._result(coverage=0.1)):
+            out = pp.preview_for_stereo_periods(self._periods())
+        self.assertTrue(any("weak stereo" in p for p in out["problems"]))
+        self.assertIn("weak stereo", out["warning"])
+        self.assertEqual(out["status"], "preview")  # a cloud is still shown
+
+    def test_no_periods_is_a_refusal_not_a_cloud(self):
+        out = pp.preview_for_stereo_periods([])
+        self.assertEqual(out["status"], "no-preview")
+        self.assertIsNone(out["cloud"])
+        self.assertTrue(out["problems"])
+        self.assertIn("Nothing reconstructed", out["warning"])
+
+    def test_mismatched_shapes_are_refused(self):
+        with self.assertRaises(ValueError):
+            pp.preview_for_stereo_periods(
+                [(np.zeros((24, 32), np.uint8), np.zeros((32, 24), np.uint8))])
+
+    def test_the_gauge_rides_with_the_preview(self):
+        with mock.patch("all3dscan_engine.pika_line_stereo",
+                        lambda left, right, min_signal=60.0: self._result()):
+            out = pp.preview_for_stereo_periods(self._periods())
+        self.assertIsNotNone(out["gauge_distances"])
+        # No fan calibration frame, so no centre marker and no bands.
+        self.assertIsNone(out["gauge_centre_mm"])
+        self.assertIsNone(out["gauge_bands"])
+
+    def test_track_dedup_is_forwarded_to_the_matcher_when_set(self):
+        # The sentinel default (None) leaves the kwarg out so the engine's
+        # own default applies; setting it must reach the matcher on both
+        # orderings.
+        seen = []
+
+        def fake(left, right, min_signal=60.0, track_dedup_px=10.0):
+            seen.append(track_dedup_px)
+            return self._result(coverage=0.9)
+
+        with mock.patch("all3dscan_engine.pika_line_stereo", fake):
+            pp.preview_for_stereo_periods(self._periods(), track_dedup_px=15.0)
+        self.assertEqual(seen, [15.0, 15.0])
+
+    def test_auto_floor_lets_the_scene_pick_and_reports_it(self):
+        # min_signal None: pika_floor runs a ladder through the matcher and
+        # the winner's floor rides back in the result for the log. The views
+        # are structured (2% of pixels above the background), so the ladder
+        # is exactly (20, 25, 30, 35, 40) and coverage crowns floor 30.
+        floors = []
+
+        def fake(left, right, min_signal=60.0):
+            floors.append(min_signal)
+            return self._result(coverage={20.0: 0.5, 25.0: 0.6,
+                                          30.0: 0.85, 35.0: 0.5,
+                                          40.0: 0.3}[min_signal])
+
+        a = np.full((24, 32), 16, np.uint8)
+        a.ravel()[::50] = 27
+        b = np.full((24, 32), 16, np.uint8)
+        b.ravel()[::50] = 27
+        with mock.patch("all3dscan_engine.pika_line_stereo", fake):
+            out = pp.preview_for_stereo_periods([(a, b)], min_signal=None)
+        self.assertEqual(len(floors), 10)  # both orderings at each floor
+        self.assertEqual(sorted(set(floors)),
+                         [20.0, 25.0, 30.0, 35.0, 40.0])
+        self.assertEqual(out["result"]["stereo_floor"], 30.0)
+        self.assertAlmostEqual(out["result"]["coverage"], 0.85)
+
+    def test_auto_on_a_flat_scene_runs_one_candidate(self):
+        # No structure above noise (the m4 flat-field shape): one matcher
+        # run per ordering, not six, and the seed is p99 + margin.
+        floors = []
+
+        def fake(left, right, min_signal=60.0):
+            floors.append(min_signal)
+            return self._result(coverage=0.9)
+
+        flat = [(np.full((24, 32), 25, np.uint8),
+                 np.full((24, 32), 25, np.uint8))]
+        with mock.patch("all3dscan_engine.pika_line_stereo", fake):
+            out = pp.preview_for_stereo_periods(flat, min_signal=None)
+        self.assertEqual(len(floors), 2)
+        self.assertEqual(set(floors), {28.0})
+        self.assertEqual(out["result"]["stereo_floor"], 28.0)
+
+    def test_a_manual_floor_is_recorded_in_the_result(self):
+        # The log says which floor each job ran with, Auto or pinned.
+        with mock.patch("all3dscan_engine.pika_line_stereo",
+                        lambda left, right, min_signal=60.0: self._result()):
+            out = pp.preview_for_stereo_periods(self._periods(),
+                                                min_signal=55.0)
+        self.assertEqual(out["result"]["stereo_floor"], 55.0)
+
+
+class StereoTemporalGateTests(unittest.TestCase):
+    """The temporal gate on its own: a line whose depth jumped while its image
+    column held is withheld. Pure judgement - no engine, no Qt - so the rule
+    is pinned exactly as the 2026-12-09 flip log measured it (a straddling
+    fan line committing to the desk instead of the box from job to job)."""
+
+    @staticmethod
+    def _line(ident, column, depth, n=2):
+        # One physical line as the engine emits it: n sample points that all
+        # belong to the same identity, at the same column and depth.
+        return [{"identity": ident, "column": column, "depth_mm": depth,
+                 "track_id": 0, "x_mm": 0.0, "y_mm": 0.0}
+                for _ in range(n)]
+
+    def test_a_stable_scene_is_never_touched(self):
+        gate = pp.StereoTemporalGate()
+        for _ in range(8):
+            pts = (self._line("line-0", 100, 200.0)
+                   + self._line("line-1", 200, 200.0))
+            kept, dropped = gate.filter(pts)
+            self.assertEqual(dropped, [])
+            self.assertEqual(len(kept), 4)
+
+    def test_a_dip_after_seeding_is_withheld(self):
+        gate = pp.StereoTemporalGate(max_jump_mm=10.0, window=5)
+        for _ in range(5):  # seed the reference at 200 mm
+            gate.filter(self._line("line-0", 100, 200.0))
+        # The flip: the column holds, the depth jumps 15 mm past the floor.
+        kept, dropped = gate.filter(self._line("line-0", 100, 185.0))
+        self.assertEqual(kept, [])
+        self.assertEqual(len(dropped), 1)
+        self.assertEqual(dropped[0]["identity"], "line-0")
+        self.assertAlmostEqual(dropped[0]["depth_mm"], 185.0)
+        self.assertAlmostEqual(dropped[0]["held_mm"], 200.0)
+
+    def test_the_first_window_observations_are_seedings_not_judged(self):
+        gate = pp.StereoTemporalGate(window=5)
+        # A jump inside the seeding transient passes through: there is no
+        # history to judge it against yet, which is the gate's known limit.
+        for _ in range(3):
+            kept, dropped = gate.filter(self._line("line-0", 100, 185.0))
+            self.assertEqual(dropped, [])
+            self.assertEqual(len(kept), 2)
+
+    def test_a_new_column_is_seeded_not_rejected(self):
+        gate = pp.StereoTemporalGate(window=2)
+        gate.filter(self._line("line-0", 100, 200.0))
+        gate.filter(self._line("line-0", 100, 200.0))  # window now full
+        # A line at a far column is a new physical line: seeded and kept,
+        # whatever its depth, rather than judged against the old line's.
+        kept, dropped = gate.filter(self._line("line-1", 900, 120.0))
+        self.assertEqual(dropped, [])
+        self.assertEqual(len(kept), 2)
+
+    def test_a_recovery_is_kept_not_latched(self):
+        gate = pp.StereoTemporalGate(max_jump_mm=10.0, window=5)
+        for _ in range(5):
+            gate.filter(self._line("line-0", 100, 200.0))
+        kept, dropped = gate.filter(self._line("line-0", 100, 185.0))
+        self.assertEqual(len(dropped), 1)  # the dip is withheld ...
+        # ... and the line returns to 200 and is kept again: the withheld
+        # reading never entered the window, so the reference is still 200.
+        kept, dropped = gate.filter(self._line("line-0", 100, 200.0))
+        self.assertEqual(dropped, [])
+        self.assertEqual(len(kept), 2)
+
+    def test_reset_forgets_the_history(self):
+        gate = pp.StereoTemporalGate(window=2)
+        gate.filter(self._line("line-0", 100, 200.0))
+        gate.filter(self._line("line-0", 100, 200.0))
+        gate.reset()
+        # After a reset the line is new again: its first reading seeds rather
+        # than being judged against the previous session's 200 mm.
+        kept, dropped = gate.filter(self._line("line-0", 100, 150.0))
+        self.assertEqual(dropped, [])
+
+    def test_a_point_without_an_identity_is_kept(self):
+        gate = pp.StereoTemporalGate()
+        pts = [{"column": 100, "depth_mm": 200.0}]  # no identity to group by
+        kept, dropped = gate.filter(pts)
+        self.assertEqual(dropped, [])
+        self.assertEqual(kept, pts)
+
+    def test_a_line_is_judged_on_its_mean_depth(self):
+        # The gate compares the line's mean depth, as the log's line summary
+        # does - one point of a two-point line dipping slightly is not a flip.
+        gate = pp.StereoTemporalGate(max_jump_mm=10.0, window=3)
+        for _ in range(3):
+            gate.filter(self._line("line-0", 100, 200.0, n=2))
+        kept, dropped = gate.filter([
+            {"identity": "line-0", "column": 100, "depth_mm": 185.0},
+            {"identity": "line-0", "column": 100, "depth_mm": 200.0}])
+        self.assertEqual(dropped, [])  # mean 192.5 is within 10 of 200
+        self.assertEqual(len(kept), 2)
+
+
+class StereoTemporalGateIntegrationTests(unittest.TestCase):
+    """The gate inside `preview_for_stereo_periods`: a flip the matcher makes
+    between jobs is withheld from the cloud, the median and the warning, with
+    the matcher itself mocked so the test says nothing about what the matcher
+    would really do on a rig."""
+
+    @staticmethod
+    def _line_points(track, column, depth):
+        # Four points per line in a square, so a kept line is a non-degenerate
+        # little patch for the plane fit, exactly as the stereo fixture does.
+        return [{"x_mm": dx, "y_mm": dy, "z_mm": depth, "depth_mm": depth,
+                 "column": column, "row": 6, "track_id": track, "gap_mm": 0.1}
+                for dx, dy in ((-5.0, -5.0), (5.0, -5.0), (-5.0, 5.0),
+                               (5.0, 5.0))]
+
+    def _result(self, depths):
+        pts = []
+        for track, (column, depth) in enumerate(depths):
+            pts.extend(self._line_points(track, column, depth))
+        return {"coverage": 0.9,
+                "median_depth_mm": float(np.median([p["depth_mm"] for p in pts])),
+                "tracks_left": 2, "tracks_right": 2, "short_tracks": 0,
+                "per_track": [], "points": pts}
+
+    def test_a_flip_is_withheld_from_the_cloud_median_and_warning(self):
+        gate = pp.StereoTemporalGate(max_jump_mm=10.0, window=3)
+        stable = [(100, 200.0), (200, 200.0)]
+        flipped = [(100, 200.0), (200, 185.0)]  # line-1 commits to the desk
+        holder = {"depths": stable}
+
+        def fake(left, right, min_signal=60.0):
+            # Both orderings get the same result, so coverage ties and the
+            # first ordering is kept; the gate sees these points once a job.
+            return self._result(holder["depths"])
+
+        periods = [(np.full((24, 32), 10, np.uint8),
+                    np.full((24, 32), 100, np.uint8))]
+        for _ in range(3):  # seed the gate at 200 mm
+            with mock.patch("all3dscan_engine.pika_line_stereo", fake):
+                out = pp.preview_for_stereo_periods(periods, temporal_gate=gate)
+        self.assertIsNone(out["result"].get("temporal_dropped"))
+        self.assertEqual(len(out["cloud"][0]), 8)
+
+        holder["depths"] = flipped
+        with mock.patch("all3dscan_engine.pika_line_stereo", fake):
+            out = pp.preview_for_stereo_periods(periods, temporal_gate=gate)
+        dropped = out["result"]["temporal_dropped"]
+        self.assertEqual([d["identity"] for d in dropped], ["line-1"])
+        # The cloud, the median and the warning all describe the gated set:
+        # line-0's four points at 200 mm survive, line-1's 185 mm ones do not.
+        self.assertEqual(len(out["cloud"][0]), 4)
+        self.assertAlmostEqual(out["result"]["median_depth_mm"], 200.0)
+        self.assertIn("temporal gate withheld 1 line(s)", out["warning"])
+
+    def test_without_a_gate_a_flip_reaches_the_cloud(self):
+        # The control: the same flip, ungated, is not withheld - so the test
+        # above is pinning the gate's doing, not the fixture's.
+        flipped = [(100, 200.0), (200, 185.0)]
+
+        def fake(left, right, min_signal=60.0):
+            return self._result(flipped)
+
+        periods = [(np.full((24, 32), 10, np.uint8),
+                    np.full((24, 32), 100, np.uint8))]
+        with mock.patch("all3dscan_engine.pika_line_stereo", fake):
+            out = pp.preview_for_stereo_periods(periods)
+        self.assertIsNone(out["result"].get("temporal_dropped"))
+        self.assertEqual(len(out["cloud"][0]), 8)
+
+
 if __name__ == "__main__":
     unittest.main()

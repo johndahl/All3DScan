@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -431,4 +432,517 @@ def preview_for_periods(periods, calibration_path, *, illumination=None,
     preview["gauge_distances"] = sample[0] if sample else None
     preview["gauge_centre_mm"] = sample[1] if sample else None
     preview["gauge_bands"] = gauge_bands(calibration)
+    return preview
+
+
+def _stereo_views(recording):
+    """Average a recording's frames into one view per IR camera.
+
+    The two IR cameras share the one "De" stream, interleaved frame by
+    frame and tagged in the metadata (3084 / 3340). Each buffer joins the
+    camera its modal camera tag names, and every frame of that camera is
+    averaged into one noise-reduced view. The tag *names* the group; it
+    does not decide which camera is left and which is right - that is
+    settled by content in `preview_for_stereo_directory`, because the tag
+    tracks the actual camera only imperfectly at bench distances.
+
+    Returns `(views, counts)`: `views` maps each camera tag to its
+    averaged u8 frame, `counts` how many frames went into each.
+    """
+    negotiated = recording["negotiated"]
+    width = negotiated.get("width")
+    height = negotiated.get("height")
+    if not width or not height:
+        raise ValueError("the recording does not say what size its frames are")
+    if recording["compressed"]:
+        raise ValueError(
+            "%s is a compressed format: stereo averaging needs whole "
+            "uncompressed frames" % recording["fourcc"])
+    sums, counts = {}, {}
+    for entry in recording["entries"]:
+        tag = pika_replay.camera_tag_of(entry)
+        if tag is None:
+            continue
+        frame = np.frombuffer(
+            pika_replay.buffer_of(recording, entry),
+            dtype=np.uint8).reshape(height, width)
+        if tag not in sums:
+            sums[tag] = np.zeros((height, width), dtype=np.float64)
+            counts[tag] = 0
+        sums[tag] += frame
+        counts[tag] += 1
+    views = {tag: (total / counts[tag]).astype(np.uint8)
+             for tag, total in sums.items() if counts[tag]}
+    return views, counts
+
+
+def preview_for_stereo_directory(directory, *, min_signal=60.0,
+                                 min_coverage=0.25, track_dedup_px=None):
+    """Build the preview data for a two-camera (line-stereo) recording.
+
+    Stereo is a separate route from the fan preview above: the fan
+    triangulates one camera's traced lines against a calibration curve,
+    while stereo matches each camera's lines against the other's across
+    the rig's ~68 mm baseline. Both trace the same DOE lines; they differ
+    in how a line's depth is found.
+
+    The frames are grouped into one view per camera by metadata tag
+    (`_stereo_views`), then matched by `all3dscan_engine.pika_line_stereo`
+    - the whole stereo phase (trace both, match across the epipolar
+    geometry, triangulate) runs in one engine call, the pipeline is
+    straight (CLAUDE.md, 2026-12-03).
+
+    Which view is "left" and which is "right" is decided by content, not
+    by the tag: both orderings are run and the one whose lines actually
+    land on the other camera's epipolar curves (the higher coverage) is
+    kept. A recording that is not a stereo pair - two views of one camera,
+    like the m4 flat-field runs - comes back saying so through its low
+    coverage rather than being papered over. `min_coverage` is the
+    pre-registered 25% gate of M13.2, reused here as the "weak stereo"
+    line so the app and the bench plan agree on what counts.
+    """
+    import all3dscan_engine as engine
+
+    directory = Path(directory)
+    problems: list[str] = []
+    result = None
+    cloud = None
+    counts: dict = {}
+    try:
+        recording = pika_replay.load_recording(str(directory))
+        views, counts = _stereo_views(recording)
+    except (OSError, ValueError, pika_replay.RecordingError) as exc:
+        problems.append("%s: %s" % (directory.name, exc))
+        views = {}
+
+    if len(views) != 2:
+        problems.append(
+            "expected two IR camera views, found %d - this does not look "
+            "like a two-camera stereo recording" % len(views))
+    else:
+        (tag_a, view_a), (tag_b, view_b) = sorted(views.items())
+        best = None
+        # `track_dedup_px` is forwarded only when the caller set it, so the
+        # engine's own default (10 px) is what an untouched knob uses.
+        stereo_kwargs = {}
+        if track_dedup_px is not None:
+            stereo_kwargs["track_dedup_px"] = track_dedup_px
+        if min_signal is None:
+            # Auto floor: the recording's own scene picks it (pika_floor,
+            # measured 2026-12-09). The ladder runs both orderings at every
+            # candidate, so its winner is already the result; `first` says
+            # which view the ladder kept as left, for the weak-stereo note.
+            import pika_floor
+            min_signal, res, first = pika_floor.choose_floor(
+                lambda left, right, floor: engine.pika_line_stereo(
+                    left, right, min_signal=floor, **stereo_kwargs),
+                view_a, view_b, problems)
+            if res is not None:
+                best = (res, tag_a if first else tag_b,
+                        tag_b if first else tag_a)
+        else:
+            stereo_kwargs["min_signal"] = min_signal
+            for left_tag, left, right_tag, right in (
+                    (tag_a, view_a, tag_b, view_b),
+                    (tag_b, view_b, tag_a, view_a)):
+                try:
+                    res = engine.pika_line_stereo(left, right, **stereo_kwargs)
+                except (OSError, ValueError) as exc:
+                    problems.append("line stereo with camera %d as left failed: %s"
+                                    % (left_tag, exc))
+                    continue
+                # Content decides the ordering: the pairing whose lines land
+                # on the other camera's epipolar curves matches more of them.
+                if best is None or res["coverage"] > best[0]["coverage"]:
+                    best = (res, left_tag, right_tag)
+        if best is not None:
+            result, left_tag, _right_tag = best
+            result["stereo_floor"] = float(min_signal)
+            if result["coverage"] < min_coverage:
+                problems.append(
+                    "weak stereo: only %.0f%% of lines matched (camera %d used "
+                    "as left) - the two views may be one camera"
+                    % (100 * result["coverage"], left_tag))
+            # A per-line identity so the viewport colours each traced line
+            # apart, exactly as the fan preview does.
+            points = []
+            for point in result["points"]:
+                point = dict(point)
+                point["identity"] = "line-%d" % point.get("track_id", 0)
+                points.append(point)
+            result["points"] = points
+            cloud = cloud_from_points(points)
+
+    n_points = len(cloud[0]) if cloud is not None else 0
+    if cloud is not None and n_points > 0:
+        median = result.get("median_depth_mm")
+        depth_note = ("median depth %.0f mm, " % median) if median is not None else ""
+        warning = ("Line-stereo preview: %s%.0f%% of traced lines matched across "
+                   "the rig baseline." % (depth_note, 100 * result["coverage"]))
+    else:
+        warning = "Nothing reconstructed."
+    if problems:
+        warning += " " + "; ".join(problems)
+
+    depth_str = ("%.0f mm" % result["median_depth_mm"]
+                 if result and result.get("median_depth_mm") is not None else "\u2014")
+    frame_note = (" + ".join(str(counts[t]) for t in sorted(counts))
+                  if counts else "\u2014")
+    properties = {
+        "Model name": directory.name,
+        "Scanner": "Pika recording (line stereo)",
+        "Rendering state": "Raw",
+        "Rendering frames": frame_note,
+        "Points": (f"{n_points:,} reconstructed" if n_points
+                   else "0 reconstructed (%d depth-only)"
+                   % len((result or {}).get("points") or [])),
+        "Scan settings": ("embedded stereo rig \u00b7 coverage %.0f%% \u00b7 median "
+                          "depth %s" % (100 * result["coverage"], depth_str)
+                          if result else "\u2014"),
+    }
+    preview = {
+        "status": "preview" if n_points > 0 else "no-preview",
+        "directory": str(directory),
+        "calibration_path": None,
+        "summary": None,
+        "calibration": None,
+        "result": result,
+        "cloud": cloud,
+        "overlay": None,
+        "difference": None,
+        "overlay_info": None,
+        "problems": problems,
+        "warning": warning,
+        "properties": properties,
+    }
+    # The gauge rides with the preview, as in the live path. Stereo has no
+    # fan calibration, so the centre marker has no frame to read; the depth
+    # histogram still comes off the points.
+    sample = distance_sample(preview)
+    preview["gauge_distances"] = sample[0] if sample else None
+    preview["gauge_centre_mm"] = sample[1] if sample else None
+    preview["gauge_bands"] = None
+    return preview
+
+
+class StereoTemporalGate:
+    """Holds live line-stereo lines to their recent depths.
+
+    The matcher commits each traced fan line to one depth per job. On a scene
+    with a depth edge - a line that straddles the box's front wall and the
+    desk behind it - which surface it commits to can flip between jobs: the
+    line's image column stays put while its depth jumps tens of millimetres.
+    That is a matcher artefact, not scene motion; the rig and the scene are
+    static between jobs a fraction of a second apart.
+
+    The gate holds the matcher to that: a line whose column has not moved
+    (within `max_column_px`) should not have moved in depth either. Each
+    physical line is tracked by its image *column* - the engine's `track_id`
+    churns job to job, the fan's columns do not - and a short window of the
+    line's recent *accepted* depths is its reference. A reading that jumps
+    more than `max_jump_mm` from that median is withheld from the job: none of
+    its points reach the cloud, and it is reported so the log can show the
+    gate acting.
+
+    A line's first `window` observations are accepted unconditionally (there
+    is no history to judge against yet), which is also why a dip inside that
+    startup transient passes through. The reference is a median, so a stray
+    reading among the window's history cannot drag it.
+
+    This is a stopgap, measured against the 2026-12-09 flip log: on that
+    sequence it suppresses 93.5% of the desk-layer artefact while dropping
+    0.0% of the box-layer (correct) readings, and the defaults sit in the
+    middle of a wide plateau (eps_d 8-15 mm, eps_col 10-15 px, window 3-5 all
+    behaved identically). It suppresses the flip; it does not reconstruct
+    both surfaces of a straddling line - that is the edge-aware matcher's job.
+
+    State is per live session: the owner calls `reset()` when a session
+    starts. The live worker owns one gate and only touches it from its own
+    thread (the job slot and the reset slot), so there is no locking here.
+    """
+
+    def __init__(self, max_jump_mm: float = 10.0,
+                 max_column_px: float = 15.0, window: int = 5) -> None:
+        self.max_jump_mm = float(max_jump_mm)
+        self.max_column_px = float(max_column_px)
+        self.window = int(window)
+        self.reset()
+
+    def reset(self) -> None:
+        """Forgets every tracked line, so the next session starts fresh."""
+        # One entry per physical line: the last accepted column and the
+        # recent accepted depths. Lines are found by column proximity, not by
+        # a key, so a plain list is the whole state.
+        self._lines: list = []
+
+    @staticmethod
+    def _mean(values):
+        values = list(values)
+        if not values:
+            return None
+        return sum(values) / len(values)
+
+    def _judge(self, col: float, depth: float):
+        """Decide one line reading. Returns the reference depth it was held
+        at (a jump to be dropped), or None to keep it. Keeps the state current
+        for the accepted readings."""
+        best, best_d = None, self.max_column_px
+        for line in self._lines:
+            d = abs(line["col"] - col)
+            if d <= best_d:
+                best, best_d = line, d
+        if best is None:
+            # A column no tracked line is near: a new line, seeded and kept.
+            self._lines.append(
+                {"col": col, "depths": deque([depth], maxlen=self.window)})
+            return None
+        depths = best["depths"]
+        if len(depths) < self.window:
+            # Seeding: no reference yet, accept and build the history.
+            depths.append(depth)
+            best["col"] = col
+            return None
+        ref = float(np.median(depths))
+        if abs(depth - ref) > self.max_jump_mm:
+            return ref  # depth moved while the column held: withhold it
+        depths.append(depth)
+        best["col"] = col
+        return None
+
+    def filter(self, points: list):
+        """Split `points` into (kept, dropped) by the temporal rule.
+
+        Points are grouped into lines by their identity (the preview sets one
+        per engine track) and each line is judged as a whole: its mean column
+        is matched to a tracked line, its mean depth compared to that line's
+        reference. A dropped line contributes none of its points. `dropped`
+        describes each withheld line for the log. A point with no identity or
+        no column/depth cannot be placed on a line and is kept rather than
+        guessed at, by the module's defensive rule.
+        """
+        groups: dict = {}
+        for point in points:
+            groups.setdefault(point.get("identity"), []).append(point)
+        drop_idents = set()
+        dropped = []
+        for ident, pts in groups.items():
+            if ident is None:
+                continue  # no line identity: cannot judge, keep
+            col = self._mean(p.get("column") for p in pts
+                             if p.get("column") is not None)
+            depth = self._mean(p.get("depth_mm") for p in pts
+                               if p.get("depth_mm") is not None)
+            if col is None or depth is None:
+                continue  # cannot judge, keep
+            held = self._judge(col, depth)
+            if held is not None:
+                drop_idents.add(ident)
+                dropped.append({
+                    "identity": ident,
+                    "column": round(col, 1),
+                    "depth_mm": round(depth, 1),
+                    "held_mm": round(held, 1),
+                    "n": len(pts),
+                })
+        kept = [p for p in points if p.get("identity") not in drop_idents]
+        return kept, dropped
+
+
+def average_periods(periods):
+    """Average each side of every period into one noise-reduced u8 view.
+
+    The live stereo path's view builder, split out of
+    `preview_for_stereo_periods` (2026-12-09) so the worker can read the
+    scene's statistics off the very views the matcher will see: float64
+    sums, back to u8, as `_stereo_views` does for a recording. Returns
+    `(view_a, view_b, counts)`; `counts` is 0 - and the views None - when
+    there were no periods. Raises ValueError on a shape mismatch, as the
+    old inline loop did.
+    """
+    sums = None
+    counts = 0
+    for first, second in periods:
+        first = np.asarray(first, dtype=np.uint8)
+        second = np.asarray(second, dtype=np.uint8)
+        if first.shape != second.shape:
+            raise ValueError("a period has frames of %s and %s"
+                             % (first.shape, second.shape))
+        if sums is None:
+            sums = [np.zeros(first.shape, dtype=np.float64),
+                    np.zeros(first.shape, dtype=np.float64)]
+        elif first.shape != sums[0].shape:
+            raise ValueError("a period is %dx%d, not the %dx%d the others are"
+                             % (first.shape[1], first.shape[0],
+                                sums[0].shape[1], sums[0].shape[0]))
+        sums[0] += first
+        sums[1] += second
+        counts += 1
+    if counts == 0:
+        return None, None, 0
+    return ((sums[0] / counts).astype(np.uint8),
+            (sums[1] / counts).astype(np.uint8), counts)
+
+
+def preview_for_stereo_periods(periods, *, min_signal=60.0,
+                               min_coverage=0.25, temporal_gate=None,
+                               track_dedup_px=None):
+    """Reconstruct a live stream of two-camera periods into a stereo cloud.
+
+    The live counterpart of `preview_for_stereo_directory`. `periods` is an
+    iterable of (slot0, slot1) frame pairs - the two buffers of a Pika
+    period the window keeps in exposure-slot order (the `_pika_recon_pair`
+    rule: larger slot second), each side one IR camera's exposure. The slot
+    is the device's field-4 bit, the exact camera identifier; the noisy
+    field-1 tag never enters here. Every slot0 frame is averaged into one
+    camera's view and every slot1 frame into the other's, and the pair is
+    matched by `all3dscan_engine.pika_line_stereo` - the whole stereo phase
+    in one engine call, the pipeline is straight (CLAUDE.md, 2026-12-03).
+
+    Which view is "left" and which is "right" is decided by content, not by
+    slot: both orderings are run and the one whose lines actually land on
+    the other camera's epipolar curves (the higher coverage) is kept - the
+    same rule as `preview_for_stereo_directory`, so a mis-identified pair
+    cannot masquerade as a result. `min_coverage` is M13.2's pre-registered
+    25% gate, reused here as the "weak stereo" line.
+
+    `temporal_gate` is an optional `StereoTemporalGate` (stateful across the
+    session's jobs) applied to the matched lines before the cloud, median,
+    gauge and point count are read off them: a line whose depth jumped while
+    its column held is withheld, so the flip a straddling line makes between
+    jobs never reaches the screen. None (the default) gates nothing.
+
+    `min_signal` is the ridge-strength floor; None means Auto, and the
+    scene picks its own floor from a small ladder around its 99th
+    percentile (`pika_floor`, measured 2026-12-09 - a constant floor is
+    wrong on every scene measured). The floor the job actually ran with
+    rides back in `result["stereo_floor"]` for the log.
+
+    `track_dedup_px` is the trace-dedup distance handed to the matcher: two
+    left tracks closer than this are one fan line traced twice, and the
+    longer trace wins. None (the default) lets the engine use its own 10 px;
+    the app passes the panel knob's value.
+    """
+    import all3dscan_engine as engine  # compiled; imported on use like above
+
+    problems: list[str] = []
+    result = None
+    cloud = None
+    temporal_dropped: list = []
+
+    view_a, view_b, counts = average_periods(periods)
+
+    if counts == 0:
+        problems.append("no periods to average - the stream has not delivered "
+                        "a usable pair yet")
+    else:
+        best = None
+        # `track_dedup_px` is forwarded only when the caller set it, so the
+        # engine's own default (10 px) is what an untouched knob uses.
+        stereo_kwargs = {}
+        if track_dedup_px is not None:
+            stereo_kwargs["track_dedup_px"] = track_dedup_px
+        if min_signal is None:
+            # Auto floor: the ladder runs both orderings at every candidate,
+            # so its winner is already the result - no second pass.
+            import pika_floor
+            min_signal, best, _first = pika_floor.choose_floor(
+                lambda left, right, floor: engine.pika_line_stereo(
+                    left, right, min_signal=floor, **stereo_kwargs),
+                view_a, view_b, problems)
+            if best is None:
+                problems.append("the auto floor found no usable matcher run")
+        else:
+            stereo_kwargs["min_signal"] = min_signal
+            for left, right in ((view_a, view_b), (view_b, view_a)):
+                try:
+                    res = engine.pika_line_stereo(left, right, **stereo_kwargs)
+                except (OSError, ValueError) as exc:
+                    problems.append("line stereo failed with this ordering: %s"
+                                    % exc)
+                    continue
+                # Content decides the ordering: the pairing whose lines land
+                # on the other camera's epipolar curves matches more of them.
+                if best is None or res["coverage"] > best["coverage"]:
+                    best = res
+        if best is not None:
+            result = best
+            result["stereo_floor"] = float(min_signal)
+            if result["coverage"] < min_coverage:
+                problems.append(
+                    "weak stereo: only %.0f%% of lines matched - the two views "
+                    "may be one camera, or the scene may be outside the rig's "
+                    "working range" % (100 * result["coverage"]))
+            # A per-line identity so the viewport colours each traced line
+            # apart, exactly as the fan preview does.
+            points = []
+            for point in result["points"]:
+                point = dict(point)
+                point["identity"] = "line-%d" % point.get("track_id", 0)
+                points.append(point)
+            # Hold the lines to their recent depths before anything downstream
+            # reads them, so the cloud, the median, the gauge and the count all
+            # describe the gated set rather than the matcher's raw one.
+            if temporal_gate is not None and points:
+                points, temporal_dropped = temporal_gate.filter(points)
+                if temporal_dropped:
+                    result["temporal_dropped"] = temporal_dropped
+                    depths = [p["depth_mm"] for p in points
+                              if p.get("depth_mm") is not None]
+                    if depths:
+                        result["median_depth_mm"] = float(np.median(depths))
+            result["points"] = points
+            cloud = cloud_from_points(points)
+
+    n_points = len(cloud[0]) if cloud is not None else 0
+    if cloud is not None and n_points > 0:
+        median = result.get("median_depth_mm")
+        depth_note = ("median depth %.0f mm, " % median) if median is not None else ""
+        warning = ("Live line-stereo: %s%.0f%% of traced lines matched across "
+                   "the rig baseline." % (depth_note, 100 * result["coverage"]))
+    else:
+        warning = "Nothing reconstructed."
+    if problems:
+        warning += " " + "; ".join(problems)
+    if temporal_dropped:
+        warning += (" temporal gate withheld %d line(s) whose depth jumped "
+                    "while their column held" % len(temporal_dropped))
+
+    depth_str = ("%.0f mm" % result["median_depth_mm"]
+                 if result and result.get("median_depth_mm") is not None else "\u2014")
+    properties = {
+        "Model name": "Live line stereo",
+        "Scanner": "Pika live (line stereo)",
+        "Rendering state": "Raw",
+        "Rendering frames": ("%d periods averaged per camera" % counts
+                             if counts else "\u2014"),
+        "Points": (f"{n_points:,} reconstructed" if n_points
+                   else "0 reconstructed"),
+        "Scan settings": ("embedded stereo rig \u00b7 coverage %.0f%% \u00b7 median "
+                          "depth %s" % (100 * result["coverage"], depth_str)
+                          if result else "\u2014"),
+    }
+    preview = {
+        "status": "preview" if n_points > 0 else "no-preview",
+        "directory": None,
+        "calibration_path": None,
+        # The window counts periods off summary.observations; for stereo the
+        # honest number is the periods averaged into the two views.
+        "summary": {"observations": counts} if counts else None,
+        "calibration": None,
+        "result": result,
+        "cloud": cloud,
+        "overlay": None,
+        "difference": None,
+        "overlay_info": None,
+        "problems": problems,
+        "warning": warning,
+        "properties": properties,
+    }
+    # The gauge rides with the preview, as in the offline stereo route: the
+    # depth histogram off the points, no centre marker (there is no fan
+    # calibration frame to read the middle of the view against).
+    sample = distance_sample(preview)
+    preview["gauge_distances"] = sample[0] if sample else None
+    preview["gauge_centre_mm"] = sample[1] if sample else None
+    preview["gauge_bands"] = None
     return preview

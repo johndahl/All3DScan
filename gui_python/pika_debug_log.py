@@ -17,7 +17,13 @@ fact. This log keeps both halves of the evidence:
   `tools/pika_look.py` to look, `tools/pika_depth.py --calibration ...` to
   re-run the reconstruction, the GUI's File ▸ Open Pika capture once the
   folder sits under `captures/`. A clean reconstruction logs its line and
-  keeps no frames, unless DEBUGFRAMES_ENV is set.
+  keeps no frames, unless DEBUGFRAMES_ENV is set or the app runs with
+  `--sample-frames` (which also keeps clean results' frames, rate-limited).
+  A recording made while the Pika's colour camera was feeding also carries
+  `color.jpg` - the scene the scanner was looking at, from the "RG" node -
+  and the log line says so under `color`: the numbers on their own do not
+  say what the scanner saw, and a reader who has never held the unit needs
+  the scene as much as the trace.
 
 The manifest entries carry what the live stream knew: the device's camera
 tag (3084/3340) as a metadata record when the period arrived labelled, and
@@ -34,6 +40,7 @@ are never pruned: they are what "almost always warns" is measured against.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import time
@@ -51,6 +58,14 @@ DEFAULT_LOG_ROOT = ROOT / "debug_logs"
 #: a laptop disk: ~6 x 40 MB worst case. The JSONL lines are kept whatever
 #: this is.
 DEFAULT_MAX_RECORDINGS = 6
+
+#: How much history frame *sampling* keeps. Started with `--sample-frames HZ`
+#: the log also writes the periods of a *clean* result, at most once every
+#: 1/HZ seconds; the retention cap is raised to cover SAMPLE_WINDOW_S at that
+#: rate, so a sampled session is a usable time-series (60 s at 0.5 Hz is 30
+#: recordings) rather than the default handful. Warned/refused recordings are
+#: unaffected - always kept, up to the same cap.
+SAMPLE_WINDOW_S = 60.0
 
 #: Set to anything but "0" and the log also keeps frames for *clean preview*
 #: results, not only warned or refused ones. A clean reconstruction says
@@ -71,6 +86,7 @@ INTRA_PERIOD_GAP_US = 10_000
 
 MANIFEST_NAME = "manifest.json"
 RAW_NAME = "frames.raw"
+COLOR_NAME = "color.jpg"
 
 README = """Pika live reconstruction debug log
 
@@ -78,13 +94,20 @@ log.jsonl       one JSON line per live reconstruction attempt: the status,
                 the problems list, the exact warning the window showed, the
                 point counts, a `lines` summary (each reconstructed line's
                 point count and mean depth/pixel position - diff consecutive
-                lines to see which line's distance moved), and - when frames
-                were kept - the recording's directory name. Grep it to count
+                lines to see which line's distance moved), the matcher
+                settings a line-stereo job ran with (`stereo_floor`,
+                `stereo_dedup`; null for fan jobs) and the illumination
+                preset its frames were captured under (`illumination`), and
+                - when frames were kept - the recording's directory name.
+                Grep it to count
                 which warning keeps happening:
                     grep -o '"problems": \\[[^]]*\\]' log.jsonl | sort | uniq -c
 
 frames-NN-*/    the periods that produced a warned or refused result, in the
-                pika_capture.py --out format. Replay them with the offline
+                pika_capture.py --out format, plus - when the Pika's colour
+                camera was feeding - color.jpg, the scene the scanner was
+                looking at (the manifest's `color` names it, and the log
+                line's `color` gives its path). Replay them with the offline
                 tools, e.g. from the repository root:
                     .venv/bin/python tools/pika_look.py debug_logs/<this>/frames-00-*
                     .venv/bin/python tools/pika_depth.py \\
@@ -214,7 +237,8 @@ class LiveDebugLog:
 
     def __init__(self, root: Path | None = None,
                  max_recordings: int = DEFAULT_MAX_RECORDINGS,
-                 keep_preview_frames: bool | None = None) -> None:
+                 keep_preview_frames: bool | None = None,
+                 sample_hz: float | None = None) -> None:
         self._root = Path(root) if root is not None else DEFAULT_LOG_ROOT
         self._max_recordings = max(0, int(max_recordings))
         # None means "ask the environment": the window builds this log bare,
@@ -223,6 +247,19 @@ class LiveDebugLog:
         if keep_preview_frames is None:
             keep_preview_frames = os.environ.get(DEBUGFRAMES_ENV, "0") != "0"
         self._keep_preview_frames = bool(keep_preview_frames)
+        # Automatic frame sampling (`--sample-frames HZ`): also write the
+        # periods of a *clean* result, at most one recording every
+        # 1/sample_hz seconds. None or a non-positive rate leaves sampling
+        # off. Raising the cap to SAMPLE_WINDOW_S at that rate keeps a
+        # sampled session about a minute of history.
+        self._sample_hz = (float(sample_hz)
+                           if sample_hz is not None and sample_hz > 0
+                           else None)
+        if self._sample_hz is not None:
+            self._max_recordings = max(
+                self._max_recordings,
+                math.ceil(self._sample_hz * SAMPLE_WINDOW_S))
+        self._last_sample: float | None = None
         self._session: Path | None = None
         self._recordings: list[Path] = []
         self._recording_seq = 0
@@ -239,6 +276,7 @@ class LiveDebugLog:
         self._recordings = []
         self._recording_seq = 0
         self._last_note = ""
+        self._last_sample = None
         return None
 
     @property
@@ -286,7 +324,9 @@ class LiveDebugLog:
             self.last_error = f"cannot write log.jsonl: {exc}"
 
     def log_result(self, periods, calibration_path, preview: dict,
-                   seconds: float, slots=None, tape=None) -> None:
+                   seconds: float, slots=None, tape=None,
+                   stereo_floor=None, stereo_dedup=None,
+                   illumination=None, color=None) -> None:
         """One live reconstruction came back (cloud or refusal).
 
         `periods` is exactly what was sent to the worker - the pairs are
@@ -294,6 +334,15 @@ class LiveDebugLog:
         line is written whatever happened. `tape` is the operator tape
         reading the job ran with, as read: null when the field was blank,
         so a log line says whether a result was tape-anchored or not.
+        `stereo_floor` and `stereo_dedup` are the matcher settings a
+        line-stereo job ran with (null for fan jobs); `illumination` is the
+        preset the job's frames were captured under, as the unit last
+        reported it, so a result can be tied to the light it was taken in.
+        `color` is the Pika colour camera's newest frame as the JPEG bytes
+        the node delivered, kept as color.jpg beside the recording when one
+        is written: the scene beside the numbers, for a reader who has never
+        held the unit. None - no colour node, or none delivering yet - keeps
+        no picture, and the log says nothing about one.
         """
         result = preview.get("result") or {}
         matching = result.get("matching") or {}
@@ -318,6 +367,18 @@ class LiveDebugLog:
             # knows no cameras.
             "camera": result.get("camera"),
             "tape_mm": tape,
+            # The signal floor a line-stereo job ran with, as read: null for
+            # fan jobs, so a log line says whether a refusal was the scene
+            # or the floor the matcher was handed.
+            "stereo_floor": stereo_floor,
+            # The track-dedup radius (px) a line-stereo job ran with: null
+            # for fan jobs. Says whether two near neighbours were merged
+            # into one line before matching.
+            "stereo_dedup": stereo_dedup,
+            # The illumination preset this job's frames were captured under
+            # (the unit's own last report, e.g. "line-mode-0"), so a result
+            # can be tied to the light it was taken in. Null when unknown.
+            "illumination": illumination,
             "calibration": str(calibration_path),
             "calibration_status": (preview.get("calibration") or {}).get(
                 "status"),
@@ -332,6 +393,10 @@ class LiveDebugLog:
             "dropped": matching.get("dropped"),
             "dropped_ids": matching.get("dropped_ids"),
             "rejected_counts": result.get("counts") or {},
+            # The temporal gate's hold list: lines whose depth jumped while
+            # their column held, withheld from this job's cloud. Null when the
+            # gate held nothing, or when this was not a stereo job.
+            "temporal_dropped": result.get("temporal_dropped"),
             "warning": preview.get("warning"),
             "problems": problems,
             # Per-reconstructed-line depths/positions. The jitter question
@@ -340,24 +405,42 @@ class LiveDebugLog:
             # this can, per identity, without a frame.
             "lines": _line_summary(result.get("points") or []),
         }
-        if (problems or preview.get("cloud") is None
-                or self._keep_preview_frames):
-            directory = self._write_recording(periods, slots)
+        keep = (bool(problems) or preview.get("cloud") is None
+                or self._keep_preview_frames)
+        if not keep and self._sample_hz is not None:
+            # Sampling: a clean result's frames are kept too, but at most one
+            # recording every 1/sample_hz seconds, so a 20 Hz job stream
+            # leaves a usable time-series instead of burning the cap.
+            now = time.monotonic()
+            if (self._last_sample is None
+                    or now - self._last_sample >= 1.0 / self._sample_hz):
+                keep = True
+                self._last_sample = now
+        if keep:
+            directory = self._write_recording(periods, slots, color)
             if directory:
                 record["recording"] = directory
+                # `directory` is the recording's name inside the session, not
+                # a path: the picture is looked for beside it there.
+                if (self._session / directory / COLOR_NAME).exists():
+                    record["color"] = f"{directory}/{COLOR_NAME}"
         self._append(record)
 
     def log_failure(self, periods, calibration_path, reason: str,
-                    slots=None) -> None:
+                    slots=None, color=None) -> None:
         """The worker could not run the reconstruction at all. The frames
         are kept: a shape mismatch is exactly the thing worth replaying."""
-        self._append({
+        directory = self._write_recording(periods, slots, color)
+        record = {
             "event": "failure",
             "reason": reason,
             "periods": len(periods),
             "calibration": str(calibration_path),
-            "recording": self._write_recording(periods, slots),
-        })
+            "recording": directory,
+        }
+        if directory and (self._session / directory / COLOR_NAME).exists():
+            record["color"] = f"{directory}/{COLOR_NAME}"
+        self._append(record)
 
     def log_note(self, text: str, **extra) -> None:
         """A gathering-stage note (why arriving periods are not usable).
@@ -369,7 +452,7 @@ class LiveDebugLog:
 
     # -- frame recordings ----------------------------------------------------
 
-    def _write_recording(self, periods, slots) -> str | None:
+    def _write_recording(self, periods, slots, color=None) -> str | None:
         """Write the periods in the pika_capture recording format.
 
         `periods` holds (ambient, lit) pairs - the app only sends periods
@@ -378,6 +461,9 @@ class LiveDebugLog:
         pair from the device's own metadata; it rides in as a metadata
         record whose field 1 is the camera tag (what
         `pika_depth.camera_tag_of` reads) so per-camera replay works too.
+        `color` is the Pika colour camera's newest frame, written as
+        color.jpg beside the raw capture when there is one: the scene the
+        scanner was looking at, for a reader the trace alone cannot place.
         """
         directory = self._ensure_session()
         if directory is None or not periods:
@@ -446,6 +532,8 @@ class LiveDebugLog:
                 "frames": entries,
             }
             (target / RAW_NAME).write_bytes(bytes(payload))
+            if self._write_color(target, color):
+                manifest["color"] = COLOR_NAME
             (target / MANIFEST_NAME).write_text(
                 json.dumps(manifest, indent=2) + "\n")
         except OSError as exc:
@@ -460,3 +548,30 @@ class LiveDebugLog:
             oldest = self._recordings.pop(0)
             shutil.rmtree(oldest, ignore_errors=True)
         return name
+
+    def _write_color(self, target: Path, frame) -> bool:
+        """The Pika colour camera's newest frame as color.jpg beside the raw
+        capture. The frame is the JPEG bytes exactly as the node delivered
+        them - measured 2026-12-09, the RG node enumerates YUYV but only MJPG
+        streams - so writing it is a copy, not a decode: the picture is
+        evidence of a scene, not input to a replay, and re-encoding it would
+        only lose quality. An absent frame is not a failure; a frame that is
+        not a JPEG is a line in last_error and no file, by the module's rule.
+        """
+        if frame is None:
+            return False
+        try:
+            data = bytes(frame)
+        except TypeError as exc:
+            self.last_error = f"cannot write color.jpg: {exc}"
+            return False
+        if len(data) < 4 or data[:2] != b"\xff\xd8" or data[-2:] != b"\xff\xd9":
+            self.last_error = (f"cannot write color.jpg: frame is not a JPEG "
+                               f"({len(data)} bytes)")
+            return False
+        try:
+            (target / COLOR_NAME).write_bytes(data)
+        except OSError as exc:
+            self.last_error = f"cannot write color.jpg: {exc}"
+            return False
+        return True

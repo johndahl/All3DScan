@@ -21,7 +21,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import QSettings, QTimer
 from PyQt6.QtGui import QColor, QPalette
 from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import QApplication
@@ -55,6 +55,34 @@ import pika_fixture  # noqa: E402
 
 qt_app = QApplication.instance() or QApplication([])
 apply_dark_theme(qt_app)
+
+
+def setUpModule():
+    """Keep the suite off the user's live settings.
+
+    Theme and custom colours are remembered in QSettings, and every read
+    funnels through `common._settings`. A user who once chose Light in the
+    window would otherwise leak into the suite two ways: `ThemeTests`'
+    cleanups faithfully restore the remembered theme - Light - leaving the
+    app light for every later module (measured 2026-12-09:
+    test_viewport3d's dark-gradient assertions failed after test_app ran,
+    and passed alone), and tests would write over the user's own choices.
+    Redirect the funnel to a temp INI for the module's duration.
+    """
+    global _SETTINGS_TMP, _REAL_SETTINGS
+    _SETTINGS_TMP = tempfile.TemporaryDirectory()
+    _REAL_SETTINGS = common._settings
+    common._settings = lambda: QSettings(
+        os.path.join(_SETTINGS_TMP.name, "test-settings.ini"),
+        QSettings.Format.IniFormat)
+    # Whatever the user's live settings said, the module starts dark, the
+    # state the rules are written in and the cleanups restore.
+    apply_dark_theme(qt_app)
+
+
+def tearDownModule():
+    common._settings = _REAL_SETTINGS
+    _SETTINGS_TMP.cleanup()
 
 
 def wait_until(condition, timeout_s: float = 10.0) -> None:
@@ -210,8 +238,13 @@ class WindowTestCase(unittest.TestCase):
                 raise self.pop4
             return self.pop4
 
+        # open_pika_color is a no-op here: these tests never have a real Pika,
+        # and a debug-log session's colour grab must never reach the engine's
+        # real opener (which would open the RG node on a bench unit). The tests
+        # that do exercise the colour path inject their own fake.
         window = app.MainWindow(sensor, open_pop4=open_pop4,
-                                pop4_present=lambda: self.present)
+                                pop4_present=lambda: self.present,
+                                open_pika_color=lambda: None)
         self.addCleanup(window.close)
         window.resize(1440, 900)
         window.show()
@@ -2310,6 +2343,53 @@ class FakePika:
         self.connected = False
 
 
+class FakePikaColor:
+    """Stands in for engine.PikaColorSensor, so no test touches a real
+    scanner: the colour node's JPEG frames, exactly as the unit delivers
+    them - bytes, not pixels, because that is what the engine hands over
+    (measured 2026-12-09: the RG node enumerates YUYV but only MJPG
+    streams). The fixture is a genuine JPEG, so the window's decode path
+    runs for real here too."""
+
+    width = 8
+    height = 6
+    fps = 10
+    backend = "fake"
+    last_error = ""
+
+    def __init__(self, corrupt_first: int = 0) -> None:
+        import io
+
+        from PIL import Image
+
+        self.closed = False
+        self.connected = True
+        self.captures = 0
+        self.corrupt_first = corrupt_first
+        buffer = io.BytesIO()
+        Image.fromarray(np.zeros((self.height, self.width, 3), np.uint8),
+                        ).save(buffer, format="JPEG")
+        self.jpeg = buffer.getvalue()
+
+    def capture(self, timeout_ms: int = 1000):
+        self.captures += 1
+        if not self.connected:
+            self.last_error = "the colour node went away"
+            return None
+        if self.captures <= self.corrupt_first:
+            # The frame that arrives while the depth stream is running is
+            # sometimes corrupt; the engine reports it as "not a JPEG" and
+            # returns None (measured 2026-12-09).
+            self.last_error = ("the colour node sent 158488 bytes that are "
+                               "not a JPEG")
+            return None
+        return self.jpeg
+
+    def close(self) -> None:
+        self.closed = True
+        self.connected = False
+
+
 class PikaPreviewTests(unittest.TestCase):
     """The Pika picked from the scanner list: opened, watched, never scanned
     with.
@@ -2326,8 +2406,9 @@ class PikaPreviewTests(unittest.TestCase):
                                 "Creality Pika (Orbbec module, lsusb 2bc5:0c0b)",
                                 "Creality Pika")
 
-    def open_window(self) -> app.MainWindow:
+    def open_window(self, autostart_pika=False) -> app.MainWindow:
         self.pika_sensor = FakePika()
+        self.pika_color = FakePikaColor()
         looking = mock.patch.object(scanners, "plugged_in",
                                     lambda *args, **kwargs: [self.pika_on_bus()])
         looking.start()
@@ -2335,7 +2416,9 @@ class PikaPreviewTests(unittest.TestCase):
         window = app.MainWindow(engine.MockDepthSensor(160, 120, seed=1),
                                 open_pop4=lambda: FakePop4(),
                                 pop4_present=lambda: False,
-                                open_pika=lambda: self.pika_sensor)
+                                open_pika=lambda: self.pika_sensor,
+                                open_pika_color=lambda: self.pika_color,
+                                autostart_pika=autostart_pika)
         self.addCleanup(window.close)
         window.show()
         QTest.qWait(20)
@@ -2358,6 +2441,166 @@ class PikaPreviewTests(unittest.TestCase):
                          "the POP 4's exposure was offered over the Pika")
         self.assertFalse(window.scan_panel.new_scan_button.isEnabled(),
                          "a scan was offered with a scanner that cannot be scanned with")
+
+    def start_live_session(self, window: app.MainWindow) -> None:
+        """Starts a live debug-log session with the log redirected to a temp
+        folder, so the toggle's new_session() does not litter the repo's
+        debug_logs/. Stereo is on because it needs no calibration to start."""
+        import pika_debug_log
+        log_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, log_dir, True)
+        window._debug_log = pika_debug_log.LiveDebugLog(root=log_dir)
+        window._live_stereo = True
+        window._live_calibration = None
+        window._on_pika_live_toggled(True)
+
+    def test_the_colour_camera_gives_the_log_one_frame_not_a_stream(self):
+        """The Pika's colour camera is not streamed: a continuous capture was
+        measured (2026-12-09) to make the *projected* laser lines flicker, so
+        the window grabs exactly one frame when a debug-log session starts,
+        keeps it for the session's entries, and lets the node go. Looking
+        through the Pika alone grabs nothing, and the infrared preview carries
+        on untouched throughout."""
+        window = self.open_window()
+        self.pick_pika(window)
+        # Nothing is grabbed while merely looking through the Pika: the node is
+        # only opened for a log session's one frame, and there is no live pane.
+        self.assertIsNone(window._pika_color_jpeg)
+        self.assertFalse(self.pika_color.closed,
+                         "the colour node was opened before any session asked")
+        self.assertFalse(window.camera_panel.pika_color_view.isVisible())
+        self.start_live_session(window)
+        wait_until(lambda: window._pika_color_jpeg is not None)
+        self.assertEqual(self.pika_color.jpeg, window._pika_color_jpeg)
+        self.assertEqual(self.pika_color.captures, 1,
+                         "more than one frame was grabbed for the session")
+        self.assertTrue(self.pika_color.closed,
+                         "the colour node was left open after the one frame")
+        self.assertTrue(window._live_recon_active, "the session did not start")
+
+    def test_closing_the_window_lets_the_depth_camera_go_and_joins_the_grab(
+            self):
+        """The colour node is already gone by the time the window closes (it
+        was let go after the session's one frame), and closing the window joins
+        the grab thread and releases the depth camera without complaint."""
+        window = self.open_window()
+        self.pick_pika(window)
+        self.start_live_session(window)
+        wait_until(lambda: window._pika_color_jpeg is not None)
+        window.close()
+        QTest.qWait(50)
+        self.assertTrue(self.pika_color.closed)
+        self.assertTrue(self.pika_sensor.closed)
+
+    def test_a_colour_camera_that_refuses_to_open_is_said_and_ignored(self):
+        """Best-effort means best-effort: a colour node that will not open -
+        held by another program, or absent - costs the session's context frame
+        and nothing else. The session and the infrared preview carry on as if
+        nothing had happened, which is the whole reason the colour camera is
+        grabbed beside the depth one and never in its place."""
+        self.pika_sensor = FakePika()
+        window = app.MainWindow(engine.MockDepthSensor(160, 120, seed=1),
+                                open_pop4=lambda: FakePop4(),
+                                pop4_present=lambda: False,
+                                open_pika=lambda: self.pika_sensor,
+                                open_pika_color=self._no_colour_camera)
+        self.addCleanup(window.close)
+        window.show()
+        QTest.qWait(20)
+        at = window.scan_panel.device.findData("pika")
+        self.assertGreaterEqual(at, 0)
+        window.scan_panel.device.setCurrentIndex(at)
+        wait_until(lambda: window._pika)
+        wait_until(lambda: window._pika_shot is not None)  # infrared carried on
+        self.start_live_session(window)
+        if window._color_grab_thread is not None:
+            window._color_grab_thread.join(timeout=2.0)
+        self.assertIsNone(window._pika_color_jpeg)
+        self.assertTrue(window._live_recon_active,
+                        "the refusal stopped the session")
+
+    @staticmethod
+    def _no_colour_camera():
+        raise OSError("the colour node is held by another program")
+
+    def test_the_grab_retries_past_a_corrupt_colour_frame(self):
+        """With the depth stream running, some RG frames arrive corrupt and
+        the engine reports them as "not a JPEG" (measured 2026-12-09: about
+        one frame in six while depth streams). A single capture would miss
+        the session's frame often enough to matter, so the grab retries until
+        a clean one lands - here the first two captures are corrupt and the
+        third is clean."""
+        window = self.open_window()
+        self.pika_color = FakePikaColor(corrupt_first=2)
+        self.pick_pika(window)
+        self.start_live_session(window)
+        wait_until(lambda: window._pika_color_jpeg is not None)
+        self.assertEqual(self.pika_color.captures, 3,
+                         "the grab did not retry past the corrupt frames")
+        self.assertEqual(self.pika_color.jpeg, window._pika_color_jpeg)
+        self.assertTrue(self.pika_color.closed,
+                        "the node was left open after the retry")
+
+    def test_the_colour_switch_off_never_calls_the_opener(self):
+        """The flicker A/B's two spellings of "off" are pinned here: with
+        ALL3DSCAN_PIKA_COLOR=0, or ALL3DSCAN_PIKA_COLOR_FPS=0, a session's grab
+        must never reach the colour node's opener. A zero rate once slipped
+        through to the C++ open - which swapped a non-positive request for the
+        node's 15 fps default - and streamed at full rate, so "off" has to mean
+        the node is never touched at all."""
+        for env in ({"ALL3DSCAN_PIKA_COLOR": "0"},
+                    {"ALL3DSCAN_PIKA_COLOR_FPS": "0"}):
+            with self.subTest(env=env):
+                calls = []
+
+                def opener():
+                    calls.append(True)
+                    return FakePikaColor()
+
+                self.pika_sensor = FakePika()
+                window = app.MainWindow(engine.MockDepthSensor(160, 120, seed=1),
+                                        open_pop4=lambda: FakePop4(),
+                                        pop4_present=lambda: False,
+                                        open_pika=lambda: self.pika_sensor,
+                                        open_pika_color=opener)
+                self.addCleanup(window.close)
+                window.show()
+                QTest.qWait(20)
+                import pika_debug_log
+                log_dir = Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, log_dir, True)
+                window._debug_log = pika_debug_log.LiveDebugLog(root=log_dir)
+                window._pika = True  # the session's gate, without opening a Pika
+                window._live_stereo = True
+                window._live_calibration = None
+                with mock.patch.dict(os.environ, env):
+                    window._on_pika_live_toggled(True)
+                self.assertEqual(calls, [],
+                                 "the colour opener was reached with colour off")
+                self.assertIsNone(window._color_grab_thread,
+                                  "a grab thread was started with colour off")
+                self.assertIsNone(window._pika_color_jpeg)
+
+    def test_pika_autostart_goes_straight_into_live_line_stereo(self):
+        """`--pika`'s behaviour without anyone touching the panel: the window
+        connects to the Pika by itself and starts a live line-stereo session
+        on the Auto floor under the line-mode-0 pattern, as soon as the unit
+        is open."""
+        window = self.open_window(autostart_pika=True)
+        # The open and the settings ride on queued worker slots, so wait for
+        # the window to say it has run the startup sequence once.
+        wait_until(lambda: window._pika_autostarted)
+        self.assertTrue(window._pika, "autostart never connected to the Pika")
+        self.assertEqual(window.camera_panel.pika_floor_spin.value(),
+                         window.AUTOSTART_PIKA_FLOOR,
+                         "the stereo floor was not set for the session")
+        self.assertTrue(window.camera_panel.pika_live_stereo.isChecked(),
+                        "line-stereo was not selected")
+        self.assertTrue(window.camera_panel.pika_live.isChecked(),
+                        "live reconstruction was not started")
+        self.assertTrue(window._live_recon_active)
+        # The line-mode-0 pattern was actually asked of the unit.
+        wait_until(lambda: ("illuminate", "line-mode-0") in self.pika_sensor.calls)
 
     def test_a_period_lands_in_both_feeds_and_the_button_switches_them(self):
         window = self.open_window()
@@ -2844,7 +3087,11 @@ class PikaStreamTests(unittest.TestCase):
         window = app.MainWindow(engine.MockDepthSensor(160, 120, seed=1),
                                 open_pop4=lambda: FakePop4(),
                                 pop4_present=lambda: False,
-                                open_pika=lambda: sensor)
+                                open_pika=lambda: sensor,
+                                # No colour camera for this test: it is about
+                                # the depth stream's rate, and the opener that
+                                # says "none" keeps a real node out of it.
+                                open_pika_color=lambda: None)
         self.addCleanup(window.close)
         window.show()
         QTest.qWait(20)
@@ -3632,7 +3879,7 @@ class PikaLiveReconstructionTests(WindowTestCase):
         periods = [(np.full((6, 8), 10, np.uint8),
                     np.full((6, 8), 60, np.uint8))] * 3
         window._live_sent = (periods, [(3340, 3084)] * 3, "some/cal.json",
-                             200.0)
+                             200.0, 40.0, 10.0, "line-mode-0")
         token = self.arm(window)
         window._on_live_reconstructed(
             token, {"cloud": None, "status": "refused",
@@ -3649,6 +3896,11 @@ class PikaLiveReconstructionTests(WindowTestCase):
         # The log says whether the job ran tape-anchored: the reading the
         # field held when the job was sent, as read.
         self.assertEqual(line["tape_mm"], 200.0)
+        # And which signal floor the stereo job ran with, as read.
+        self.assertEqual(line["stereo_floor"], 40.0)
+        # The dedup radius and the light preset ride along too.
+        self.assertEqual(line["stereo_dedup"], 10.0)
+        self.assertEqual(line["illumination"], "line-mode-0")
         recordings = sorted(session.glob("frames-*"))
         self.assertEqual(len(recordings), 1)
         # And the frames replay with the unchanged offline tools.
@@ -3689,7 +3941,8 @@ class PikaLiveReconstructionTests(WindowTestCase):
         window._debug_log = pika_debug_log.LiveDebugLog(root=log_dir)
         periods = [(np.full((6, 8), 10, np.uint8),
                     np.full((6, 8), 60, np.uint8))]
-        window._live_sent = (periods, None, "some/cal.json", None)
+        window._live_sent = (periods, None, "some/cal.json", None, None,
+                             None, None)
         token = self.arm(window)
         window._on_live_reconstructed(
             token, {"cloud": self.cloud(), "status": "preview",
@@ -3828,6 +4081,321 @@ class PikaLiveReconstructionTests(WindowTestCase):
                     "warning": "Nothing reconstructed: no reason given"}, 0.1)
         self.assertIsNone(gauge.distance_mm)
         self.assertEqual(gauge.zone, "idle")
+
+
+class PikaLiveStereoTests(WindowTestCase):
+    """The live line-stereo dispatch: what the window sends when the stereo
+    toggle is on, and what it refuses.
+
+    Stereo averages each exposure slot into one camera's view, so the rule
+    is the slot's: a period the device did not label with two different
+    exposure slots has no camera identity to average and is refused, not
+    guessed (the 2026-12-07 burst: tag-blended views column-lag 0 px,
+    slot-ordered 217 px). The job itself needs no fan calibration - the
+    rig is embedded in the engine - and rides the window's existing answer
+    path, so a stereo result presents like any other cloud."""
+
+    def shot(self, slots=None, validated=False, difference=None):
+        if difference is None:
+            difference = np.zeros((8, 16), np.int16)
+        return app.PikaPreview(
+            first=np.zeros((8, 16), np.uint8),
+            second=np.full((8, 16), 25, np.uint8),
+            difference=difference, gap_us=0, levels_differ=False, dropped=0,
+            slots=slots, slots_validated=validated)
+
+    def test_stereo_mode_routes_the_job_to_the_stereo_signal(self):
+        window = self.open_window()
+        window._live_recon_active = True
+        window._live_calibration = "some/cal.json"
+        window._live_stereo = True
+        window._last_live_recon = 0.0
+        sent, fan = [], []
+        window.live_stereo_requested.connect(lambda *a: sent.append(a))
+        window.live_reconstruct_requested.connect(lambda *a: fan.append(a))
+        for _ in range(window.LIVE_RECON_MIN_PERIODS):
+            window._offer_live_reconstruct(self.shot(slots=(0, 1),
+                                                     validated=True))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(fan, [])
+        _token, periods, floor, _dedup = sent[0]
+        self.assertEqual(len(periods), window.LIVE_RECON_MIN_PERIODS)
+        # The knob's default is 0 = Auto: the scene picks the floor, and
+        # None is what reaches the worker (pika_floor resolves it there).
+        self.assertIsNone(floor)
+
+    def test_the_stereo_floor_knob_reaches_the_job(self):
+        """The knob is per scene: an edit between two jobs is the one the
+        next job runs with, and the sent tuple carries it for the log."""
+        window = self.open_window()
+        window._live_recon_active = True
+        window._live_calibration = None
+        window._live_stereo = True
+        window._last_live_recon = 0.0
+        window.camera_panel.pika_floor_spin.setValue(25)
+        # The light the job runs under, as the unit last reported it.
+        window._pika_state = {"preset": "line-mode-2"}
+        sent = []
+        window.live_stereo_requested.connect(lambda *a: sent.append(a))
+        for _ in range(window.LIVE_RECON_MIN_PERIODS):
+            window._offer_live_reconstruct(self.shot(slots=(0, 1),
+                                                     validated=True))
+        self.assertEqual(len(sent), 1)
+        _token, periods, floor, _dedup = sent[0]
+        self.assertEqual(floor, 25.0)
+        # The sent tuple carries all three for the log: the floor at [4],
+        # the dedup radius at [5], and the light preset at [6].
+        self.assertEqual(window._live_sent[4], 25.0)
+        self.assertEqual(window._live_sent[5],
+                         window.camera_panel.pika_track_dedup())
+        self.assertEqual(window._live_sent[6], "line-mode-2")
+
+    def test_the_stereo_floor_knob_at_zero_sends_auto(self):
+        """0 on the knob is Auto: None is what reaches the worker, and the
+        sent tuple carries None, never a 0 that would trace everything."""
+        window = self.open_window()
+        window._live_recon_active = True
+        window._live_calibration = None
+        window._live_stereo = True
+        window._last_live_recon = 0.0
+        window.camera_panel.pika_floor_spin.setValue(0)
+        sent = []
+        window.live_stereo_requested.connect(lambda *a: sent.append(a))
+        for _ in range(window.LIVE_RECON_MIN_PERIODS):
+            window._offer_live_reconstruct(self.shot(slots=(0, 1),
+                                                     validated=True))
+        self.assertEqual(len(sent), 1)
+        _token, periods, floor, _dedup = sent[0]
+        self.assertIsNone(floor)
+        self.assertIsNone(window._live_sent[4])
+
+    def test_the_track_dedup_knob_reaches_the_job(self):
+        """The dedup knob is read at emit time, like the floor: an edit
+        between two jobs is the one the next job runs with."""
+        window = self.open_window()
+        window._live_recon_active = True
+        window._live_calibration = None
+        window._live_stereo = True
+        window._last_live_recon = 0.0
+        window.camera_panel.pika_dedup_spin.setValue(15)
+        sent = []
+        window.live_stereo_requested.connect(lambda *a: sent.append(a))
+        for _ in range(window.LIVE_RECON_MIN_PERIODS):
+            window._offer_live_reconstruct(self.shot(slots=(0, 1),
+                                                     validated=True))
+        self.assertEqual(len(sent), 1)
+        _token, periods, floor, dedup = sent[0]
+        self.assertEqual(dedup, 15.0)
+        # The floor knob is untouched, so it still carries its default
+        # (Auto).
+        self.assertIsNone(floor)
+
+    def test_stereo_mode_needs_no_calibration(self):
+        window = self.open_window()
+        window._live_recon_active = True
+        window._live_calibration = None
+        window._live_stereo = True
+        window._last_live_recon = 0.0
+        sent = []
+        window.live_stereo_requested.connect(lambda *a: sent.append(a))
+        for _ in range(window.LIVE_RECON_MIN_PERIODS):
+            window._offer_live_reconstruct(self.shot(slots=(1, 0),
+                                                     validated=True))
+        self.assertEqual(len(sent), 1)
+
+    def test_stereo_mode_refuses_a_period_it_cannot_slot_order(self):
+        window = self.open_window()
+        window._live_recon_active = True
+        window._live_calibration = "some/cal.json"
+        window._live_stereo = True
+        window._last_live_recon = 0.0
+        sent, fan = [], []
+        window.live_stereo_requested.connect(lambda *a: sent.append(a))
+        window.live_reconstruct_requested.connect(lambda *a: fan.append(a))
+        difference = np.zeros((8, 16), np.int16)
+        difference[0, ::50] = 25  # level-ordered: no slot identity at all
+        with mock.patch.object(window._debug_log, "log_note"):
+            for _ in range(window.LIVE_RECON_MIN_PERIODS + 2):
+                window._offer_live_reconstruct(self.shot(difference=difference))
+        self.assertEqual(sent, [])
+        self.assertEqual(fan, [])
+        self.assertEqual(len(window._live_periods), 0)
+
+    def test_the_worker_runs_the_stereo_preview_and_answers_on_the_same_signals(self):
+        worker = app.LiveReconstructWorker()
+        got = []
+        worker.reconstructed.connect(
+            lambda token, preview, seconds: got.append((token, preview)))
+        answer = {"status": "preview", "cloud": None}
+        with mock.patch("pika_preview.preview_for_stereo_periods",
+                        return_value=answer) as fake:
+            worker.reconstruct_stereo(
+                7, [(np.zeros((4, 4), np.uint8),) * 2], 25.0)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0][0], 7)
+        self.assertIs(got[0][1], answer)
+        fake.assert_called_once()
+        self.assertEqual(fake.call_args.kwargs["min_signal"], 25.0)
+
+    def test_the_worker_forwards_track_dedup_to_the_preview(self):
+        worker = app.LiveReconstructWorker()
+        answer = {"status": "preview", "cloud": None}
+        with mock.patch("pika_preview.preview_for_stereo_periods",
+                        return_value=answer) as fake:
+            worker.reconstruct_stereo(
+                7, [(np.zeros((4, 4), np.uint8),) * 2], 25.0, 15.0)
+        self.assertEqual(fake.call_args.kwargs["track_dedup_px"], 15.0)
+
+    def test_toggling_stereo_sets_the_mode_flag(self):
+        window = self.open_window()
+        window._on_live_stereo_toggled(True)
+        self.assertTrue(window._live_stereo)
+        window._on_live_stereo_toggled(False)
+        self.assertFalse(window._live_stereo)
+
+    def test_a_stereo_result_presents_like_any_other(self):
+        window = self.open_window()
+        window._live_recon_active = True
+        window._live_token += 1
+        window._live_framed = False
+        token = window._live_token
+        n = 30
+        points = np.array([[x * 2.0, 0.0, 200.0] for x in range(n)],
+                          dtype=np.float32)
+        preview = {
+            "status": "preview",
+            "cloud": (points, np.full((n, 3), 200, np.uint8),
+                      np.tile([0.0, 0.0, -1.0], (n, 1)).astype(np.float32),
+                      None),
+            "summary": {"observations": 12},
+            "warning": "Live line-stereo: median depth 200 mm, 90% matched.",
+            "result": {"points": [], "coverage": 0.9},
+            "gauge_distances": np.full(n, 200.0),
+            "gauge_centre_mm": None,
+            "gauge_bands": None,
+        }
+        window._on_live_reconstructed(token, preview, 0.1)
+        self.assertEqual(window._points.text(), f"Points: {n:,}")
+
+    def test_the_panel_button_rides_with_the_device_not_the_calibration(self):
+        from panels import CameraPanel
+        panel = CameraPanel()
+        self.assertFalse(panel.pika_live_stereo.isEnabled())
+        panel.set_pika(True)
+        self.assertTrue(panel.pika_live_stereo.isEnabled())
+        seen = []
+        panel.pika_live_stereo_toggled.connect(seen.append)
+        panel.pika_live_stereo.setChecked(True)
+        self.assertEqual(seen, [True])
+        panel.clear_pika()
+        self.assertFalse(panel.pika_live_stereo.isChecked())
+        self.assertFalse(panel.pika_live_stereo.isEnabled())
+        # The reset was signal-blocked, like the fan button's.
+        self.assertEqual(seen, [True])
+
+    def test_the_worker_passes_a_temporal_gate_and_reuses_it(self):
+        """The gate is the worker's and spans the session's jobs: the same
+        object is handed to every stereo job, so one line's depth history
+        carries from job to job rather than restarting each time."""
+        worker = app.LiveReconstructWorker()
+        answer = {"status": "preview", "cloud": None}
+        gates = []
+
+        def record(*a, **k):
+            gates.append(k.get("temporal_gate"))
+            return answer
+
+        with mock.patch("pika_preview.preview_for_stereo_periods") as fake:
+            fake.side_effect = record
+            worker.reconstruct_stereo(1, [(np.zeros((4, 4), np.uint8),) * 2], 25.0)
+            worker.reconstruct_stereo(2, [(np.zeros((4, 4), np.uint8),) * 2], 25.0)
+        self.assertEqual(len(gates), 2)
+        self.assertIsNotNone(gates[0])
+        self.assertIs(gates[0], gates[1])          # one gate across the jobs
+        self.assertIs(gates[0], worker._temporal_gate)
+
+    def test_reset_temporal_clears_the_gate(self):
+        worker = app.LiveReconstructWorker()
+        # Before the first job there is no gate; resetting is a no-op, not a crash.
+        worker.reset_temporal()
+        self.assertIsNone(worker._temporal_gate)
+        answer = {"status": "preview", "cloud": None}
+        with mock.patch("pika_preview.preview_for_stereo_periods",
+                        return_value=answer):
+            worker.reconstruct_stereo(1, [(np.zeros((4, 4), np.uint8),) * 2], 25.0)
+        self.assertIsNotNone(worker._temporal_gate)
+        # A new live session must not inherit the old session's depth history.
+        worker._temporal_gate._lines.append({"col": 1.0, "depths": [200.0]})
+        worker.reset_temporal()
+        self.assertEqual(worker._temporal_gate._lines, [])
+
+    def test_auto_floor_is_picked_once_and_cached_across_the_session(self):
+        """The floor is a property of the scene and the scene holds for a
+        session: the first auto job lets the preview pick (None reaches it),
+        and the next jobs ride on the cached choice instead of paying for
+        the ladder again."""
+        worker = app.LiveReconstructWorker()
+        answer = {"status": "preview", "cloud": None,
+                  "result": {"stereo_floor": 30.5}}
+        seen = []
+        dark = [(np.zeros((8, 8), np.uint8), np.full((8, 8), 200, np.uint8))]
+        with mock.patch("pika_preview.preview_for_stereo_periods") as fake:
+            def record(*a, **k):
+                seen.append(k.get("min_signal"))
+                return answer
+            fake.side_effect = record
+            worker.reconstruct_stereo(1, dark, None)
+            worker.reconstruct_stereo(2, dark, None)
+        self.assertEqual(seen, [None, 30.5])
+
+    def test_auto_floor_is_re_picked_when_the_scene_changes(self):
+        # p99 jumped 200 -> 220 between the jobs: a new scene, so the cached
+        # floor must not ride along.
+        worker = app.LiveReconstructWorker()
+        answer = {"status": "preview", "cloud": None,
+                  "result": {"stereo_floor": 30.5}}
+        seen = []
+        dark = [(np.zeros((8, 8), np.uint8), np.full((8, 8), 200, np.uint8))]
+        bright = [(np.full((8, 8), 100, np.uint8),
+                   np.full((8, 8), 220, np.uint8))]
+        with mock.patch("pika_preview.preview_for_stereo_periods") as fake:
+            def record(*a, **k):
+                seen.append(k.get("min_signal"))
+                return answer
+            fake.side_effect = record
+            worker.reconstruct_stereo(1, dark, None)     # picks 30.5
+            worker.reconstruct_stereo(2, dark, None)     # rides on it
+            worker.reconstruct_stereo(3, bright, None)   # scene moved
+        self.assertEqual(seen, [None, 30.5, None])
+
+    def test_reset_temporal_clears_the_auto_floor_too(self):
+        # A new live session re-picks the floor for its own scene, so the
+        # session's choice must not survive the reset.
+        worker = app.LiveReconstructWorker()
+        worker._auto_floor = 30.5
+        worker._auto_p99 = 200.0
+        worker.reset_temporal()
+        self.assertIsNone(worker._auto_floor)
+        self.assertEqual(worker._auto_p99, 0.0)
+
+    def test_starting_a_live_session_resets_the_temporal_gate(self):
+        """A new live session must not inherit the previous session's depth
+        history: starting the session emits the reset the worker clears its
+        gate on. The log is redirected at a temp folder so the toggle's
+        new_session() does not litter the repo's debug_logs/."""
+        import pika_debug_log
+        window = self.open_window()
+        log_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, log_dir, True)
+        window._debug_log = pika_debug_log.LiveDebugLog(root=log_dir)
+        window._pika = True
+        window._live_stereo = True  # stereo needs no calibration to start
+        window._live_calibration = None
+        emitted = []
+        window.live_reset_temporal.connect(lambda: emitted.append(True))
+        window._on_pika_live_toggled(True)
+        self.assertEqual(emitted, [True])
+        self.assertTrue(window._live_recon_active)
 
 
 class PikaTapeFieldTests(unittest.TestCase):

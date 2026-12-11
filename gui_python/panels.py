@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QSpinBox,
     QStackedWidget,
     QToolButton,
     QVBoxLayout,
@@ -247,6 +248,7 @@ class CameraPanel(QWidget):
     pika_exposure_changed = pyqtSignal(int)  # the infrared exposure, 10..3000
     pika_calibration_requested = pyqtSignal()  # choose a depth calibration to reconstruct with
     pika_live_toggled = pyqtSignal(bool)  # reconstruct the arriving periods into a cloud
+    pika_live_stereo_toggled = pyqtSignal(bool)  # ...as line-stereo across the two cameras instead
 
     def __init__(self) -> None:
         super().__init__()
@@ -363,6 +365,43 @@ class CameraPanel(QWidget):
             "lit and ambient halves are known are used.\nTurning it off keeps the last cloud "
             "as an ordinary model.")
         self.pika_live.toggled.connect(self.pika_live_toggled)
+        self.pika_live_stereo = QPushButton("Live line-stereo")
+        self.pika_live_stereo.setCheckable(True)
+        self.pika_live_stereo.setEnabled(False)
+        self.pika_live_stereo.setToolTip(
+            "Reconstruct the live stream as line-stereo instead: the two IR cameras' "
+            "exposure-slot views are averaged and matched across the rig baseline, "
+            "with no fan calibration.\nExperimental: the metric scale is unverified, "
+            "and only periods the device labelled with two different exposure slots "
+            "are used.\nTakes effect on the next reconstruction; the fan path is "
+            "untouched while it is off.")
+        self.pika_live_stereo.toggled.connect(self.pika_live_stereo_toggled)
+        self.pika_floor_spin = QSpinBox()
+        self.pika_floor_spin.setRange(0, 255)
+        self.pika_floor_spin.setSingleStep(5)
+        self.pika_floor_spin.setSpecialValueText("Auto")
+        self.pika_floor_spin.setValue(0)
+        self.pika_floor_spin.setToolTip(
+            "The ridge-strength floor handed to the line matcher, in grey "
+            "levels.\n0 = Auto: the scene picks its own floor from a small "
+            "ladder around its 99th percentile and the matcher's own "
+            "coverage decides - measured 2026-12-09, a constant floor is "
+            "wrong on every scene tested (the dark-box bench wants 30, "
+            "brighter scenes ~50).\nSet a number to pin one: 60 suits "
+            "bright, well-reflecting scenes; weak-return scenes (painted "
+            "metal, dark targets) need it lower - measured 2026-12-08, "
+            "floor 40 rebuilt a refused box scene at its own depth. Below "
+            "~15 noise tracks collapse coverage.")
+        self.pika_dedup_spin = QSpinBox()
+        self.pika_dedup_spin.setRange(0, 40)
+        self.pika_dedup_spin.setSingleStep(1)
+        self.pika_dedup_spin.setValue(10)
+        self.pika_dedup_spin.setToolTip(
+            "Two traced lines closer than this, in pixels, count as one fan "
+            "line traced twice, and the matcher keeps the longer trace. A "
+            "DOE line split into nearby ridges can otherwise match the wrong "
+            "neighbour and flip the scan between depth layers; raising this "
+            "merges more aggressively. 0 disables merging.")
         self.pika_live_status_box, self.pika_live_status = hint_box("", 4)
         form.addRow("Projector", self.pika_preset)
         form.addRow(self.pika_dark)
@@ -373,10 +412,19 @@ class CameraPanel(QWidget):
         form.addRow(self.pika_calibration)
         form.addRow("Tape (mm)", self.pika_tape)
         form.addRow(self.pika_live)
+        form.addRow(self.pika_live_stereo)
+        form.addRow("Stereo floor", self.pika_floor_spin)
+        form.addRow("Track dedup (px)", self.pika_dedup_spin)
         form.addRow(self.pika_live_status_box)
 
         self.depth_view = VideoPreview("Depth camera")
         self.rgb_view = ArPreview("RGB camera")
+        # The Pika's own colour camera - the node the vendor calls "RG" - which
+        # the two depth panes do not show: what the scanner sees in colour,
+        # beside the infrared buffers it reconstructs from. Hidden until the
+        # Pika's colour node actually delivers a frame, so a unit whose RG node
+        # is held elsewhere has no empty pane to miss.
+        self.pika_color_view = VideoPreview("Colour camera (Pika)")
         # Drawing the scan over the colour view: it lands on the object it
         # was measured from, so where the two disagree the scan is wrong.
         self.ar_button = QPushButton("Show the scan on the camera")
@@ -398,7 +446,9 @@ class CameraPanel(QWidget):
         layout.addWidget(self.pika_box)
         layout.addWidget(self.depth_view, 1)
         layout.addWidget(self.rgb_view, 1)
+        layout.addWidget(self.pika_color_view, 1)
         layout.addWidget(self.ar_button)
+        self.pika_color_view.hide()
         self.set_pop4(False)
 
     def set_pop4(self, pop4: bool) -> None:
@@ -420,6 +470,11 @@ class CameraPanel(QWidget):
         what driving its emitters changes is what the infrared camera sees;
         there is nothing here that makes a scan possible."""
         self._pika = pika
+        # Stereo needs no calibration, so its toggle rides with the device
+        # being open, not with a calibration being loaded.
+        self.pika_live_stereo.setEnabled(pika)
+        self.pika_floor_spin.setEnabled(pika)
+        self.pika_dedup_spin.setEnabled(pika)
         if presets:
             self._refill_pika_presets(presets)
         self._show_scanner_controls()
@@ -494,6 +549,14 @@ class CameraPanel(QWidget):
         self.pika_live.blockSignals(was)
         self.pika_live.setEnabled(False)
         self.pika_live_status.setText("")
+        # The stereo toggle goes down with it, signal-blocked like the fan
+        # one: the app resets its own flag in _clear_pika.
+        was = self.pika_live_stereo.blockSignals(True)
+        self.pika_live_stereo.setChecked(False)
+        self.pika_live_stereo.blockSignals(was)
+        self.pika_live_stereo.setEnabled(False)
+        self.pika_floor_spin.setEnabled(False)
+        self.pika_dedup_spin.setEnabled(False)
 
     def set_pika_calibration(self, path: str | None, status: str = "") -> None:
         """Shows which calibration live 3D would reconstruct with, and lets the
@@ -528,6 +591,19 @@ class CameraPanel(QWidget):
             return None
         return tape_reading_from(self.pika_tape.text())
 
+    def pika_stereo_floor(self) -> float:
+        """The signal floor the stereo knob holds right now, in grey levels;
+        0 means Auto (the scene picks its own, see pika_floor). Read at emit
+        time, like the tape: an edit between two live jobs is the one the
+        next job runs with, and the log says which floor each ran with."""
+        return float(self.pika_floor_spin.value())
+
+    def pika_track_dedup(self) -> float:
+        """The trace-dedup distance the knob holds right now, in pixels.
+        Read at emit time, like the floor: an edit between two live jobs is
+        the one the next job runs with."""
+        return float(self.pika_dedup_spin.value())
+
     def show_pika_live(self, text: str) -> None:
         """Says how the live reconstruction is going: how many periods it has,
         how many points came back, or why nothing did. Sends nothing.
@@ -550,6 +626,19 @@ class CameraPanel(QWidget):
         darker."""
         self.depth_view.show_image(left)
         self.rgb_view.show_image(right)
+
+    def show_pika_color(self, image) -> None:
+        """The Pika's colour camera's newest frame. The pane shows on the first
+        frame: a Pika whose colour node never came up has no pane to miss, and
+        one that did says so by having a picture in it."""
+        self.pika_color_view.show()
+        self.pika_color_view.show_image(image)
+
+    def hide_pika_color(self) -> None:
+        """The Pika is not in use: its colour pane goes away with the rest of
+        its readouts."""
+        self.pika_color_view.hide()
+        self.pika_color_view.clear()
 
     def set_pika_feed_titles(self, difference: bool, ordering: str = "",
                              slots: tuple[int, int] | None = None) -> None:
@@ -631,6 +720,8 @@ class CameraPanel(QWidget):
     def clear_feeds(self) -> None:
         self.depth_view.clear()
         self.rgb_view.clear()
+        self.pika_color_view.hide()
+        self.pika_color_view.clear()
 
 
 @dataclass(eq=False)

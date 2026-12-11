@@ -69,6 +69,23 @@ def clean_preview():
     }
 
 
+def fake_color_jpeg(height=6, width=8):
+    """A real JPEG the way the Pika's colour node delivers one: bytes the log
+    writes as they arrived. Pillow encodes it here the way the camera's
+    firmware does there, so the fixture is a genuine JPEG and not a marker
+    stub - the log's contract is that the file on disk is the frame it was
+    given, byte for byte."""
+    import io
+
+    from PIL import Image
+
+    rng = np.random.default_rng(3)
+    array = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
+    buffer = io.BytesIO()
+    Image.fromarray(array).save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
 class DebugLogReplayTests(unittest.TestCase):
     """What the logger writes, the offline tools read - unchanged."""
 
@@ -144,6 +161,53 @@ class DebugLogReplayTests(unittest.TestCase):
         self.assertEqual(record["event"], "result")
         self.assertEqual(record["matched"], 7)
         self.assertNotIn("recording", record)
+
+    def test_the_temporal_gate_hold_list_rides_in_the_record(self):
+        # The gate's withhold list is part of the result, so the log line says
+        # which lines a job's cloud left out and at what reference - the
+        # observable trail for "the distance between the lines jumped".
+        log = pika_debug_log.LiveDebugLog(root=self.root)
+        preview = clean_preview()
+        preview["result"]["temporal_dropped"] = [
+            {"identity": "line-3", "column": 771.0, "depth_mm": 184.0,
+             "held_mm": 216.0, "n": 12}]
+        log.log_result(self.periods, "some/cal.json", preview, 0.2,
+                       stereo_floor=25.0)
+        session = log.session_dir
+        import json
+        record = json.loads((session / "log.jsonl").read_text().strip())
+        self.assertEqual(record["temporal_dropped"],
+                         [{"identity": "line-3", "column": 771.0,
+                           "depth_mm": 184.0, "held_mm": 216.0, "n": 12}])
+        self.assertEqual(record["stereo_floor"], 25.0)
+
+    def test_the_matcher_settings_and_illumination_ride_in_the_record(self):
+        # The floor, the dedup radius and the light preset are what a job ran
+        # with; a log line carrying them ties a result to the exact matcher
+        # settings and illumination it was produced under.
+        log = pika_debug_log.LiveDebugLog(root=self.root)
+        log.log_result(self.periods, "some/cal.json", clean_preview(), 0.2,
+                       stereo_floor=25.0, stereo_dedup=10.0,
+                       illumination="line-mode-0")
+        session = log.session_dir
+        import json
+        record = json.loads((session / "log.jsonl").read_text().strip())
+        self.assertEqual(record["stereo_floor"], 25.0)
+        self.assertEqual(record["stereo_dedup"], 10.0)
+        self.assertEqual(record["illumination"], "line-mode-0")
+
+    def test_a_fan_result_logs_null_matcher_settings_but_keeps_the_light(self):
+        # Fan jobs carry no floor or dedup, but the light they ran under is
+        # still worth a log line.
+        log = pika_debug_log.LiveDebugLog(root=self.root)
+        log.log_result(self.periods, "some/cal.json", clean_preview(), 0.2,
+                       illumination="speckle-lit")
+        session = log.session_dir
+        import json
+        record = json.loads((session / "log.jsonl").read_text().strip())
+        self.assertIsNone(record["stereo_floor"])
+        self.assertIsNone(record["stereo_dedup"])
+        self.assertEqual(record["illumination"], "speckle-lit")
 
     def test_a_clean_result_keeps_frames_when_preview_frames_are_asked_for(
             self):
@@ -326,6 +390,77 @@ class DebugLogReplayTests(unittest.TestCase):
         self.assertEqual(record["event"], "failure")
         self.assertEqual(record["reason"], "ValueError: bad shape")
 
+    def test_a_color_frame_rides_in_the_recording(self):
+        """The scene beside the numbers: the colour node's JPEG, written as
+        it arrived, named by the manifest and by the log line."""
+        log = pika_debug_log.LiveDebugLog(root=self.root)
+        jpeg = fake_color_jpeg()
+        log.log_result(self.periods, "some/cal.json", warned_preview(), 0.3,
+                       slots=self.slots, color=jpeg)
+        session = log.session_dir
+        self.assertEqual(log.last_error, "")
+        import json
+        record = json.loads((session / "log.jsonl").read_text())
+        self.assertEqual(record["event"], "result")
+        directory = session / record["recording"]
+        self.assertEqual((directory / "color.jpg").read_bytes(), jpeg,
+                         "the frame must be the JPEG as delivered, not a "
+                         "re-encoding of it")
+        manifest = json.loads((directory / "manifest.json").read_text())
+        self.assertEqual(manifest["color"], "color.jpg")
+        self.assertEqual(record["color"], f"{record['recording']}/color.jpg")
+
+    def test_no_color_frame_keeps_no_picture_and_says_nothing(self):
+        """A unit with no colour node - or one that has not delivered yet -
+        records exactly what it recorded before: no picture, no error, no
+        mention of one."""
+        log = pika_debug_log.LiveDebugLog(root=self.root)
+        log.log_result(self.periods, "some/cal.json", warned_preview(), 0.3,
+                       slots=self.slots)
+        session = log.session_dir
+        self.assertEqual(log.last_error, "")
+        import json
+        record = json.loads((session / "log.jsonl").read_text())
+        self.assertNotIn("color", record)
+        directory = session / record["recording"]
+        self.assertFalse((directory / "color.jpg").exists())
+        manifest = json.loads((directory / "manifest.json").read_text())
+        self.assertNotIn("color", manifest)
+
+    def test_a_frame_that_is_not_a_jpeg_is_said_and_skipped(self):
+        """A malformed frame is a line in last_error and no file, not a
+        failure of the recording: the frames are the evidence, the picture
+        is not required for them to mean anything."""
+        log = pika_debug_log.LiveDebugLog(root=self.root)
+        log.log_result(self.periods, "some/cal.json", warned_preview(), 0.3,
+                       slots=self.slots, color=b"\x00\x01 not a JPEG at all")
+        session = log.session_dir
+        self.assertIn("not a JPEG", log.last_error)
+        import json
+        record = json.loads((session / "log.jsonl").read_text())
+        self.assertNotIn("color", record)
+        directory = session / record["recording"]
+        self.assertFalse((directory / "color.jpg").exists())
+        # The recording itself stands and replays.
+        found, rejects, _summary = pika_replay.observations(
+            pika_replay.load_recording(str(directory)))
+        self.assertEqual(rejects, [])
+        self.assertEqual(len(found), len(self.periods))
+
+    def test_a_failure_keeps_its_color_frame(self):
+        """A refusal is the likeliest thing worth seeing the scene of."""
+        log = pika_debug_log.LiveDebugLog(root=self.root)
+        jpeg = fake_color_jpeg()
+        log.log_failure(self.periods, "some/cal.json", "ValueError: bad shape",
+                        slots=self.slots, color=jpeg)
+        session = log.session_dir
+        import json
+        record = json.loads((session / "log.jsonl").read_text())
+        self.assertEqual(record["event"], "failure")
+        directory = session / record["recording"]
+        self.assertEqual((directory / "color.jpg").read_bytes(), jpeg)
+        self.assertEqual(record["color"], f"{record['recording']}/color.jpg")
+
     def test_repeated_notes_log_once(self):
         log = pika_debug_log.LiveDebugLog(root=self.root)
         for _ in range(50):
@@ -377,6 +512,65 @@ class DebugLogReplayTests(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertEqual(len((second / "log.jsonl").read_text().splitlines()), 1)
         self.assertTrue((second / "README.txt").is_file())
+
+    # -- automatic frame sampling (`--sample-frames HZ`) -------------------
+
+    def test_sampling_keeps_frames_for_a_clean_result(self):
+        # Sampling makes a *clean* result keep its periods too, so a session
+        # that "looks fine" still leaves pixels to look at. The first sample
+        # is due immediately. keep_preview_frames=False pins the cause to the
+        # sampler, not the environment variable.
+        log = pika_debug_log.LiveDebugLog(root=self.root, sample_hz=0.5,
+                                          keep_preview_frames=False)
+        session, recording = self.preview_saved(log, clean_preview())
+        self.assertIn('"recording"', (session / "log.jsonl").read_text())
+
+    def test_sampling_is_rate_limited(self):
+        # At 0.5 Hz at most one recording per 2 s: two clean results back to
+        # back keep a single frame set. Both still log a line.
+        log = pika_debug_log.LiveDebugLog(root=self.root, sample_hz=0.5,
+                                          keep_preview_frames=False)
+        log.log_result(self.periods, "some/cal.json", clean_preview(), 0.1)
+        log.log_result(self.periods, "some/cal.json", clean_preview(), 0.1)
+        session = log.session_dir
+        self.assertEqual(len(list(session.glob("frames-*"))), 1)
+        self.assertEqual(len((session / "log.jsonl").read_text().splitlines()), 2)
+
+    def test_sampling_resumes_after_the_interval(self):
+        # A clean result more than 1/hz seconds after the last sampled one is
+        # written again. The clock is patched so the test does not wait.
+        from unittest import mock
+        log = pika_debug_log.LiveDebugLog(root=self.root, sample_hz=0.5,
+                                          keep_preview_frames=False)  # 2 s window
+        clock = {"t": 100.0}
+        with mock.patch.object(pika_debug_log.time, "monotonic",
+                               side_effect=lambda: clock["t"]):
+            log.log_result(self.periods, "some/cal.json", clean_preview(), 0.1)
+            clock["t"] = 100.5   # 0.5 s later: still inside the 2 s window
+            log.log_result(self.periods, "some/cal.json", clean_preview(), 0.1)
+            clock["t"] = 102.5   # 2.5 s after the first sample: due again
+            log.log_result(self.periods, "some/cal.json", clean_preview(), 0.1)
+        session = log.session_dir
+        self.assertEqual(len(list(session.glob("frames-*"))), 2)
+        self.assertEqual(len((session / "log.jsonl").read_text().splitlines()), 3)
+
+    def test_sampling_keeps_about_a_minute_of_history(self):
+        # The retention cap is raised to cover SAMPLE_WINDOW_S at the sample
+        # rate: 0.5 Hz * 60 s = 30 recordings, 1 Hz = 60 - not the default 6.
+        self.assertEqual(
+            pika_debug_log.LiveDebugLog(root=self.root,
+                                        sample_hz=0.5)._max_recordings, 30)
+        self.assertEqual(
+            pika_debug_log.LiveDebugLog(root=self.root,
+                                        sample_hz=1.0)._max_recordings, 60)
+
+    def test_no_sampling_by_default(self):
+        # Without --sample-frames a clean result keeps no frames (existing
+        # behaviour) and the retention cap is unchanged.
+        log = pika_debug_log.LiveDebugLog(root=self.root)
+        self.assertIsNone(log._sample_hz)
+        self.assertEqual(log._max_recordings,
+                         pika_debug_log.DEFAULT_MAX_RECORDINGS)
 
 
 class ReconPairTests(unittest.TestCase):

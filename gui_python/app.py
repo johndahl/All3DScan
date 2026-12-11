@@ -192,7 +192,11 @@ class ScanWorker(QObject):
         when there is nothing: the window waits for the scanner rather than
         offering a scan of made-up depth. open_pop4() opens a POP 4 to scan
         with; open_pika() opens a Pika to look through, which is not the same
-        thing and is never used for scanning."""
+        thing and is never used for scanning. The Pika's colour camera is not
+        opened here at all: the window grabs one frame from it at the start of
+        each debug-log session and lets the node go in between, because a
+        continuously running colour capture was measured (2026-12-09) to make
+        the projected laser lines flicker."""
         super().__init__()
         self._mock = self._sensor = sensor
         self._open_pop4 = open_pop4
@@ -728,6 +732,21 @@ class LiveReconstructWorker(QObject):
     thread is not queued behind it; still one job at a time, because a
     second job would only wait behind the first anyway."""
 
+    def __init__(self) -> None:
+        super().__init__()
+        # The temporal gate that holds live stereo lines to their recent
+        # depths. Built lazily in reconstruct_stereo (pika_preview is
+        # imported on use, like the rest of that module), so it starts as
+        # None; its state spans the session's jobs and the window resets it
+        # when a live session starts. Touched only from this worker's thread.
+        self._temporal_gate = None
+        # The session's auto stereo floor (pika_floor) and the scene p99 it
+        # was picked at. None until the first auto job resolves one; cleared
+        # with the temporal gate when a live session starts. Touched only
+        # from this worker's thread.
+        self._auto_floor = None
+        self._auto_p99 = 0.0
+
     # The token the job was sent with, the preview dict, and how long it took.
     reconstructed = pyqtSignal(object, object, float)
     failed = pyqtSignal(object, str)  # the token, and what went wrong
@@ -788,6 +807,74 @@ class LiveReconstructWorker(QObject):
             self.failed.emit(token, describe(exc))
             return
         self.reconstructed.emit(token, preview, time.perf_counter() - start)
+
+    @pyqtSlot(object, object, object, object)
+    def reconstruct_stereo(self, token, periods, min_signal,
+                           track_dedup_px=None) -> None:
+        """One live line-stereo job: the periods' two exposure-slot views,
+        averaged and matched across the rig baseline.
+
+        Stereo needs no fan calibration - the rig is embedded in the engine
+        (`PikaStereo::from_resource`) - and no per-camera routing: the pairs
+        arrive slot-ordered (the window refuses a period it cannot slot-
+        order), so each side of every period is already one IR camera's
+        view. `min_signal` is the operator's floor knob, read once at emit
+        time: weak-return scenes (painted metal, dark targets) trace
+        nothing at 60 and need it lower (measured 2026-12-08). None means
+        Auto - the scene picks its own floor (`pika_floor`); the choice is
+        a property of the scene and the scene holds for a session, so it
+        is cached here and the ladder re-run only when p99 drifts
+        (pika_floor.P99_DRIFT): the first job pays for it, the rest ride
+        on it. Same two
+        signals as the fan job, so the window's answer path is shared. The
+        session's `StereoTemporalGate` (built on first use) is applied inside,
+        so a line whose depth jumps while its column holds is withheld from the
+        cloud; the window resets it when a live session starts."""
+        start = time.perf_counter()
+        try:
+            # Imported here, not at the top of the file, as in reconstruct().
+            import pika_preview
+
+            if self._temporal_gate is None:
+                self._temporal_gate = pika_preview.StereoTemporalGate()
+            # Auto floor: resolve the cached scene choice before the job, so
+            # a stable scene costs no ladder at all. The cache is fed from
+            # the floor the preview reports back - the floor the job actually
+            # ran with.
+            auto_p99 = None
+            if min_signal is None and periods:
+                import pika_floor
+                _view_a, _view_b, counts = pika_preview.average_periods(periods)
+                if counts:
+                    auto_p99 = pika_floor.scene_p99(_view_a, _view_b)
+                    if (self._auto_floor is not None
+                            and abs(auto_p99 - self._auto_p99)
+                            <= pika_floor.P99_DRIFT):
+                        min_signal = self._auto_floor
+            preview = pika_preview.preview_for_stereo_periods(
+                periods, min_signal=min_signal,
+                temporal_gate=self._temporal_gate,
+                track_dedup_px=track_dedup_px)
+            if auto_p99 is not None:
+                used = (preview.get("result") or {}).get("stereo_floor")
+                if used is not None:
+                    self._auto_floor = float(used)
+                    self._auto_p99 = auto_p99
+        except BaseException as exc:  # as in ScanWorker.capture()
+            self.failed.emit(token, describe(exc))
+            return
+        self.reconstructed.emit(token, preview, time.perf_counter() - start)
+
+    @pyqtSlot()
+    def reset_temporal(self) -> None:
+        """Forget the temporal gate's tracked lines and this session's auto
+        floor choice, so a new live session starts with no depth history and
+        re-picks the floor for its own scene. Queued onto this worker's
+        thread like the jobs, so it never races a job in flight."""
+        if self._temporal_gate is not None:
+            self._temporal_gate.reset()
+        self._auto_floor = None
+        self._auto_p99 = 0.0
 
 
 class FusionWorker(QObject):
@@ -891,6 +978,12 @@ class MainWindow(QMainWindow):
     simplify_requested = pyqtSignal(object)  # SimplifyJob
     live_reconstruct_requested = pyqtSignal(
         object, object, object, object, object, object)  # token, periods, calibration, illumination, distance, camera_bits
+    live_stereo_requested = pyqtSignal(
+        object, object, object,
+        object)  # token, periods (slot0, slot1 pairs), signal floor (None = auto), trace-dedup px
+    #: Clears the live worker's temporal gate when a new live session starts,
+    #: so depth history from a previous session cannot carry over.
+    live_reset_temporal = pyqtSignal()
     #: A level difference (in camera counts) big enough to say which of a Pika
     #: period's two buffers is the darker one. Below this, the app keeps the
     #: order it last had rather than letting sensor noise swap the panes.
@@ -956,6 +1049,13 @@ class MainWindow(QMainWindow):
     # period, 16 periods are ~0.27 s of history at 60 fps and the gap only has
     # to cover the GUI's breath, not the data's.
     LIVE_RECON_GAP_S = 0.05
+
+    #: The stereo floor `--pika` starts live line-stereo at. 0 means Auto:
+    #: the scene picks its own floor (`gui_python/pika_floor.py`) - measured
+    #: 2026-12-09, a constant is wrong on every scene tested (the dark-box
+    #: bench wants 30, brighter scenes ~50, and no statistic predicts which).
+    #: The spin accepts 0-255 for anyone who wants to pin one.
+    AUTOSTART_PIKA_FLOOR = 0
 
     TARGET_FPS = 30
     # Between scans the cameras stay live, so the scanner can be aimed and
@@ -1030,7 +1130,8 @@ class MainWindow(QMainWindow):
     FLASH_MS = 120
 
     def __init__(self, sensor=None, open_pop4=None, pop4_present=None,
-                 open_pika=None) -> None:
+                 open_pika=None, open_pika_color=None, sample_hz=None,
+                 autostart_pika=None) -> None:
         """The POP 4 is the scanner it can take a scan from: the window opens
         one as soon as it is on the bus, and waits for it when there is none.
         The Pika is a scanner it can look through and not scan with, and says
@@ -1041,7 +1142,10 @@ class MainWindow(QMainWindow):
         tests; passing one adds it to the scanner list. open_pop4() opens a
         POP 4 and pop4_present() says if one is plugged in (engine.Pop4Sensor
         and engine.pop4_present unless given); open_pika() opens a Pika
-        (engine.PikaSensor unless given)."""
+        (engine.PikaSensor unless given), and open_pika_color() opens the
+        Pika's colour camera (engine.PikaColorSensor unless given) to grab one
+        frame from at the start of each debug-log session: a raise, or a None
+        back, leaves the window with its infrared stream and no colour frame."""
         super().__init__()
         self.setWindowTitle("All3DScan")
         self.resize(1440, 900)
@@ -1147,6 +1251,15 @@ class MainWindow(QMainWindow):
         # reconstruct with, and the last cloud kept for "stop / keep frame".
         self._live_recon_active = False
         self._live_recon_busy = False
+        #: What a running live session reconstructs: line-stereo across the
+        #: two cameras (True) or the fan calibration (False). The camera
+        #: panel's toggle sets it; the fan path is the default and stays so.
+        self._live_stereo = False
+        #: `--pika`: go straight into live line-stereo once the Pika is open.
+        #: `_pika_autostarted` keeps the one-time settings from re-running on
+        #: the illumination read-backs `_show_pika` receives afterwards.
+        self._want_pika_autostart = bool(autostart_pika)
+        self._pika_autostarted = False
         self._live_periods: deque = deque(maxlen=self.LIVE_PERIOD_WINDOW)
         #: The device's (darker_tag, lit_tag) for each kept period, when the
         #: device tagged it - kept index-aligned with `_live_periods` so a
@@ -1162,7 +1275,7 @@ class MainWindow(QMainWindow):
         #: result in debug_logs/<session>/log.jsonl, plus the periods of
         #: every warned result as a replayable recording. See
         #: pika_debug_log.
-        self._debug_log = pika_debug_log.LiveDebugLog()
+        self._debug_log = pika_debug_log.LiveDebugLog(sample_hz=sample_hz)
         self._live_seen = 0  # periods arrived since live started, usable or not
         self._last_live_recon = 0.0
         self._live_token = 0
@@ -1178,6 +1291,19 @@ class MainWindow(QMainWindow):
         # The colour camera's own calibration, for the overlay. None until a
         # scanner that carries it connects.
         self._color_calibration = None
+        # The Pika's colour camera's one frame for the current debug-log
+        # session, grabbed at the session's start and kept for every entry the
+        # session writes: the JPEG is written as it arrived - evidence of a
+        # scene, not input to a replay. None until a session has grabbed one,
+        # and stays None when the colour node is best-effort absent.
+        self._pika_color_jpeg = None
+        # The colour node's opener, the session counter that tells a grab's
+        # frame from a superseded one, and the short thread the grab runs on so
+        # the window never waits on the node. See _grab_session_color.
+        self._open_pika_color = (open_pika_color if open_pika_color is not None
+                                 else getattr(engine, "PikaColorSensor", None))
+        self._color_session = 0
+        self._color_grab_thread: threading.Thread | None = None
         self._scan_mode = "infrared"  # the POP 4's, as last confirmed
         self._scan_mode_asked = "infrared"
         self._thread = QThread(self)
@@ -1211,6 +1337,8 @@ class MainWindow(QMainWindow):
         self._live_worker.moveToThread(self._live_thread)
         self._live_thread.finished.connect(self._live_worker.deleteLater)
         self.live_reconstruct_requested.connect(self._live_worker.reconstruct)
+        self.live_stereo_requested.connect(self._live_worker.reconstruct_stereo)
+        self.live_reset_temporal.connect(self._live_worker.reset_temporal)
         self._live_worker.reconstructed.connect(self._on_live_reconstructed)
         self._live_worker.failed.connect(self._on_live_recon_failed)
         self._live_thread.start()
@@ -1294,6 +1422,7 @@ class MainWindow(QMainWindow):
         camera.pika_difference.toggled.connect(self._on_pika_difference)
         camera.pika_calibration_requested.connect(self._on_pika_calibration)
         camera.pika_live_toggled.connect(self._on_pika_live_toggled)
+        camera.pika_live_stereo_toggled.connect(self._on_live_stereo_toggled)
         self._on_preset(panel.preset)
         self._show_connection(False)
 
@@ -1458,9 +1587,15 @@ class MainWindow(QMainWindow):
             tip="A Pika capture recorded by tools/pika_capture.py, reconstructed "
                 "by the offline tools and shown here. Experimental: the scale of "
                 "what it shows has not been measured on the bench.")
+        self.open_stereo_capture_item = item(
+            "Open Pika line-&stereo capture…", self.open_pika_stereo_capture,
+            tip="A two-camera Pika recording, reconstructed by matching each IR "
+                "camera's traced lines against the other's across the rig baseline. "
+                "Experimental: a separate route from the fan capture above.")
         file_menu.addAction(self.open_item)
         file_menu.addAction(self.save_item)
         file_menu.addAction(self.open_capture_item)
+        file_menu.addAction(self.open_stereo_capture_item)
         self.debug_log_item = item(
             "Open Pika live &debug log\u2026", self._open_live_debug_log,
             tip="The folder where live reconstruction logs its warnings, and "
@@ -1805,6 +1940,94 @@ class MainWindow(QMainWindow):
             self._rate = rate
             self._fps.setText(f"FPS: {self._rate:.0f}")
 
+    def _grab_session_color(self) -> None:
+        """One frame of the Pika's colour camera as context for this debug-log
+        session, and no more. A continuous colour stream was measured
+        (2026-12-09) to make the *projected* laser lines flicker - the RG node
+        plus its always-running MJPG encoder is load on the unit itself, and a
+        physical flicker is reaching the laser driver - so the node is opened,
+        given exactly one frame, and closed again, then left dormant for the
+        rest of the session. The frame is kept for every entry the session
+        writes; a unit whose colour node is held elsewhere, or has none, simply
+        logs without one. The grab runs on a short thread of its own, never the
+        GUI's, and the depth stream is untouched throughout."""
+        self._pika_color_jpeg = None
+        self._color_session += 1
+        session = self._color_session
+        # Two spellings of "no colour", kept because both are how the flicker
+        # A/B was run: ALL3DSCAN_PIKA_COLOR=0, and ALL3DSCAN_PIKA_COLOR_FPS=0 -
+        # anyone reaching for an fps knob means "off" by zero. The rate no
+        # longer paces a stream (there is none), but a zero still reads as off,
+        # so a zero can never again masquerade as "on". Every outcome prints a
+        # line, so the state is confirmed from the log rather than inferred.
+        if os.environ.get("ALL3DSCAN_PIKA_COLOR", "1") == "0":
+            print("colour frame: OFF (ALL3DSCAN_PIKA_COLOR switch)",
+                  file=sys.stderr, flush=True)
+            return
+        fps_env = os.environ.get("ALL3DSCAN_PIKA_COLOR_FPS")
+        if fps_env is not None:
+            try:
+                if int(fps_env) <= 0:
+                    print("colour frame: OFF (ALL3DSCAN_PIKA_COLOR_FPS=0; the "
+                          "rate no longer paces a stream, a zero still means "
+                          "off)", file=sys.stderr, flush=True)
+                    return
+            except ValueError:
+                pass
+        if self._open_pika_color is None:
+            return
+        self._color_grab_thread = threading.Thread(
+            target=self._grab_one_color_frame, args=(session,),
+            name="pika-color-log", daemon=True)
+        self._color_grab_thread.start()
+
+    def _grab_one_color_frame(self, session: int) -> None:
+        """Opens the colour node, takes one frame, and lets the node go - on
+        the thread this runs on, never the GUI's. The frame is kept only if
+        this session is still the one that asked for it: a device switch or a
+        newer session moves the counter, and a frame from the old session is
+        dropped rather than logged against the wrong one.
+
+        The capture is retried a few times: with the depth stream running,
+        some RG frames arrive corrupt and the engine reports them as "not a
+        JPEG" (measured 2026-12-09, roughly one frame in six), so a single
+        attempt would miss the session's frame often enough to matter. A
+        genuinely silent node exhausts the retry budget in a couple of
+        seconds on this daemon thread."""
+        sensor = None
+        jpeg = None
+        try:
+            sensor = self._open_pika_color()
+            if sensor is not None:
+                # Retry past corrupt frames: while the depth stream runs, some
+                # RG frames arrive "not a JPEG" and capture() reports them as
+                # None (measured 2026-12-09). Corrupt frames come back in a
+                # fraction of a second, so this lands on the first or second
+                # attempt far more often than not.
+                for _ in range(5):
+                    jpeg = sensor.capture(timeout_ms=1000)
+                    if jpeg is not None:
+                        break
+        except BaseException as exc:
+            print(f"the Pika's colour camera did not open for the log: "
+                  f"{describe(exc)}", file=sys.stderr, flush=True)
+        finally:
+            if sensor is not None:
+                try:
+                    sensor.close()
+                except BaseException as exc:
+                    print(f"closing the Pika's colour camera failed: "
+                          f"{describe(exc)}", file=sys.stderr, flush=True)
+        if session != self._color_session:
+            return  # a newer session, or a device switch, has moved on
+        if jpeg is None:
+            print("colour frame: none - the node gave no clean frame after "
+                  "5 tries", file=sys.stderr, flush=True)
+            return
+        self._pika_color_jpeg = bytes(jpeg)
+        print(f"colour frame: {len(jpeg)} bytes for the log",
+              file=sys.stderr, flush=True)
+
     def _on_pika_frame(self, shot: PikaPreview) -> None:
         """One frame period of the Pika's depth camera: its two buffers in the
         order the driver gave them up, and the second minus the first.
@@ -1812,6 +2035,10 @@ class MainWindow(QMainWindow):
         No points and no millimetres, and that is not the app holding something
         back: nothing decodes the laser lines these buffers are made from, which
         is why a Pika is looked through and not scanned with."""
+        if not self._pika:
+            # A frame in flight when the Pika was switched away from or lost:
+            # its buffers belong to no feed on this window any more.
+            return
         self._in_flight = False
         self._missed = 0
         self._pika_shot = shot
@@ -2206,7 +2433,7 @@ class MainWindow(QMainWindow):
             self.camera_panel.pika_live.setChecked(False)
             return
         if on:
-            if self._live_calibration is None:
+            if self._live_calibration is None and not self._live_stereo:
                 self.camera_panel.pika_live.setChecked(False)
                 self.camera_panel.show_pika_live("load a calibration first")
                 return
@@ -2215,6 +2442,12 @@ class MainWindow(QMainWindow):
             self._live_period_slots.clear()
             self._live_sent = None
             self._debug_log.new_session()
+            # One colour frame for this session's log, grabbed on its own
+            # thread: see _grab_session_color for why it is one and not a stream.
+            self._grab_session_color()
+            # A fresh session gets a fresh temporal gate: the depth history a
+            # previous session built must not judge this one's first jobs.
+            self.live_reset_temporal.emit()
             self._live_seen = 0
             self._live_recon_busy = False
             self._live_framed = False
@@ -2222,6 +2455,21 @@ class MainWindow(QMainWindow):
             self.camera_panel.show_pika_live("gathering periods…")
         else:
             self._stop_live(keep=True)
+
+    def _on_live_stereo_toggled(self, on: bool) -> None:
+        """Switches what a live session reconstructs: line-stereo across the
+        two cameras (on) or the fan calibration (off). It takes effect on the
+        next job - the periods on hand are (slot0, slot1) pairs either way,
+        so nothing gathered is wasted by the switch."""
+        self._live_stereo = on
+        if on and self._pika:
+            # Stereo needs no fan calibration, so the live button's
+            # "load a calibration first" gate does not apply while it is on.
+            self.camera_panel.pika_live.setEnabled(True)
+        if self._live_recon_active:
+            self.camera_panel.show_pika_live(
+                "live reconstruction: "
+                + ("line-stereo" if on else "fan calibration"))
 
     def _stop_live(self, keep: bool) -> None:
         """Stops accumulating and drops any result still on its way (the token
@@ -2252,7 +2500,9 @@ class MainWindow(QMainWindow):
              "Rendering state": "Raw",
              "Rendering frames": str(self._live_observations),
              "Points": f"{len(points):,} reconstructed",
-             "Scan settings": f"calibration {self._live_calibration}"},
+             "Scan settings": (f"calibration {self._live_calibration}"
+                               if not self._live_stereo
+                               else "embedded stereo rig")},
             points, colors, normals,
             warning=pika_preview.PREVIEW_WARNING)
         self.model_panel.add_model(model)
@@ -2330,12 +2580,23 @@ class MainWindow(QMainWindow):
         queued behind it."""
         if not _LIVE_RECON_JOBS:  # bench diagnostic, see panels.py's note
             return
-        if not self._live_recon_active or self._live_calibration is None:
+        if not self._live_recon_active:
+            return
+        if self._live_calibration is None and not self._live_stereo:
             return
         self._live_seen += 1
         pair, tags, why = self._pika_recon_pair(shot)
         if pair is None:
             self._note_live_rejected(shot, why)
+            return
+        if self._live_stereo and (tags is None or tags[0] == tags[1]):
+            # Stereo averages each exposure slot into one camera's view, so
+            # a period whose two buffers are not two different slots has no
+            # camera identity to average: its order was guessed from levels,
+            # and a guessed half blended into the averages is the zero-lag
+            # view that matches nothing (measured on the 2026-12-07 burst:
+            # tag-blended views column-lag 0 px, slot-ordered 217 px).
+            self._note_live_rejected(shot, "stereo-slot")
             return
         darker, lit = pair
         self._live_periods.append((darker.copy(), lit.copy()))
@@ -2360,12 +2621,31 @@ class MainWindow(QMainWindow):
         # buffers' camera identities are a guess, and routing a guess is
         # worse than not routing.
         slots = list(self._live_period_slots)
+        if self._live_stereo:
+            # Line-stereo: no calibration and no per-camera routing. Every
+            # stored period is slot-ordered (the check above), so the pairs
+            # are (slot0, slot1) - the two cameras - and the worker averages
+            # each side into one view to match across the rig baseline.
+            # 0 on the knob is Auto: the worker picks the floor per scene
+            # (pika_floor). Normalised here so 0 never reaches the engine -
+            # a floor of 0 would trace everything.
+            floor = self.camera_panel.pika_stereo_floor()
+            sent_floor = None if floor <= 0 else floor
+            dedup = self.camera_panel.pika_track_dedup()
+            self._live_sent = (list(self._live_periods), slots,
+                               "embedded stereo rig", tape, sent_floor, dedup,
+                               self._pika_state.get("preset"))
+            self.live_stereo_requested.emit(self._live_token,
+                                            list(self._live_periods),
+                                            sent_floor, dedup)
+            return
         camera_bits = None
         if slots and all(s is not None and s[0] != s[1] for s in slots):
             camera_bits = [0, 1]
         self._live_sent = (list(self._live_periods),
                            slots,
-                           str(self._live_calibration), tape)
+                           str(self._live_calibration), tape, None, None,
+                           self._pika_state.get("preset"))
         self.live_reconstruct_requested.emit(
             self._live_token, list(self._live_periods), str(self._live_calibration),
             self._live_illumination(), tape, camera_bits)
@@ -2388,6 +2668,10 @@ class MainWindow(QMainWindow):
         elif why_not == "slot":
             why = ("the lines are there but the app has not yet settled which "
                    "half is the lit one — give it a few more periods")
+        elif why_not == "stereo-slot":
+            why = ("the lines are there, but this period's two buffers are not "
+                   "two different exposure slots - line-stereo averages slots, "
+                   "and a guessed half would blend the two cameras together")
         else:
             why = "cannot tell the lit half from the ambient one"
         self._debug_log.log_note(why, seen=self._live_seen)
@@ -2419,11 +2703,23 @@ class MainWindow(QMainWindow):
             self._live_rate = rate
             self._live_fps.setText(f"3D: {self._live_rate:.1f}/s")
         if self._live_sent is not None:
-            sent_periods, sent_slots, sent_calibration, sent_tape = \
-                self._live_sent
+            sent_periods, sent_slots, sent_calibration, sent_tape, \
+                sent_floor, sent_dedup, sent_preset = self._live_sent
             self._debug_log.log_result(sent_periods, sent_calibration,
                                        preview, seconds, slots=sent_slots,
-                                       tape=sent_tape)
+                                       tape=sent_tape,
+                                       # The floor the job actually ran
+                                       # with: Auto resolves to a number
+                                       # inside the preview, and the log
+                                       # should say that number, not the
+                                       # knob's 0.
+                                       stereo_floor=(preview.get("result")
+                                                     or {}).get(
+                                                         "stereo_floor",
+                                                         sent_floor),
+                                       stereo_dedup=sent_dedup,
+                                       illumination=sent_preset,
+                                       color=self._pika_color_jpeg)
         cloud = preview.get("cloud")
         if cloud is None:
             warning = preview.get("warning") or "Nothing reconstructed."
@@ -2492,7 +2788,8 @@ class MainWindow(QMainWindow):
         if self._live_sent is not None:
             sent_periods, sent_slots, sent_calibration = self._live_sent[:3]
             self._debug_log.log_failure(sent_periods, sent_calibration, reason,
-                                        slots=sent_slots)
+                                        slots=sent_slots,
+                                        color=self._pika_color_jpeg)
         self.camera_panel.show_pika_live(f"reconstruction failed: {reason}")
 
     def _open_live_debug_log(self) -> None:
@@ -3253,6 +3550,68 @@ class MainWindow(QMainWindow):
         self.viewport.show_toast(f"Previewed {name}: {preview['status']}", 5000)
         return model
 
+    def open_pika_stereo_capture(self, directory: str | Path | None = None) -> ScanModel | None:
+        """Shows what a two-camera (line-stereo) recording reconstructs to.
+
+        The stereo counterpart of `open_pika_capture`. Where that one
+        triangulates a single camera's traced lines against a calibration
+        curve, this matches each IR camera's lines against the other's
+        across the rig baseline (`pika_preview.preview_for_stereo_directory`,
+        which runs `all3dscan_engine.pika_line_stereo`). Stereo is its own
+        route - the fan capture's path is left untouched, as M13 requires.
+        The warning that comes back with the cloud is part of the result:
+        it states the coverage and median depth this recording actually
+        reached, so a weak or non-stereo pairing says so on screen.
+        """
+        if directory is None:
+            directory = QFileDialog.getExistingDirectory(
+                self, "Open Pika line-stereo capture", str(Path.home()))
+            if not directory:
+                return None
+        directory = Path(directory)
+        self.setCursor(Qt.CursorShape.WaitCursor)
+        try:
+            # Imported here rather than at the top of the file: the window
+            # should start, and be usable, without the offline tools.
+            import pika_preview
+
+            floor = self.camera_panel.pika_stereo_floor()
+            preview = pika_preview.preview_for_stereo_directory(
+                directory,
+                # 0 on the knob is Auto (pika_floor): the recording's own
+                # scene picks the floor.
+                min_signal=None if floor <= 0 else floor,
+                track_dedup_px=self.camera_panel.pika_track_dedup())
+        except (OSError, ValueError, ImportError) as exc:
+            print(f"previewing {directory} failed: {describe(exc)}",
+                  file=sys.stderr, flush=True)
+            QMessageBox.warning(self, "Could not preview that capture", str(exc))
+            return None
+        finally:
+            self.unsetCursor()
+
+        cloud = preview["cloud"]
+        if cloud is None:
+            points = colors = normals = None
+        else:
+            points, colors, normals, _fit = cloud
+        self._scans += 1
+        name = directory.name or f"Capture {self._scans:02d}"
+        model = ScanModel(name, preview["properties"], points, colors, normals,
+                          preview=(preview["difference"], preview["overlay"]),
+                          warning=preview["warning"],
+                          empty_note="nothing reconstructed")
+        self._shown_model = None
+        self.left.setCurrentWidget(self.model_panel)
+        self.viewport.set_stage(scanning=False)
+        self.model_panel.add_model(model)
+        print(f"{name}: Pika line-stereo preview of {directory} \u2014 {preview['status']}"
+              + (f", {len(model.points):,} points" if model.points is not None else "")
+              + (f", {len(preview['problems'])} problem(s)" if preview["problems"] else ""),
+              flush=True)
+        self.viewport.show_toast(f"Previewed {name}: {preview['status']}", 5000)
+        return model
+
     def _as_millimetres(self, path: Path, points, extent) -> np.ndarray:
         """Scans are in millimetres here. A file written in metres measures
         a thousand times too small, which is plain enough to see, so ask
@@ -3367,6 +3726,7 @@ class MainWindow(QMainWindow):
         self._look_for_scanners()
         present = bool(self._pop4_present())
         self.scan_panel.set_pop4_present(present or self.scan_panel.pop4)
+        self._autostart_pika()
         if self._pop4 and self._absent_ticks >= self.ABSENT_LOOKS and not self._connecting:
             # Unplugged between scans, where no capture is running to notice.
             self._on_sensor_lost("it is no longer on the USB bus")
@@ -3454,16 +3814,66 @@ class MainWindow(QMainWindow):
         self._apply_pika_feed_titles()
         self.pika_requested.emit()
 
+    def _autostart_pika(self) -> None:
+        """What `--pika` asks for: go straight into a live line-stereo session
+        on the Pika - stereo reconstruction at floor 25 under the line-mode-0
+        pattern - without anyone touching the panel.
+
+        The Pika takes a moment to show on the bus and a moment more to open,
+        so this runs from the presence poll and from the open itself and does
+        whatever the current state allows:
+
+        - not connected yet and the Pika is on the device list: pick it, which
+          starts the open the same way a manual choice does;
+        - connected: set the floor, switch to line-stereo, ask for the
+          line-mode-0 pattern and start reconstructing. Once - the flag stops
+          it re-running on the illumination read-backs `_show_pika` gets after.
+        """
+        if not self._want_pika_autostart or self._pika_autostarted:
+            return
+        if self._pika:
+            self._pika_autostarted = True
+            self.camera_panel.pika_floor_spin.setValue(self.AUTOSTART_PIKA_FLOOR)
+            self.camera_panel.pika_live_stereo.setChecked(True)
+            preset_at = self.camera_panel.pika_preset.findData("line-mode-0")
+            if preset_at >= 0:
+                self.camera_panel.pika_preset.setCurrentIndex(preset_at)
+                self._on_pika_preset("line-mode-0")
+            self.camera_panel.pika_live.setChecked(True)
+            floor = self.AUTOSTART_PIKA_FLOOR
+            print(f"--pika: live line-stereo started at floor "
+                  f"{'Auto (the scene picks its own)' if floor <= 0 else floor}"
+                  f" (line-mode-0)", flush=True)
+            return
+        device_at = self.scan_panel.device.findData("pika")
+        if device_at >= 0 and self.scan_panel.device.currentIndex() != device_at:
+            self.scan_panel.device.setCurrentIndex(device_at)
+
     def _clear_pika(self) -> None:
         """Takes the Pika's controls out of the window. Its frames are not scan
         frames and its lights are not the POP 4's, so leaving its panel up over
         another scanner would suggest the two work the same way — and its feed
         captions name the Pika's two buffers rather than a POP 4's depth and
         colour cameras."""
+        # The flag goes first and here: a frame still in flight on the GUI
+        # thread when the device was switched would otherwise re-apply the
+        # Pika's feed captions over the scanner that replaced it. Every caller
+        # either already cleared this flag or is clearing it for the scanner
+        # that takes the Pika's place, so this only makes it true sooner.
+        self._pika = False
         self.camera_panel.set_pika(False)
         self.camera_panel.clear_pika()
         self.camera_panel.set_pop4_feed_titles()
+        self.camera_panel.hide_pika_color()
+        self._pika_color_jpeg = None
+        # Move the counter so a colour grab still in flight from the Pika that
+        # is going away drops its frame instead of logging it against whatever
+        # scanner replaces this one.
+        self._color_session += 1
         self._stop_live(keep=False)
+        # The panel's stereo toggle was reset without its signal firing (as
+        # the fan one is), so the flag goes with it.
+        self._live_stereo = False
         self._pika_shot = None
         self._pika_state = {}
         self._reset_pika_order()
@@ -3544,6 +3954,7 @@ class MainWindow(QMainWindow):
                   flush=True)
         self._report_pika_illumination(settings)
         self._request_frame()  # the camera comes up with the scanner
+        self._autostart_pika()
 
     def _report_pika_illumination(self, settings: dict) -> None:
         """What the unit's emitters answered with, in the terminal.
@@ -3773,6 +4184,11 @@ class MainWindow(QMainWindow):
             if thread.isRunning():
                 thread.quit()
                 thread.wait()
+        if self._color_grab_thread is not None:
+            # The colour grab is a plain thread, not a QThread: let it finish -
+            # and close the colour node in its finally - before the app exits,
+            # rather than have a daemon thread killed mid-open.
+            self._color_grab_thread.join(timeout=2.0)
         self._worker.close()  # its thread has stopped, so it is safe here
 
     def closeEvent(self, event) -> None:
@@ -3903,8 +4319,21 @@ def main(argv: list[str] | None = None) -> int:
                              "band tracer, 'curves' follows the lines as they bend. "
                              "The formal decision between them is open; the live "
                              "default is stated at LIVE_TRACER.")
+    parser.add_argument("--sample-frames", nargs="?", const=0.5, default=None,
+                        type=float, metavar="HZ",
+                        help="automatically write a frame recording every 1/HZ "
+                             "seconds of a live session (HZ defaults to 0.5). "
+                             "Clean reconstructions keep their frames too, not only "
+                             "warned or refused ones; about 60 s of history is kept.")
+    parser.add_argument("--pika", action="store_true",
+                        help="connect to the Pika on startup and go straight into "
+                             "live line-stereo: stereo reconstruction at stereo floor "
+                             "25 under the line-mode-0 pattern, reconstructing as "
+                             "soon as the unit is open. If no Pika is on the bus yet, "
+                             "it waits for one to appear.")
     args, qt_args = parser.parse_known_args(argv)
     LIVE_TRACER = args.pika_tracer
+    SAMPLE_FRAMES = args.sample_frames
 
     qt_argv = [sys.argv[0], *qt_args]
     # The window system and the samples per pixel have to be settled before
@@ -3933,7 +4362,7 @@ def main(argv: list[str] | None = None) -> int:
     sys.excepthook = report_unhandled
     # The smoke test runs with no one watching, so it scans the stand-in.
     mock = engine.MockDepthSensor(640, 480, seed=0) if args.mock or args.smoke_test else None
-    window = MainWindow(mock)
+    window = MainWindow(mock, sample_hz=SAMPLE_FRAMES, autostart_pika=args.pika)
     window.viewport.use_graphics(chosen)
     window.show()
     if args.smoke_test:
