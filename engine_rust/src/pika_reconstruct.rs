@@ -213,7 +213,7 @@ impl Calibration {
             None => {
                 return Err("not a depth calibration written by pika_depth.py \
                            (no \"lines\" in it)"
-                    .to_string())
+                    .to_string());
             }
             Some(lines) => lines,
         };
@@ -248,10 +248,7 @@ impl Calibration {
                 })?;
             cameras.push(CameraCal {
                 name: json_string(camera.get("name")).unwrap_or_default(),
-                lines: camera
-                    .get("lines")
-                    .map(parse_lines)
-                    .unwrap_or_default(),
+                lines: camera.get("lines").map(parse_lines).unwrap_or_default(),
                 intrinsics: Some(intrinsics),
                 distances,
             });
@@ -293,10 +290,22 @@ fn parse_lines(lines_value: &Value) -> Vec<LineFit> {
             identity_index: identity_index(&identity),
             identity,
             coefficients,
-            along_centre: line.get("along_centre").and_then(Value::as_f64).unwrap_or(0.0),
-            along_scale: line.get("along_scale").and_then(Value::as_f64).unwrap_or(1.0),
-            along_min: line.get("along_min").and_then(Value::as_f64).unwrap_or(f64::NEG_INFINITY),
-            along_max: line.get("along_max").and_then(Value::as_f64).unwrap_or(f64::INFINITY),
+            along_centre: line
+                .get("along_centre")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            along_scale: line
+                .get("along_scale")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0),
+            along_min: line
+                .get("along_min")
+                .and_then(Value::as_f64)
+                .unwrap_or(f64::NEG_INFINITY),
+            along_max: line
+                .get("along_max")
+                .and_then(Value::as_f64)
+                .unwrap_or(f64::INFINITY),
             along_support: support,
         });
     }
@@ -372,7 +381,10 @@ pub fn settings_match(scene: Option<&str>, calibration: Option<&str>) -> bool {
         return false;
     }
     let empty = serde_json::Map::new();
-    let scene_read = scene.get("as_read_back").and_then(Value::as_object).unwrap_or(&empty);
+    let scene_read = scene
+        .get("as_read_back")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
     let calibration_read = calibration
         .get("as_read_back")
         .and_then(Value::as_object)
@@ -386,18 +398,18 @@ pub fn settings_match(scene: Option<&str>, calibration: Option<&str>) -> bool {
         return scene_read.is_empty() && calibration_read.is_empty();
     }
     shared.iter().all(|key| {
-            // IR exposure (2026) is exempt from the equality: operator
-            // decision 2026-12-05. The scene's light tracks the
-            // exposure slider on this unit, the slider is a working
-            // control (BENCH-02 fitted and validated a whole depth
-            // fit at exposure 300), and locking scenes to the
-            // calibration's exposure would lock out the only light
-            // knob this hardware has. The exemption is from the
-            // equality, not a claim of exposure immunity - BENCH-09
-            // measures that. The gate still separates experiments on
-            // the preset and on every emitter gate both sides report.
-            *key == "2026" || scene_read.get(*key) == calibration_read.get(*key)
-        })
+        // IR exposure (2026) is exempt from the equality: operator
+        // decision 2026-12-05. The scene's light tracks the
+        // exposure slider on this unit, the slider is a working
+        // control (BENCH-02 fitted and validated a whole depth
+        // fit at exposure 300), and locking scenes to the
+        // calibration's exposure would lock out the only light
+        // knob this hardware has. The exemption is from the
+        // equality, not a claim of exposure immunity - BENCH-09
+        // measures that. The gate still separates experiments on
+        // the preset and on every emitter gate both sides report.
+        *key == "2026" || scene_read.get(*key) == calibration_read.get(*key)
+    })
 }
 
 /// A traced line as the reconstruction sees it: its rank, its refined
@@ -459,14 +471,14 @@ pub fn min_line_spacing(lines: &[LineFit]) -> Option<f64> {
     if lines.len() < 2 {
         return None;
     }
-    let supports: Vec<(f64, f64)> = lines
-        .iter()
-        .filter_map(|line| line.along_support)
-        .collect();
+    let supports: Vec<(f64, f64)> = lines.iter().filter_map(|line| line.along_support).collect();
     if supports.is_empty() {
         return None;
     }
-    let low = supports.iter().map(|s| s.0).fold(f64::NEG_INFINITY, f64::max);
+    let low = supports
+        .iter()
+        .map(|s| s.0)
+        .fold(f64::NEG_INFINITY, f64::max);
     let high = supports.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
     if !(high > low) {
         return None;
@@ -528,7 +540,11 @@ fn assign_tracks_to_lines(
             continue;
         }
         if let Some((along, across)) = track_representative(track) {
-            representatives.push(Representative { across, along, index });
+            representatives.push(Representative {
+                across,
+                along,
+                index,
+            });
         }
     }
     if representatives.is_empty() || representatives.len() > ordered.len() {
@@ -577,7 +593,10 @@ fn assign_tracks_to_lines(
             return None;
         };
         if let Some(line_index) = line_index {
-            matched.insert(representatives[row - 1].index, ordered[line_index].identity.clone());
+            matched.insert(
+                representatives[row - 1].index,
+                ordered[line_index].identity.clone(),
+            );
         }
         row = previous_row;
         slot = previous_slot;
@@ -658,9 +677,7 @@ pub fn match_tracks_to_lines(
                 && (shape_at(ordered[index], along) + offset - across).abs() <= tolerance
             {
                 residual += (shape_at(ordered[index], along) + offset - across).abs();
-                implied.push(
-                    ordered[index].coefficients.get(1).copied().unwrap_or(0.0) / offset,
-                );
+                implied.push(ordered[index].coefficients.get(1).copied().unwrap_or(0.0) / offset);
                 assignment.push((track_index, Some(ordered[index].identity.clone())));
                 index += 1;
             } else {
@@ -771,7 +788,7 @@ fn surface_prior_gap(median: f64, prior: Option<(f64, f64)>) -> f64 {
             } else {
                 0.0
             }
-        },
+        }
     }
 }
 
@@ -876,7 +893,7 @@ fn walk_one_surface(
                     surface_prior_gap(candidate.median, prior)
                         < surface_prior_gap(current.median, prior)
                 }
-            },
+            }
         };
         if take {
             best = Some(candidate);
@@ -918,9 +935,7 @@ pub fn match_tracks_multi_surface(
     let mut remaining: Vec<(usize, &TrackedLine)> = tracks
         .iter()
         .enumerate()
-        .filter(|(_index, track)| {
-            !track.rows.is_empty() && track_representative(track).is_some()
-        })
+        .filter(|(_index, track)| !track.rows.is_empty() && track_representative(track).is_some())
         .collect();
     let mut decoded: BTreeMap<usize, String> = BTreeMap::new();
     let mut surfaces: Vec<f64> = Vec::new();
@@ -936,8 +951,7 @@ pub fn match_tracks_multi_surface(
                 surfaces.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
             ))
         };
-        let Some(round) = walk_one_surface(&remaining, &ordered, tolerance, gate, prior,
-                                           tape_mm)
+        let Some(round) = walk_one_surface(&remaining, &ordered, tolerance, gate, prior, tape_mm)
         else {
             // This surface placed nothing. Keep what the earlier
             // rounds placed; the rest drops (fix 2).
@@ -1051,8 +1065,18 @@ pub struct Reconstruction {
 /// lines running top to bottom and a column for lines running left to
 /// right, and swapping fx/fy and cx/cy against it puts a horizontal
 /// scale on the vertical axis.
-pub fn to_xyz(intrinsics: &Intrinsics, axis: &str, along: f64, across: f64, depth: f64) -> (f64, f64, f64) {
-    let (row, column) = if axis == "vertical" { (along, across) } else { (across, along) };
+pub fn to_xyz(
+    intrinsics: &Intrinsics,
+    axis: &str,
+    along: f64,
+    across: f64,
+    depth: f64,
+) -> (f64, f64, f64) {
+    let (row, column) = if axis == "vertical" {
+        (along, across)
+    } else {
+        (across, along)
+    };
     (
         (column - intrinsics.cx) * depth / intrinsics.fx,
         (row - intrinsics.cy) * depth / intrinsics.fy,
@@ -1114,10 +1138,7 @@ pub fn check_intrinsics(intrinsics: &Intrinsics, width: usize, height: usize) ->
     if (intrinsics.width as i64, intrinsics.height as i64) != (width as i64, height as i64) {
         problems.push(format!(
             "the intrinsics were read at {}x{} and this recording is {}x{}",
-            intrinsics.width as i64,
-            intrinsics.height as i64,
-            width,
-            height
+            intrinsics.width as i64, intrinsics.height as i64, width, height
         ));
     }
     for (key, value) in [("fx", intrinsics.fx), ("fy", intrinsics.fy)] {
@@ -1132,11 +1153,7 @@ pub fn check_intrinsics(intrinsics: &Intrinsics, width: usize, height: usize) ->
 }
 
 fn plural(count: usize) -> &'static str {
-    if count == 1 {
-        ""
-    } else {
-        "s"
-    }
+    if count == 1 { "" } else { "s" }
 }
 
 /// Reconstruct one summarized scene through one calibration.
@@ -1193,12 +1210,18 @@ pub fn reconstruct(
             calibration.axis.as_deref().unwrap_or("None")
         ));
     }
-    if !settings_match(settings_signature, calibration.settings_signature.as_deref()) {
+    if !settings_match(
+        settings_signature,
+        calibration.settings_signature.as_deref(),
+    ) {
         problems.push(format!(
             "this scene was taken at different device settings than the \
              calibration ({} against {})",
             settings_signature.unwrap_or("unreadable"),
-            calibration.settings_signature.as_deref().unwrap_or("unreadable")
+            calibration
+                .settings_signature
+                .as_deref()
+                .unwrap_or("unreadable")
         ));
     }
     let tracks = tracked_lines(summary);
@@ -1209,11 +1232,13 @@ pub fn reconstruct(
     // problem instead of crashing, which is the better failure for a
     // file the tools did not write.
     let matcher = limits.and_then(|limits| {
-        match_tracks_multi_surface(&tracks, &calibration.lines, limits, distance_mm, None).or_else(|| {
-            // Partial credit for the refusal text: the single-surface
-            // walk's partial assignment is what the old message named.
-            match_tracks_to_lines(&tracks, &calibration.lines, limits, distance_mm)
-        })
+        match_tracks_multi_surface(&tracks, &calibration.lines, limits, distance_mm, None).or_else(
+            || {
+                // Partial credit for the refusal text: the single-surface
+                // walk's partial assignment is what the old message named.
+                match_tracks_to_lines(&tracks, &calibration.lines, limits, distance_mm)
+            },
+        )
     });
     // `by_position` reports what the matcher achieved, before any rank
     // fallback replaced a partial answer. Fix 2 (operator decision
@@ -1226,16 +1251,20 @@ pub fn reconstruct(
         .is_some_and(|pairs| pairs.iter().all(|(_index, identity)| identity.is_some()));
     let partial = matcher.is_some()
         && !matched_by_position
-        && matcher.as_ref().is_some_and(|pairs| {
-            pairs.iter().any(|(_index, identity)| identity.is_some())
-        });
+        && matcher
+            .as_ref()
+            .is_some_and(|pairs| pairs.iter().any(|(_index, identity)| identity.is_some()));
     let mut traced_ranks: Vec<String> = tracks
         .iter()
         .map(|track| format!("line-{}", track.id))
         .collect();
     traced_ranks.sort();
     traced_ranks.dedup();
-    let mut fitted_names: Vec<String> = calibration.lines.iter().map(|l| l.identity.clone()).collect();
+    let mut fitted_names: Vec<String> = calibration
+        .lines
+        .iter()
+        .map(|l| l.identity.clone())
+        .collect();
     fitted_names.sort();
     let mut rank_used = false;
     let pairs = if matched_by_position {
@@ -1278,7 +1307,11 @@ pub fn reconstruct(
                 plural(tracks.len()),
                 calibration.lines.len(),
                 traced_ranks.join(", "),
-                if calibration.lines.len() == 1 { "" } else { "'s" }
+                if calibration.lines.len() == 1 {
+                    ""
+                } else {
+                    "'s"
+                }
             ));
         }
     }
@@ -1299,10 +1332,7 @@ pub fn reconstruct(
             // depth to invert.
             continue;
         };
-        let fit = calibration
-            .lines
-            .iter()
-            .find(|line| &line.identity == id);
+        let fit = calibration.lines.iter().find(|line| &line.identity == id);
         for &(along, across) in &track.rows {
             if !along.is_finite() || !across.is_finite() {
                 continue;
@@ -1318,8 +1348,7 @@ pub fn reconstruct(
             };
             let depth = match depth_of(fit, along, across) {
                 Ok(depth) => {
-                    let outside = limits
-                        .is_some_and(|(low, high)| depth < low || depth > high);
+                    let outside = limits.is_some_and(|(low, high)| depth < low || depth > high);
                     if outside {
                         depth_estimates.push(depth);
                         rejected.push(Rejection {
@@ -1493,7 +1522,12 @@ pub fn reconstruct(
         }
     }
     Reconstruction {
-        status: if points.is_empty() { "no-points" } else { "reconstructed" }.to_string(),
+        status: if points.is_empty() {
+            "no-points"
+        } else {
+            "reconstructed"
+        }
+        .to_string(),
         points,
         rejected,
         counts,
@@ -1545,8 +1579,14 @@ pub fn reconstruct_scene(
     camera_bit: Option<i32>,
 ) -> Reconstruction {
     if calibration.cameras.is_empty() {
-        return reconstruct(summary, calibration, distance_mm, frame, source,
-                           settings_signature);
+        return reconstruct(
+            summary,
+            calibration,
+            distance_mm,
+            frame,
+            source,
+            settings_signature,
+        );
     }
     // Bit-aware selection: the routed bit names the camera exactly, so
     // reconstruct that half alone instead of letting the richer-half
@@ -1554,8 +1594,14 @@ pub fn reconstruct_scene(
     if let Some(name) = camera_bit.and_then(bit_camera_name) {
         if let Some(camera) = calibration.cameras.iter().find(|c| c.name == name) {
             let single = single_camera_calibration(calibration, camera);
-            let mut result = reconstruct(summary, &single, distance_mm, frame,
-                                         source, settings_signature);
+            let mut result = reconstruct(
+                summary,
+                &single,
+                distance_mm,
+                frame,
+                source,
+                settings_signature,
+            );
             result.camera = Some(name.to_string());
             return result;
         }
@@ -1563,8 +1609,14 @@ pub fn reconstruct_scene(
     let mut best: Option<(usize, usize, String, Reconstruction)> = None;
     for camera in &calibration.cameras {
         let single = single_camera_calibration(calibration, camera);
-        let result = reconstruct(summary, &single, distance_mm, frame, source,
-                                settings_signature);
+        let result = reconstruct(
+            summary,
+            &single,
+            distance_mm,
+            frame,
+            source,
+            settings_signature,
+        );
         let matched = result.matching.as_ref().map_or(0, |m| m.matched);
         let better = match &best {
             None => true,
@@ -1577,8 +1629,8 @@ pub fn reconstruct_scene(
             best = Some((result.points.len(), matched, camera.name.clone(), result));
         }
     }
-    let (_points, _matched, name, mut result) = best
-        .expect("reconstruct_scene with a non-empty cameras list");
+    let (_points, _matched, name, mut result) =
+        best.expect("reconstruct_scene with a non-empty cameras list");
     result.camera = Some(name);
     result
 }
@@ -1601,15 +1653,14 @@ fn bit_camera_name(bit: i32) -> Option<&'static str> {
 /// One entry of a `cameras` list as a single-camera calibration: the
 /// scene-wide fields are shared (one device, one run), the lines,
 /// intrinsics and fitted distances are the camera's own.
-fn single_camera_calibration(
-    calibration: &Calibration,
-    camera: &CameraCal,
-) -> Calibration {
+fn single_camera_calibration(calibration: &Calibration, camera: &CameraCal) -> Calibration {
     Calibration {
         axis: calibration.axis.clone(),
         settings_signature: calibration.settings_signature.clone(),
         lines: camera.lines.clone(),
-        intrinsics: camera.intrinsics.clone()
+        intrinsics: camera
+            .intrinsics
+            .clone()
             .or_else(|| calibration.intrinsics.clone()),
         distances: camera.distances.clone(),
         cameras: Vec::new(),
@@ -1645,10 +1696,22 @@ mod tests {
     #[test]
     fn depth_refusals_say_which_kind_they_are() {
         let fit = line("line-0", 100.0, 5000.0, (50.0, 900.0));
-        assert_eq!(depth_at(&fit, 1040.0, 120.0, Some((100.0, 400.0))), Err("row-untraced".into()));
-        assert_eq!(depth_at(&fit, 400.0, 100.0, Some((100.0, 400.0))), Err("at-asymptote".into()));
-        assert_eq!(depth_at(&fit, 400.0, 90.0, Some((100.0, 400.0))), Err("behind-asymptote".into()));
-        assert_eq!(depth_at(&fit, 400.0, 110.0, Some((100.0, 400.0))), Err("out-of-range".into()));
+        assert_eq!(
+            depth_at(&fit, 1040.0, 120.0, Some((100.0, 400.0))),
+            Err("row-untraced".into())
+        );
+        assert_eq!(
+            depth_at(&fit, 400.0, 100.0, Some((100.0, 400.0))),
+            Err("at-asymptote".into())
+        );
+        assert_eq!(
+            depth_at(&fit, 400.0, 90.0, Some((100.0, 400.0))),
+            Err("behind-asymptote".into())
+        );
+        assert_eq!(
+            depth_at(&fit, 400.0, 110.0, Some((100.0, 400.0))),
+            Err("out-of-range".into())
+        );
         assert_eq!(depth_at(&fit, 400.0, 110.0, Some((20.0, 600.0))), Ok(500.0));
     }
 
@@ -1694,7 +1757,8 @@ mod tests {
             track(0, 500.0, 200.0 + 5000.0 / 250.0),
             track(1, 500.0, 300.0 + 5000.0 / 250.0),
         ];
-        let assignment = match_tracks_to_lines(&tracks, &lines, (200.0, 300.0), None).expect("anchors");
+        let assignment =
+            match_tracks_to_lines(&tracks, &lines, (200.0, 300.0), None).expect("anchors");
         assert_eq!(
             assignment,
             vec![
@@ -1731,9 +1795,9 @@ mod tests {
         // desk 204.5, ball 214.3. Column order: ball-0, desk-0, then
         // the wall lines with desk-1 between wall-0 and wall-1.
         let mut tracks = vec![
-            track(0, 400.0, 250.0), // wall line-0
-            track(1, 400.0, 450.0), // wall line-1
-            track(2, 400.0, 650.0), // wall line-2
+            track(0, 400.0, 250.0),    // wall line-0
+            track(1, 400.0, 450.0),    // wall line-1
+            track(2, 400.0, 650.0),    // wall line-2
             track(3, 400.0, 195.4545), // desk line-0
             track(4, 400.0, 395.4545), // desk line-1
             track(5, 400.0, 185.7143), // ball line-0
@@ -1751,7 +1815,10 @@ mod tests {
         assert_eq!(named[&2], "line-2");
         assert_eq!(named[&3], "line-0", "the desk shows line-0 again");
         assert_eq!(named[&4], "line-1", "and line-1 again");
-        assert_eq!(named[&5], "line-0", "and the ball shows line-0 a third time");
+        assert_eq!(
+            named[&5], "line-0",
+            "and the ball shows line-0 a third time"
+        );
 
         // And through reconstruct: all six tracks decode, and each
         // surface's points come out at its own depth - the wall at
@@ -1768,7 +1835,11 @@ mod tests {
             pattern_max: 0,
             clipped_pixels: 0,
             lit_clipped_pixels: 0,
-            shape: crate::pika_summary::Shape { blobs: 0, fields: None, note: None },
+            shape: crate::pika_summary::Shape {
+                blobs: 0,
+                fields: None,
+                note: None,
+            },
             line_axis: "horizontal".to_string(),
             line_axis_note: String::new(),
             rows_with_signal: 0,
@@ -1803,12 +1874,23 @@ mod tests {
                                 breaks: Vec::new(),
                             },
                         )),
-                        crate::pika_summary::Repeat { observations: 3, spread: 0.0, std: 0.0 },
+                        crate::pika_summary::Repeat {
+                            observations: 3,
+                            spread: 0.0,
+                            std: 0.0,
+                        },
                     )
                 })
                 .collect(),
         };
-        let got = reconstruct(&summary, &calibration, None, Some((1280, 960)), "test", None);
+        let got = reconstruct(
+            &summary,
+            &calibration,
+            None,
+            Some((1280, 960)),
+            "test",
+            None,
+        );
         assert_eq!(got.status, "reconstructed");
         assert_eq!(got.matching.as_ref().unwrap().matched, 6);
         assert!(got.matching.as_ref().unwrap().by_position);
@@ -1829,9 +1911,21 @@ mod tests {
         assert!((line0[0] - 210.0).abs() < 0.01, "ball: {}", line0[0]);
         assert!((line0[2] - 220.0).abs() < 0.01, "desk: {}", line0[2]);
         assert!((line0[4] - 300.0).abs() < 0.01, "wall: {}", line0[4]);
-        let near = got.points.iter().filter(|p| (p.depth_mm - 210.0).abs() < 0.5).count();
-        let desk = got.points.iter().filter(|p| (p.depth_mm - 220.0).abs() < 0.5).count();
-        let wall = got.points.iter().filter(|p| (p.depth_mm - 300.0).abs() < 0.5).count();
+        let near = got
+            .points
+            .iter()
+            .filter(|p| (p.depth_mm - 210.0).abs() < 0.5)
+            .count();
+        let desk = got
+            .points
+            .iter()
+            .filter(|p| (p.depth_mm - 220.0).abs() < 0.5)
+            .count();
+        let wall = got
+            .points
+            .iter()
+            .filter(|p| (p.depth_mm - 300.0).abs() < 0.5)
+            .count();
         assert_eq!(wall, 3 * 2, "three wall tracks");
         assert_eq!(desk, 2 * 2, "two desk tracks");
         assert_eq!(near, 1 * 2, "one ball track");
@@ -1857,27 +1951,38 @@ mod tests {
         // path can also place whole, the rounds never run, so the tape
         // prior is pinned at the walk it lives in.
         let ordered = ordered_lines(&lines);
-        let refs: Vec<(usize, &TrackedLine)> =
-            tracks.iter().enumerate().collect();
+        let refs: Vec<(usize, &TrackedLine)> = tracks.iter().enumerate().collect();
         let named = |round: Option<SurfaceRound>| -> Vec<String> {
             round
-                .map(|round| {
-                    round
-                        .assignment
-                        .values()
-                        .cloned()
-                        .collect::<Vec<String>>()
-                })
+                .map(|round| round.assignment.values().cloned().collect::<Vec<String>>())
                 .unwrap_or_default()
         };
-        let without = walk_one_surface(&refs, &ordered, SURFACE_MATCH_TOLERANCE_PX,
-                                       limits, None, None);
-        assert_eq!(named(without), vec!["line-1".to_string(), "line-2".to_string()],
-                   "without a tape the alias wins on residual, as before");
-        let with = walk_one_surface(&refs, &ordered, SURFACE_MATCH_TOLERANCE_PX,
-                                    limits, None, Some(200.0));
-        assert_eq!(named(with), vec!["line-2".to_string(), "line-3".to_string()],
-                   "with the taped front pole the ball is placed");
+        let without = walk_one_surface(
+            &refs,
+            &ordered,
+            SURFACE_MATCH_TOLERANCE_PX,
+            limits,
+            None,
+            None,
+        );
+        assert_eq!(
+            named(without),
+            vec!["line-1".to_string(), "line-2".to_string()],
+            "without a tape the alias wins on residual, as before"
+        );
+        let with = walk_one_surface(
+            &refs,
+            &ordered,
+            SURFACE_MATCH_TOLERANCE_PX,
+            limits,
+            None,
+            Some(200.0),
+        );
+        assert_eq!(
+            named(with),
+            vec!["line-2".to_string(), "line-3".to_string()],
+            "with the taped front pole the ball is placed"
+        );
     }
 
     #[test]
@@ -1916,7 +2021,11 @@ mod tests {
             pattern_max: 0,
             clipped_pixels: 0,
             lit_clipped_pixels: 0,
-            shape: crate::pika_summary::Shape { blobs: 0, fields: None, note: None },
+            shape: crate::pika_summary::Shape {
+                blobs: 0,
+                fields: None,
+                note: None,
+            },
             line_axis: "horizontal".to_string(),
             line_axis_note: String::new(),
             rows_with_signal: 0,
@@ -1951,7 +2060,11 @@ mod tests {
                                 breaks: Vec::new(),
                             },
                         )),
-                        crate::pika_summary::Repeat { observations: 3, spread: 0.0, std: 0.0 },
+                        crate::pika_summary::Repeat {
+                            observations: 3,
+                            spread: 0.0,
+                            std: 0.0,
+                        },
                     )
                 })
                 .collect(),
@@ -1982,11 +2095,14 @@ mod tests {
         ];
         let assignment = match_tracks_multi_surface(&tracks, &lines, limits, Some(distance), None)
             .expect("a partial assignment");
-        assert_eq!(assignment, vec![
-            (0, Some("line-0".to_string())),
-            (1, Some("line-1".to_string())),
-            (2, None),
-        ]);
+        assert_eq!(
+            assignment,
+            vec![
+                (0, Some("line-0".to_string())),
+                (1, Some("line-1".to_string())),
+                (2, None),
+            ]
+        );
 
         // The reconstruct-level contract: the two placed tracks come
         // back as points, the dropped one is counted and named, and the
@@ -2000,7 +2116,14 @@ mod tests {
             cameras: Vec::new(),
         };
         let summary = curve_track_summary(&[(0, 120.0), (1, 220.0), (2, 300.0)]);
-        let got = reconstruct(&summary, &calibration, Some(distance), Some((1280, 960)), "test", None);
+        let got = reconstruct(
+            &summary,
+            &calibration,
+            Some(distance),
+            Some((1280, 960)),
+            "test",
+            None,
+        );
         assert_eq!(got.status, "reconstructed");
         // Two placed tracks, two rows each: four points, none from the
         // dropped track.
@@ -2019,10 +2142,20 @@ mod tests {
         // three stranded tracks under a two-line calibration, with
         // ranks the calibration does not carry.
         let stranded = curve_track_summary(&[(0, 500.0), (1, 600.0), (2, 700.0)]);
-        let none = reconstruct(&stranded, &calibration, Some(distance), Some((1280, 960)), "test", None);
+        let none = reconstruct(
+            &stranded,
+            &calibration,
+            Some(distance),
+            Some((1280, 960)),
+            "test",
+            None,
+        );
         assert_eq!(none.status, "refused");
-        assert!(none.problems.iter().any(|p| p.contains("no fit for")),
-                "{:?}", none.problems);
+        assert!(
+            none.problems.iter().any(|p| p.contains("no fit for")),
+            "{:?}",
+            none.problems
+        );
     }
 
     #[test]
@@ -2048,18 +2181,31 @@ mod tests {
         // Two fragments, each placed on its own line (track 0 -> line-0 at
         // across 120, track 1 -> line-1 at 220), two rows each.
         let summary = curve_track_summary(&[(0, 120.0), (1, 220.0)]);
-        let got = reconstruct(&summary, &calibration, Some(250.0), Some((1280, 960)), "test", None);
+        let got = reconstruct(
+            &summary,
+            &calibration,
+            Some(250.0),
+            Some((1280, 960)),
+            "test",
+            None,
+        );
         assert_eq!(got.status, "reconstructed");
         assert_eq!(got.points.len(), 4);
-        let mut by_fragment: Vec<(String, usize)> = got.points.iter()
-            .map(|p| (p.identity.clone(), p.track_id)).collect();
+        let mut by_fragment: Vec<(String, usize)> = got
+            .points
+            .iter()
+            .map(|p| (p.identity.clone(), p.track_id))
+            .collect();
         by_fragment.sort();
-        assert_eq!(by_fragment, vec![
-            ("line-0".to_string(), 0usize),
-            ("line-0".to_string(), 0usize),
-            ("line-1".to_string(), 1usize),
-            ("line-1".to_string(), 1usize),
-        ]);
+        assert_eq!(
+            by_fragment,
+            vec![
+                ("line-0".to_string(), 0usize),
+                ("line-0".to_string(), 0usize),
+                ("line-1".to_string(), 1usize),
+                ("line-1".to_string(), 1usize),
+            ]
+        );
     }
 
     #[test]
@@ -2069,8 +2215,14 @@ mod tests {
         let other = r#"{"preset":"speckle","as_read_back":{"3":1}}"#;
         let silent = r#"{"preset":"line-mode-0","as_read_back":{}}"#;
         assert!(settings_match(Some(full), Some(full)));
-        assert!(settings_match(Some(subset), Some(full)), "a live subset refused");
-        assert!(!settings_match(Some(other), Some(full)), "a different preset matched");
+        assert!(
+            settings_match(Some(subset), Some(full)),
+            "a live subset refused"
+        );
+        assert!(
+            !settings_match(Some(other), Some(full)),
+            "a different preset matched"
+        );
         assert!(
             !settings_match(Some(silent), Some(full)),
             "one side reporting nothing confirms nothing"
@@ -2083,14 +2235,16 @@ mod tests {
         // scene at another exposure is the same experiment seen
         // brighter or dimmer, not a different experiment. The
         // emitter gates still separate experiments.
-        let dimmer =
-            r#"{"preset":"line-mode-0","as_read_back":{"3":1,"192":0,"2026":300}}"#;
-        assert!(settings_match(Some(dimmer), Some(full)),
-                "a different exposure refused the calibration");
-        let gate_moved =
-            r#"{"preset":"line-mode-0","as_read_back":{"3":0,"192":0,"2026":1000}}"#;
-        assert!(!settings_match(Some(gate_moved), Some(full)),
-                "a moved emitter gate matched anyway");
+        let dimmer = r#"{"preset":"line-mode-0","as_read_back":{"3":1,"192":0,"2026":300}}"#;
+        assert!(
+            settings_match(Some(dimmer), Some(full)),
+            "a different exposure refused the calibration"
+        );
+        let gate_moved = r#"{"preset":"line-mode-0","as_read_back":{"3":0,"192":0,"2026":1000}}"#;
+        assert!(
+            !settings_match(Some(gate_moved), Some(full)),
+            "a moved emitter gate matched anyway"
+        );
     }
 
     #[test]
@@ -2122,7 +2276,11 @@ mod tests {
             pattern_max: 0,
             clipped_pixels: 0,
             lit_clipped_pixels: 0,
-            shape: crate::pika_summary::Shape { blobs: 0, fields: None, note: None },
+            shape: crate::pika_summary::Shape {
+                blobs: 0,
+                fields: None,
+                note: None,
+            },
             line_axis: "horizontal".to_string(),
             line_axis_note: String::new(),
             rows_with_signal: 0,
@@ -2136,33 +2294,42 @@ mod tests {
             fan_unclassified: Vec::new(),
             control: crate::pika_summary::ControlNote::default(),
             lines: Vec::new(),
-            tracks: vec![
-                (
-                    crate::pika_summary::SummaryTrack::Curve(Box::new(
-                        crate::pika_tracer::CurveTrack {
-                            points: vec![(500.0, 200.0 + 20.0), (510.0, 200.0 + 20.0)],
-                            row_step: 4,
-                            span: 0.5,
-                            width: 3.0,
-                            mid: 200.0 + 20.0,
-                            mid_along: 500.0,
-                            drift: 0.0,
-                            slope: 0.0,
-                            residual: 0.0,
-                            peak: 60.0,
-                            arc: 10.0,
-                            id: 0,
-                            breaks: Vec::new(),
-                        },
-                    )),
-                    crate::pika_summary::Repeat { observations: 3, spread: 0.0, std: 0.0 },
-                ),
-            ],
+            tracks: vec![(
+                crate::pika_summary::SummaryTrack::Curve(Box::new(
+                    crate::pika_tracer::CurveTrack {
+                        points: vec![(500.0, 200.0 + 20.0), (510.0, 200.0 + 20.0)],
+                        row_step: 4,
+                        span: 0.5,
+                        width: 3.0,
+                        mid: 200.0 + 20.0,
+                        mid_along: 500.0,
+                        drift: 0.0,
+                        slope: 0.0,
+                        residual: 0.0,
+                        peak: 60.0,
+                        arc: 10.0,
+                        id: 0,
+                        breaks: Vec::new(),
+                    },
+                )),
+                crate::pika_summary::Repeat {
+                    observations: 3,
+                    spread: 0.0,
+                    std: 0.0,
+                },
+            )],
         };
         // The traced line sits 20 columns off line-1's asymptote, which
         // at 250 mm is inside tolerance; the rank (line-0) is wrong,
         // and position matching must overrule it.
-        let got = reconstruct(&summary, &calibration, Some(250.0), Some((1280, 960)), "test", None);
+        let got = reconstruct(
+            &summary,
+            &calibration,
+            Some(250.0),
+            Some((1280, 960)),
+            "test",
+            None,
+        );
         assert_eq!(got.status, "reconstructed");
         assert_eq!(got.points.len(), 2);
         assert_eq!(got.points[0].identity, "line-1");
@@ -2173,7 +2340,14 @@ mod tests {
         // refused, not silently reconstructed.
         calibration.settings_signature =
             Some(r#"{"preset":"line-mode-0","as_read_back":{"3":1}}"#.to_string());
-        let refused = reconstruct(&summary, &calibration, Some(250.0), Some((1280, 960)), "test", None);
+        let refused = reconstruct(
+            &summary,
+            &calibration,
+            Some(250.0),
+            Some((1280, 960)),
+            "test",
+            None,
+        );
         assert_eq!(refused.status, "refused");
         assert!(refused.problems[0].starts_with("this scene was taken at different"));
     }
@@ -2185,26 +2359,33 @@ mod tests {
         // 180 mm floor is still a wall at 100 mm: the estimate is not
         // a point (no accuracy promise off the fitted distances), but
         // the gauge and the refusal text are both owed the number.
-        let calibration = Calibration::from_json(r#"{
+        let calibration = Calibration::from_json(
+            r#"{
             "axis": "horizontal",
             "lines": [{"identity": "line-0", "coefficients": [100.0, 5000.0, 0.0],
                        "along_centre": 480.0, "along_scale": 240.0,
                        "along_support": [0.0, 960.0]}],
             "sources": [{"distance_mm": 200.0}, {"distance_mm": 300.0}]
-        }"#)
+        }"#,
+        )
         .expect("single-line calibration");
         // Traced on line-0's grid at 100 mm (asymptote 100 + parallax
         // 5000 / 100 = across 150), inside the line's row range and
         // in front of the calibration's 180 mm floor.
         let scene = camera_test_summary(150.0);
-        let result = reconstruct(&scene, &calibration, None, Some((1280, 960)),
-                                "test", None);
+        let result = reconstruct(&scene, &calibration, None, Some((1280, 960)), "test", None);
         assert_eq!(result.status, "no-points");
         assert_eq!(result.counts.get("out-of-range").copied(), Some(2));
         assert_eq!(result.depth_estimates.len(), 2);
-        assert!(result.depth_estimates.iter()
-                .all(|d| (d - 100.0).abs() < 1e-6));
-        let text = result.problems.iter()
+        assert!(
+            result
+                .depth_estimates
+                .iter()
+                .all(|d| (d - 100.0).abs() < 1e-6)
+        );
+        let text = result
+            .problems
+            .iter()
             .find(|problem| problem.contains("inverts at about"))
             .expect("the refusal names the estimated distance");
         assert!(text.contains("100 mm"), "{text}");
@@ -2252,28 +2433,49 @@ mod tests {
         let calibration = Calibration::from_json(json).expect("cameras calibration");
         assert_eq!(calibration.cameras.len(), 2);
         assert_eq!(calibration.cameras[0].name, "IR_L");
-        assert_eq!(calibration.cameras[1].supported_range(), Some((110.0, 390.0)));
+        assert_eq!(
+            calibration.cameras[1].supported_range(),
+            Some((110.0, 390.0))
+        );
         // The scene below sits on IR_L's line-0: predicted 120 across at
         // 250 mm on IR_L's fit, 387 on IR_R's, and it is traced at 120.
         let left = camera_test_summary(120.0);
-        let result = reconstruct_scene(&left, &calibration, Some(250.0),
-                                      Some((1280, 960)), "test", None, None);
+        let result = reconstruct_scene(
+            &left,
+            &calibration,
+            Some(250.0),
+            Some((1280, 960)),
+            "test",
+            None,
+            None,
+        );
 
         assert_eq!(result.status, "reconstructed");
         assert_eq!(result.camera.as_deref(), Some("IR_L"));
         // One traced line, two refined rows: two points, both at the
         // distance the scene was taken at.
         assert_eq!(result.points.len(), 2);
-        assert!(result.points.iter()
-                .all(|p| (p.depth_mm - 250.0).abs() < 1e-6));
+        assert!(
+            result
+                .points
+                .iter()
+                .all(|p| (p.depth_mm - 250.0).abs() < 1e-6)
+        );
         // The same scene 287 px further across sits on IR_R's line-0
         // (predicted 407 at 250 mm) and on nothing IR_L claims (its
         // line-1 predicts 320, 87 px off, wider than half the 200 px
         // line gap); it must be routed to IR_R, and its XYZ must use
         // IR_R's cx.
         let right = camera_test_summary(407.0);
-        let result = reconstruct_scene(&right, &calibration, Some(250.0),
-                                      Some((1280, 960)), "test", None, None);
+        let result = reconstruct_scene(
+            &right,
+            &calibration,
+            Some(250.0),
+            Some((1280, 960)),
+            "test",
+            None,
+            None,
+        );
 
         assert_eq!(result.status, "reconstructed");
         assert_eq!(result.camera.as_deref(), Some("IR_R"));
@@ -2285,7 +2487,8 @@ mod tests {
         assert!((point.xyz.unwrap().0 - expected_x).abs() < 1e-6);
         // A calibration with no `cameras` reports no camera name: the
         // single blended model answers exactly as it always did.
-        let plain = Calibration::from_json(r#"{
+        let plain = Calibration::from_json(
+            r#"{
             "axis": "horizontal",
             "lines": [
                 {"identity": "line-0", "coefficients": [100.0, 5000.0, 0.0],
@@ -2295,7 +2498,8 @@ mod tests {
                  "along_centre": 480.0, "along_scale": 240.0,
                  "along_support": [0.0, 960.0]}],
             "sources": [{"distance_mm": 150.0}, {"distance_mm": 350.0}]
-        }"#)
+        }"#,
+        )
         .expect("plain calibration");
         let result = reconstruct_scene(&left, &plain, Some(250.0), None, "test", None, None);
         assert_eq!(result.status, "reconstructed");
@@ -2350,21 +2554,50 @@ mod tests {
         // nonetheless the bit-0 camera's view.
         let scene = camera_test_summary(407.0);
 
-        let rich = reconstruct_scene(&scene, &calibration, Some(250.0),
-                                     Some((1280, 960)), "test", None, None);
-        assert_eq!(rich.camera.as_deref(), Some("IR_R"),
-                   "with no bit the richer-half selector picks IR_R");
+        let rich = reconstruct_scene(
+            &scene,
+            &calibration,
+            Some(250.0),
+            Some((1280, 960)),
+            "test",
+            None,
+            None,
+        );
+        assert_eq!(
+            rich.camera.as_deref(),
+            Some("IR_R"),
+            "with no bit the richer-half selector picks IR_R"
+        );
         assert!(!rich.points.is_empty());
 
-        let left = reconstruct_scene(&scene, &calibration, Some(250.0),
-                                     Some((1280, 960)), "test", None, Some(0));
-        assert_eq!(left.camera.as_deref(), Some("IR_L"),
-                   "bit 0 is the bit-0 camera's view even though IR_R is the only match");
-        assert!(left.points.len() < rich.points.len(),
-                "bit 0 reconstructs IR_L's half, not the richer IR_R");
+        let left = reconstruct_scene(
+            &scene,
+            &calibration,
+            Some(250.0),
+            Some((1280, 960)),
+            "test",
+            None,
+            Some(0),
+        );
+        assert_eq!(
+            left.camera.as_deref(),
+            Some("IR_L"),
+            "bit 0 is the bit-0 camera's view even though IR_R is the only match"
+        );
+        assert!(
+            left.points.len() < rich.points.len(),
+            "bit 0 reconstructs IR_L's half, not the richer IR_R"
+        );
 
-        let right = reconstruct_scene(&scene, &calibration, Some(250.0),
-                                      Some((1280, 960)), "test", None, Some(1));
+        let right = reconstruct_scene(
+            &scene,
+            &calibration,
+            Some(250.0),
+            Some((1280, 960)),
+            "test",
+            None,
+            Some(1),
+        );
         assert_eq!(right.camera.as_deref(), Some("IR_R"));
         assert_eq!(right.points.len(), rich.points.len());
     }
@@ -2394,33 +2627,45 @@ mod tests {
         }"#;
         let calibration = Calibration::from_json(json).expect("one-camera calibration");
         let scene = camera_test_summary(120.0);
-        let result = reconstruct_scene(&scene, &calibration, Some(250.0),
-                                       Some((1280, 960)), "test", None, Some(1));
-        assert_eq!(result.camera.as_deref(), Some("IR_L"),
-                   "bit 1 with no IR_R half falls back to the camera present");
+        let result = reconstruct_scene(
+            &scene,
+            &calibration,
+            Some(250.0),
+            Some((1280, 960)),
+            "test",
+            None,
+            Some(1),
+        );
+        assert_eq!(
+            result.camera.as_deref(),
+            Some("IR_L"),
+            "bit 1 with no IR_R half falls back to the camera present"
+        );
     }
 
     fn camera_test_summary(across: f64) -> SceneSummary {
         let mut summary = base_summary();
         summary.tracks = vec![(
-            crate::pika_summary::SummaryTrack::Curve(Box::new(
-                crate::pika_tracer::CurveTrack {
-                    points: vec![(500.0, across), (510.0, across)],
-                    row_step: 4,
-                    span: 0.5,
-                    width: 3.0,
-                    mid: across,
-                    mid_along: 500.0,
-                    drift: 0.0,
-                    slope: 0.0,
-                    residual: 0.0,
-                    peak: 60.0,
-                    arc: 10.0,
-                    id: 0,
-                    breaks: Vec::new(),
-                },
-            )),
-            crate::pika_summary::Repeat { observations: 3, spread: 0.0, std: 0.0 },
+            crate::pika_summary::SummaryTrack::Curve(Box::new(crate::pika_tracer::CurveTrack {
+                points: vec![(500.0, across), (510.0, across)],
+                row_step: 4,
+                span: 0.5,
+                width: 3.0,
+                mid: across,
+                mid_along: 500.0,
+                drift: 0.0,
+                slope: 0.0,
+                residual: 0.0,
+                peak: 60.0,
+                arc: 10.0,
+                id: 0,
+                breaks: Vec::new(),
+            })),
+            crate::pika_summary::Repeat {
+                observations: 3,
+                spread: 0.0,
+                std: 0.0,
+            },
         )];
         summary
     }
@@ -2437,7 +2682,11 @@ mod tests {
             pattern_max: 0,
             clipped_pixels: 0,
             lit_clipped_pixels: 0,
-            shape: crate::pika_summary::Shape { blobs: 0, fields: None, note: None },
+            shape: crate::pika_summary::Shape {
+                blobs: 0,
+                fields: None,
+                note: None,
+            },
             line_axis: "horizontal".to_string(),
             line_axis_note: String::new(),
             rows_with_signal: 0,

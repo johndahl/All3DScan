@@ -33,13 +33,13 @@
 //! - The threshold the scene does not settle by itself is reported as a
 //!   sweep, so a count that holds across the range is visible as one.
 use crate::pika_lines::{
-    line_centers, measure_pattern, median_of, row_position, trace_lines, MeasuredLine,
-    DEFAULT_MIN_SIGNAL, MIN_COLUMNS_PER_ROW, MIN_LINE_SEPARATION, TRACE_AMBIGUOUS_RATIO,
-    TRACE_MAX_JUMP, TRACE_MIN_SPAN, TRACE_ROW_STEP, TRACE_SEARCH,
+    DEFAULT_MIN_SIGNAL, MIN_COLUMNS_PER_ROW, MIN_LINE_SEPARATION, MeasuredLine,
+    TRACE_AMBIGUOUS_RATIO, TRACE_MAX_JUMP, TRACE_MIN_SPAN, TRACE_ROW_STEP, TRACE_SEARCH,
+    line_centers, measure_pattern, median_of, row_position, trace_lines,
 };
 use rayon::prelude::*;
 
-use crate::pika_tracer::{column_profile, line_axis, row_profile, trace_curves, CurveTrack, Gray};
+use crate::pika_tracer::{CurveTrack, Gray, column_profile, line_axis, row_profile, trace_curves};
 
 /// The threshold is this times the scene's 99th percentile. Chosen on
 /// the bench: high enough to ignore the flood, low enough to keep the
@@ -241,8 +241,13 @@ pub fn profile_sweep(
             rows_with_signal: profile.iter().filter(|&&v| v >= 1.0).count(),
             median_width: median_of(&profile),
             widest_row: profile.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            peaks: line_centers(&profile, MIN_COLUMNS_PER_ROW, min_prominence, min_separation)
-                .len(),
+            peaks: line_centers(
+                &profile,
+                MIN_COLUMNS_PER_ROW,
+                min_prominence,
+                min_separation,
+            )
+            .len(),
         });
     }
     swept
@@ -296,7 +301,10 @@ fn components(pattern: &Gray, threshold: f64) -> Vec<Vec<usize>> {
     let mut groups: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
     for here in 0..pattern.values.len() {
         if seen[here] {
-            groups.entry(find(&mut parent, here)).or_default().push(here);
+            groups
+                .entry(find(&mut parent, here))
+                .or_default()
+                .push(here);
         }
     }
     groups.into_values().collect()
@@ -422,7 +430,12 @@ pub fn pattern_shape(pattern: &Gray, threshold: f64, width: usize) -> Shape {
             widest_span: widest,
             tallest_height: tallest,
             widest_span_fraction: span_fraction,
-            orientation: if tallest > widest { "vertical" } else { "horizontal" }.to_string(),
+            orientation: if tallest > widest {
+                "vertical"
+            } else {
+                "horizontal"
+            }
+            .to_string(),
             median_elongation,
             median_neighbour_distance: separation,
             line_like: span_fraction >= MIN_LINE_SPAN_FRACTION
@@ -443,9 +456,7 @@ fn assign(
 ) -> std::collections::HashMap<usize, usize> {
     // Python sorts the (distance, line, track) tuples; total_cmp then
     // index order reproduces it.
-    candidates.sort_by(|a, b| {
-        a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
-    });
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let mut taken = std::collections::HashMap::new();
     let mut used_tracks: Vec<bool> = Vec::new();
     for (distance, line_index, track_index) in candidates {
@@ -574,7 +585,11 @@ pub fn aggregate(
             max_row: rows.iter().copied().fold(f64::NEG_INFINITY, f64::max),
             profile,
             saturated_columns: track.saturated,
-            peak_signal: track.peaks.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            peak_signal: track
+                .peaks
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max),
         });
     }
     // Both implementations sort by median_row with a stable sort, so
@@ -650,8 +665,11 @@ pub fn fan_fit(centers: &[f64], min_lines: usize, residual: f64) -> Option<FanFi
         if denom == 0.0 {
             denom = 1.0;
         }
-        let slope: f64 =
-            matched.iter().map(|(s, r)| (s - mean_step) * (r - mean_row)).sum::<f64>() / denom;
+        let slope: f64 = matched
+            .iter()
+            .map(|(s, r)| (s - mean_step) * (r - mean_row))
+            .sum::<f64>()
+            / denom;
         let offset = mean_row - slope * mean_step;
         let rms = (matched
             .iter()
@@ -704,7 +722,11 @@ fn circular_clusters(
     let mut cuts: Vec<usize> = vec![];
     for index in 0..n {
         let here = points[index];
-        let next = if index + 1 < n { points[index + 1] } else { points[0] + pitch };
+        let next = if index + 1 < n {
+            points[index + 1]
+        } else {
+            points[0] + pitch
+        };
         if next - here > min_gap {
             cuts.push(index);
         }
@@ -803,7 +825,10 @@ pub fn classify_phases(measured: &[Vec<MeasuredLine>]) -> FanAnswer {
         .iter()
         .map(|observation| {
             fan_fit(
-                &observation.iter().map(|line| line.center as f64).collect::<Vec<f64>>(),
+                &observation
+                    .iter()
+                    .map(|line| line.center as f64)
+                    .collect::<Vec<f64>>(),
                 FAN_MIN_LINES,
                 FAN_RESIDUAL_ROWS,
             )
@@ -822,11 +847,23 @@ pub fn classify_phases(measured: &[Vec<MeasuredLine>]) -> FanAnswer {
         .collect();
     let mut nullify: Vec<usize> = vec![];
     if fitted.is_empty() {
-        return FanAnswer { fits, unclassified, groups: vec![], dominant: None };
+        return FanAnswer {
+            fits,
+            unclassified,
+            groups: vec![],
+            dominant: None,
+        };
     }
-    let pitch = median_of(&fitted.iter().map(|(_, fit)| fit.spacing).collect::<Vec<f64>>());
-    let centers: Vec<f64> =
-        fitted.iter().flat_map(|(_, fit)| fit.matched.iter().copied()).collect();
+    let pitch = median_of(
+        &fitted
+            .iter()
+            .map(|(_, fit)| fit.spacing)
+            .collect::<Vec<f64>>(),
+    );
+    let centers: Vec<f64> = fitted
+        .iter()
+        .flat_map(|(_, fit)| fit.matched.iter().copied())
+        .collect();
     let mut groups: Vec<FanGroup> = circular_clusters(&centers, pitch, 6.0, 3)
         .iter()
         .map(|cluster| FanGroup {
@@ -860,9 +897,7 @@ pub fn classify_phases(measured: &[Vec<MeasuredLine>]) -> FanAnswer {
                 best = group;
             }
         }
-        if tally[best] >= FAN_MIN_LINES
-            || tally[best] as f64 >= 0.6 * fit.matched.len() as f64
-        {
+        if tally[best] >= FAN_MIN_LINES || tally[best] as f64 >= 0.6 * fit.matched.len() as f64 {
             groups[best].observations.push(*index);
         } else {
             unclassified.push(*index);
@@ -879,8 +914,11 @@ pub fn classify_phases(measured: &[Vec<MeasuredLine>]) -> FanAnswer {
         group.mean_lines = if group.observations.is_empty() {
             0.0
         } else {
-            let total: usize =
-                group.observations.iter().map(|&index| measured[index].len()).sum();
+            let total: usize = group
+                .observations
+                .iter()
+                .map(|&index| measured[index].len())
+                .sum();
             ((total as f64 / group.observations.len() as f64) * 100.0).round() / 100.0
         };
     }
@@ -906,7 +944,12 @@ pub fn classify_phases(measured: &[Vec<MeasuredLine>]) -> FanAnswer {
             dominant = Some(group);
         }
     }
-    FanAnswer { fits, unclassified, groups, dominant }
+    FanAnswer {
+        fits,
+        unclassified,
+        groups,
+        dominant,
+    }
 }
 
 /// How much of one image is a scaled copy of the other - reported for
@@ -1007,8 +1050,11 @@ pub fn track_repeat(
     }
     let (observations, spread, std) = if positions.len() > 1 {
         let mean = positions.iter().sum::<f64>() / positions.len() as f64;
-        let variance =
-            positions.iter().map(|p| (p - mean) * (p - mean)).sum::<f64>() / positions.len() as f64;
+        let variance = positions
+            .iter()
+            .map(|p| (p - mean) * (p - mean))
+            .sum::<f64>()
+            / positions.len() as f64;
         (
             positions.len(),
             positions.iter().copied().fold(f64::NEG_INFINITY, f64::max)
@@ -1018,7 +1064,11 @@ pub fn track_repeat(
     } else {
         (positions.len(), 0.0, 0.0)
     };
-    Repeat { observations, spread, std }
+    Repeat {
+        observations,
+        spread,
+        std,
+    }
 }
 
 /// One tracked line of the scene, from either tracer, with its repeat
@@ -1159,8 +1209,15 @@ pub fn summarize(
         .par_iter()
         .zip(lit_frames.par_iter())
         .map(|(pattern, lit)| {
-            measure_pattern(pattern, lit, threshold, saturated_at, min_prominence,
-                            min_separation, along_columns)
+            measure_pattern(
+                pattern,
+                lit,
+                threshold,
+                saturated_at,
+                min_prominence,
+                min_separation,
+                along_columns,
+            )
         })
         .collect();
     // Which fan each observation shows, before anything is merged. A
@@ -1171,13 +1228,15 @@ pub fn summarize(
     // its grid are dropped, which is how an optical ghost that cleared
     // the signal threshold stays out.
     let phases = classify_phases(&measured);
-    let counts: Vec<usize> = measured.iter().map(|observation| observation.len()).collect();
-    let fan_selected: Option<usize> =
-        if phases.groups.len() > 1 && phases.dominant.is_some() {
-            phases.dominant
-        } else {
-            None
-        };
+    let counts: Vec<usize> = measured
+        .iter()
+        .map(|observation| observation.len())
+        .collect();
+    let fan_selected: Option<usize> = if phases.groups.len() > 1 && phases.dominant.is_some() {
+        phases.dominant
+    } else {
+        None
+    };
     let keep: Vec<usize> = if let Some(group) = fan_selected {
         phases.groups[group].observations.clone()
     } else {
@@ -1216,14 +1275,21 @@ pub fn summarize(
     // As above: with nothing selected out, the lit phase is the lit
     // frames themselves, borrowed.
     let phase_lit: &[Gray] = if selecting {
-        owned_lit = Some(keep.iter().map(|&index| lit_frames[index].clone()).collect());
+        owned_lit = Some(
+            keep.iter()
+                .map(|&index| lit_frames[index].clone())
+                .collect(),
+        );
         owned_lit.as_deref().unwrap()
     } else {
         owned_lit = None;
         lit_frames
     };
-    let phase_pattern: Gray =
-        if selecting { mean_pattern(&phase_patterns, height, width) } else { full_mean.clone() };
+    let phase_pattern: Gray = if selecting {
+        mean_pattern(&phase_patterns, height, width)
+    } else {
+        full_mean.clone()
+    };
 
     // The same lines followed along their own length, on the mean over
     // observations, because what repeats is the projector: a track
@@ -1253,9 +1319,7 @@ pub fn summarize(
                 .fold(
                     || phase_lit[1].clone(),
                     |mut acc, frame| {
-                        for (guard_value, value) in
-                            acc.values.iter_mut().zip(&frame.values)
-                        {
+                        for (guard_value, value) in acc.values.iter_mut().zip(&frame.values) {
                             if *value > *guard_value {
                                 *guard_value = *value;
                             }
@@ -1265,9 +1329,7 @@ pub fn summarize(
                 )
                 .collect();
             for fold in &folds {
-                for (guard_value, value) in
-                    guard.values.iter_mut().zip(&fold.values)
-                {
+                for (guard_value, value) in guard.values.iter_mut().zip(&fold.values) {
                     if *value > *guard_value {
                         *guard_value = *value;
                     }
@@ -1276,8 +1338,7 @@ pub fn summarize(
             Some(guard)
         };
         if tracer == "curves" {
-            let (curves, _track_axis) =
-                trace_curves(&phase_pattern, threshold, Some(&axis), None);
+            let (curves, _track_axis) = trace_curves(&phase_pattern, threshold, Some(&axis), None);
             for curve in curves {
                 let repeat = track_repeat(
                     &phase_patterns,
@@ -1348,7 +1409,13 @@ pub fn summarize(
         profile
     };
     let shape = pattern_shape(&full_mean, threshold, width);
-    let sweep = profile_sweep(&patterns, along_columns, level, min_prominence, min_separation);
+    let sweep = profile_sweep(
+        &patterns,
+        along_columns,
+        level,
+        min_prominence,
+        min_separation,
+    );
 
     // The fans the observations fit, and which one was summarised. The
     // rounding is the report's: a fan pitch of 87.543 px says nothing a
@@ -1383,14 +1450,24 @@ pub fn summarize(
         saturated_at,
         min_prominence,
         min_separation,
-        pattern_mean: if patterns.is_empty() { 0.0 } else { mean_of_means(&patterns) },
+        pattern_mean: if patterns.is_empty() {
+            0.0
+        } else {
+            mean_of_means(&patterns)
+        },
         signal_level: level,
         pattern_max: if patterns.is_empty() {
             0
         } else {
             patterns
                 .iter()
-                .map(|p| p.values.iter().copied().fold(f64::NEG_INFINITY, f64::max).trunc() as i64)
+                .map(|p| {
+                    p.values
+                        .iter()
+                        .copied()
+                        .fold(f64::NEG_INFINITY, f64::max)
+                        .trunc() as i64
+                })
                 .max()
                 .unwrap_or(0)
         },
@@ -1475,7 +1552,11 @@ mod tests {
             frame.values[0] = 252.0;
             frame
         };
-        let level = signal_level(std::slice::from_ref(&pattern), std::slice::from_ref(&lit), 250.0);
+        let level = signal_level(
+            std::slice::from_ref(&pattern),
+            std::slice::from_ref(&lit),
+            250.0,
+        );
         assert_eq!(level, Some(10.0), "the clip set the level");
     }
 
@@ -1513,9 +1594,16 @@ mod tests {
                 .collect();
             let mut sorted = usable.clone();
             sorted.sort_by(|a, b| a.total_cmp(b));
-            let level = signal_level(std::slice::from_ref(&pattern), &[gray(rows, cols, 0.0)], 250.0);
+            let level = signal_level(
+                std::slice::from_ref(&pattern),
+                &[gray(rows, cols, 0.0)],
+                250.0,
+            );
             let want = percentile_linear(&sorted, 99.0);
-            assert!((level.unwrap() - want).abs() < 1e-12, "{rows}x{cols}: {level:?} vs {want:?}");
+            assert!(
+                (level.unwrap() - want).abs() < 1e-12,
+                "{rows}x{cols}: {level:?} vs {want:?}"
+            );
         }
     }
 
@@ -1600,7 +1688,10 @@ mod tests {
             elongation > 20.0,
             "the diagonal read as round: {elongation}"
         );
-        assert!(elongation < 200.0, "the diagonal read as a crack: {elongation}");
+        assert!(
+            elongation < 200.0,
+            "the diagonal read as a crack: {elongation}"
+        );
         assert!(fields.line_like);
     }
 
@@ -1676,8 +1767,7 @@ mod tests {
             .collect();
         let answer = classify_phases(&measured);
         assert_eq!(answer.groups.len(), 2, "the two phases merged");
-        let mut sizes: Vec<usize> =
-            answer.groups.iter().map(|g| g.observations.len()).collect();
+        let mut sizes: Vec<usize> = answer.groups.iter().map(|g| g.observations.len()).collect();
         sizes.sort_unstable();
         assert_eq!(sizes, [16, 16]);
         assert!(answer.unclassified.is_empty());
@@ -1690,8 +1780,7 @@ mod tests {
         // frames and its right half in others. Subsets of one grid must
         // not read as two phases.
         let left: Vec<f64> = (0..7).map(|k| 180.0 + 87.2 * k as f64).collect();
-        let right: Vec<f64> =
-            (0..7).map(|k| 180.0 + 87.2 * (k as f64 + 5.0)).collect();
+        let right: Vec<f64> = (0..7).map(|k| 180.0 + 87.2 * (k as f64 + 5.0)).collect();
         let measured: Vec<Vec<MeasuredLine>> = (0..32)
             .map(|frame| fan_lines(if frame % 2 == 0 { &left } else { &right }))
             .collect();

@@ -1,5 +1,6 @@
 use pyo3::prelude::*;
 
+pub mod compute;
 pub mod fitting;
 pub mod fusion;
 pub mod hw;
@@ -7,14 +8,14 @@ pub mod interchange;
 pub mod mesh;
 pub mod pika;
 pub mod pika_calibration;
+pub mod pika_line_stereo;
 pub mod pika_lines;
 pub mod pika_metadata;
 pub mod pika_reconstruct;
 pub mod pika_replay;
-pub mod pika_summary;
 pub mod pika_stereo;
+pub mod pika_summary;
 pub mod pika_tracer;
-pub mod compute;
 
 pub mod processing;
 
@@ -36,10 +37,12 @@ mod all3dscan_engine {
     };
     use pyo3::exceptions::{PyOSError, PyValueError};
     use pyo3::prelude::*;
-    use pyo3::types::{PyDict, PyList};
+    use pyo3::types::{PyBytes, PyDict, PyList};
 
     use crate::processing::ProcessingError;
-    use crate::{compute, fitting, fusion, hw, interchange, mesh, pika_lines, pika_tracer, processing};
+    use crate::{
+        compute, fitting, fusion, hw, interchange, mesh, pika_lines, pika_tracer, processing,
+    };
 
     type Projected<'py> = (Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<bool>>);
 
@@ -864,6 +867,156 @@ mod all3dscan_engine {
         }
     }
 
+    /// The Creality Pika's colour camera - the node the vendor calls "RG" -
+    /// as JPEG bytes, exactly as the node delivered them. It is the scene the
+    /// scanner is looking at, not a measurement: opened best-effort beside the
+    /// depth sensor, whose stream it shares the USB link with, and never in
+    /// its place - a unit whose colour node is held elsewhere still has its
+    /// infrared stream. Measured 2026-12-09: the node enumerates YUYV but
+    /// only MJPG streams (YUYV dies at VIDIOC_DQBUF with EINVAL at every rate
+    /// tried), so the frames arrive as JPEG and decoding is the caller's
+    /// business - the window shows them through Pillow, and the debug log
+    /// writes the JPEG as it arrived.
+    #[pyclass(frozen)]
+    struct PikaColorSensor {
+        // None once closed. Captures from different threads take turns.
+        sensor: Mutex<Option<hw::PikaColorSensor>>,
+        // Kept outside the lock, so reading them never waits on a capture.
+        width: u32,
+        height: u32,
+        fps: u32,
+        frame_index: AtomicU64,
+    }
+
+    #[pymethods]
+    impl PikaColorSensor {
+        #[new]
+        #[pyo3(signature = (fps = None))]
+        fn new(py: Python<'_>, fps: Option<u32>) -> PyResult<Self> {
+            let sensor = py
+                .detach(|| {
+                    hw::PikaColorSensor::open(fps.unwrap_or_else(hw::pika_color_default_fps))
+                })
+                .map_err(|e| PyOSError::new_err(e.what().to_owned()))?;
+            let (width, height, fps) = (sensor.width(), sensor.height(), sensor.fps());
+            Ok(Self {
+                sensor: Mutex::new(Some(sensor)),
+                width,
+                height,
+                fps,
+                frame_index: AtomicU64::new(0),
+            })
+        }
+
+        /// Waits up to timeout_ms for one colour frame and hands it back as
+        /// its JPEG bytes. None if no frame completed in time, which
+        /// last_error() says the reason for.
+        #[pyo3(signature = (timeout_ms = 1000))]
+        fn capture<'py>(
+            &self,
+            py: Python<'py>,
+            timeout_ms: i32,
+        ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+            let rgb = py.detach(|| -> PyResult<Option<Vec<u8>>> {
+                let outcome = self.with(|sensor| sensor.capture(timeout_ms))?;
+                match outcome {
+                    Ok(Some(pixels)) => {
+                        if let Some(sensor) = self.lock().as_ref() {
+                            self.frame_index
+                                .store(sensor.frame_index(), Ordering::Relaxed);
+                        }
+                        Ok(Some(pixels))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(PyOSError::new_err(e.what().to_owned())),
+                }
+            })?;
+            match rgb {
+                Some(pixels) => Ok(Some(PyBytes::new(py, &pixels))),
+                None => Ok(None),
+            }
+        }
+
+        #[getter]
+        fn width(&self) -> u32 {
+            self.width
+        }
+
+        #[getter]
+        fn height(&self) -> u32 {
+            self.height
+        }
+
+        /// The rate the colour camera agreed to run at, which is not always
+        /// the one asked for.
+        #[getter]
+        fn fps(&self) -> u32 {
+            self.fps
+        }
+
+        #[getter]
+        fn frame_index(&self) -> u64 {
+            self.frame_index.load(Ordering::Relaxed)
+        }
+
+        /// Whether the colour node is still there. False once the scanner has
+        /// unplugged, after which capture() never gives another frame.
+        #[getter]
+        fn connected(&self) -> bool {
+            self.lock()
+                .as_ref()
+                .is_some_and(hw::PikaColorSensor::connected)
+        }
+
+        #[getter]
+        fn backend(&self) -> PyResult<String> {
+            self.with(|sensor| sensor.backend_name())
+        }
+
+        /// Why the last call that failed did, such as a capture that returned None.
+        #[getter]
+        fn last_error(&self) -> PyResult<String> {
+            self.with(|sensor| sensor.last_error())
+        }
+
+        #[getter]
+        fn closed(&self) -> bool {
+            self.lock().is_none()
+        }
+
+        /// Lets the camera go. Calls after this raise ValueError.
+        fn close(&self, py: Python<'_>) {
+            py.detach(|| drop(self.lock().take()));
+        }
+
+        fn __enter__(slf: Py<Self>) -> Py<Self> {
+            slf
+        }
+
+        fn __exit__(
+            &self,
+            py: Python<'_>,
+            _type: Option<Bound<'_, PyAny>>,
+            _value: Option<Bound<'_, PyAny>>,
+            _traceback: Option<Bound<'_, PyAny>>,
+        ) {
+            self.close(py);
+        }
+    }
+
+    impl PikaColorSensor {
+        fn lock(&self) -> std::sync::MutexGuard<'_, Option<hw::PikaColorSensor>> {
+            self.sensor.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn with<R>(&self, f: impl FnOnce(&mut hw::PikaColorSensor) -> R) -> PyResult<R> {
+            match self.lock().as_mut() {
+                Some(sensor) => Ok(f(sensor)),
+                None => Err(PyValueError::new_err("the Pika colour sensor is closed")),
+            }
+        }
+    }
+
     /// A row-major buffer of pixels as a (height, width) uint8 image. No
     /// pixels means there is no image rather than one of the wrong size, so it
     /// comes back (0, 0) instead of failing to reshape.
@@ -1148,6 +1301,21 @@ mod all3dscan_engine {
         hw::PikaSensor::present()
     }
 
+    /// Whether a Pika's colour camera node is on the system, without opening
+    /// it. The colour camera shares the rig with the depth one, so this asks
+    /// the same question of the same device.
+    #[pyfunction]
+    fn pika_color_present() -> bool {
+        hw::PikaColorSensor::present()
+    }
+
+    /// The rate a Pika's colour camera is asked for when nothing was chosen.
+    /// The camera may settle on a different one, which the sensor's fps says.
+    #[pyfunction]
+    fn pika_color_default_fps() -> u32 {
+        hw::pika_color_default_fps()
+    }
+
     /// The rate a Pika's depth camera is asked for when nothing was chosen.
     /// The camera may settle on a different one, which the sensor's fps says.
     #[pyfunction]
@@ -1185,8 +1353,7 @@ mod all3dscan_engine {
         let out = PyList::empty(py);
         for track in tracks {
             let dict = PyDict::new(py);
-            let samples: Vec<[f64; 2]> =
-                track.points.iter().map(|p| [p.0, p.1]).collect();
+            let samples: Vec<[f64; 2]> = track.points.iter().map(|p| [p.0, p.1]).collect();
             dict.set_item("points", PyList::new(py, samples.clone())?)?;
             dict.set_item("rows", PyList::new(py, samples)?)?;
             dict.set_item("row_step", track.row_step)?;
@@ -1406,7 +1573,7 @@ mod all3dscan_engine {
             Some(other) => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "camera_bit must be 0, 1 or None, not {other}"
-                )))
+                )));
             }
         };
         let mut patterns = Vec::new();
@@ -1438,10 +1605,7 @@ mod all3dscan_engine {
                 if frame_shape != expected {
                     return Err(pyo3::exceptions::PyValueError::new_err(format!(
                         "a frame is {}x{}, not the {}x{} the observations are",
-                        frame_shape.0,
-                        frame_shape.1,
-                        expected.0,
-                        expected.1
+                        frame_shape.0, frame_shape.1, expected.0, expected.1
                     )));
                 }
             } else {
@@ -1474,7 +1638,11 @@ mod all3dscan_engine {
             lits = borrowed
                 .par_iter()
                 .map(|(lit_array, ambient_array)| {
-                    let source = if from_ambient { ambient_array } else { lit_array };
+                    let source = if from_ambient {
+                        ambient_array
+                    } else {
+                        lit_array
+                    };
                     pika_tracer::Gray::new(
                         source.nrows(),
                         source.ncols(),
@@ -1501,7 +1669,11 @@ mod all3dscan_engine {
                         })
                         .collect(),
                 ));
-                let source = if from_ambient { ambient_array } else { lit_array };
+                let source = if from_ambient {
+                    ambient_array
+                } else {
+                    lit_array
+                };
                 lits.push(pika_tracer::Gray::new(
                     source.nrows(),
                     source.ncols(),
@@ -1512,7 +1684,11 @@ mod all3dscan_engine {
         let (height, width) = shape.unwrap_or((0, 0));
         let control = control_mean.map(|control| {
             let array = control.as_array();
-            pika_tracer::Gray::new(array.nrows(), array.ncols(), array.iter().copied().collect())
+            pika_tracer::Gray::new(
+                array.nrows(),
+                array.ncols(),
+                array.iter().copied().collect(),
+            )
         });
         Ok((patterns, lits, control, width, height))
     }
@@ -1554,8 +1730,12 @@ mod all3dscan_engine {
         control_mean: Option<PyArrayLike2<'py, f64, AllowTypeChange>>,
         camera_bit: Option<i32>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let (patterns, lits, control, width, height) =
-            grays_from_frames(&lit_frames, &ambient_frames, control_mean.as_ref(), camera_bit)?;
+        let (patterns, lits, control, width, height) = grays_from_frames(
+            &lit_frames,
+            &ambient_frames,
+            control_mean.as_ref(),
+            camera_bit,
+        )?;
         let control_given = control_mean.is_some();
         let tracer = tracer.to_owned();
         let summary = py.detach(move || {
@@ -1592,7 +1772,10 @@ mod all3dscan_engine {
         dict.set_item("lit_clipped_pixels", summary.lit_clipped_pixels)?;
         let shape_dict = PyDict::new(py);
         shape_dict.set_item("blobs", summary.shape.blobs)?;
-        shape_dict.set_item("line_like", summary.shape.fields.as_ref().map_or(false, |f| f.line_like))?;
+        shape_dict.set_item(
+            "line_like",
+            summary.shape.fields.as_ref().map_or(false, |f| f.line_like),
+        )?;
         if let Some(fields) = summary.shape.fields.as_ref() {
             shape_dict.set_item("median_area", fields.median_area)?;
             shape_dict.set_item("median_span", fields.median_span)?;
@@ -1713,8 +1896,7 @@ mod all3dscan_engine {
             let entry = PyDict::new(py);
             match track {
                 crate::pika_summary::SummaryTrack::Band(band) => {
-                    let points: Vec<[f64; 2]> =
-                        band.points.iter().map(|p| [p.0, p.1]).collect();
+                    let points: Vec<[f64; 2]> = band.points.iter().map(|p| [p.0, p.1]).collect();
                     let rows: Vec<[f64; 2]> = band.rows.iter().map(|p| [p.0, p.1]).collect();
                     entry.set_item("points", PyList::new(py, points)?)?;
                     entry.set_item("rows", PyList::new(py, rows)?)?;
@@ -1733,8 +1915,7 @@ mod all3dscan_engine {
                     entry.set_item("id", band.id)?;
                 }
                 crate::pika_summary::SummaryTrack::Curve(curve) => {
-                    let samples: Vec<[f64; 2]> =
-                        curve.points.iter().map(|p| [p.0, p.1]).collect();
+                    let samples: Vec<[f64; 2]> = curve.points.iter().map(|p| [p.0, p.1]).collect();
                     entry.set_item("points", PyList::new(py, samples.clone())?)?;
                     entry.set_item("rows", PyList::new(py, samples)?)?;
                     entry.set_item("row_step", curve.row_step)?;
@@ -1812,8 +1993,12 @@ mod all3dscan_engine {
         settings_signature: Option<&str>,
         camera_bit: Option<i32>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let (patterns, lits, control, width, height) =
-            grays_from_frames(&lit_frames, &ambient_frames, control_mean.as_ref(), camera_bit)?;
+        let (patterns, lits, control, width, height) = grays_from_frames(
+            &lit_frames,
+            &ambient_frames,
+            control_mean.as_ref(),
+            camera_bit,
+        )?;
         let text = if calibration.is_instance_of::<pyo3::types::PyString>() {
             let path = calibration.extract::<String>()?;
             std::fs::read_to_string(&path).map_err(|error| {
@@ -1933,6 +2118,115 @@ mod all3dscan_engine {
         }
         Ok(dict)
     }
+    /// Line stereo, whole, in one call: two IR camera views in, a point
+    /// cloud in the left camera's frame out. The stereo phase - trace both
+    /// frames' lines, match them across the rig's epipolar geometry,
+    /// triangulate - runs end to end here with no Python stage in between
+    /// (CLAUDE.md, 2026-12-03), detached from the interpreter so a live
+    /// window's frame delivery never queues behind it.
+    ///
+    /// `left` and `right` are the two cameras' views (u8 frames, the same
+    /// shape); the rig is the stereo calibration shipped in resources/,
+    /// embedded at compile time. The rig is not symmetric - swapping the
+    /// two cameras mis-triangulates - so the caller pairs them by content
+    /// (which ordering actually lands lines on the other camera's epipolar
+    /// curves), not by a metadata tag. `min_signal` is the tracer's signal
+    /// floor for both frames; real IR captures peak far below a synthetic
+    /// scene's amplitude, so the default suits bench captures, not the
+    /// 2500-amplitude test scenes.
+    #[pyfunction]
+    #[pyo3(signature = (left, right, *, min_signal = 60.0,
+                        max_epipolar_px = 3.0, max_gap_mm = 2.0,
+                        track_dedup_px = 10.0, depth_range_mm = None,
+                        width_refine = false, adaptive_floor = None,
+                        trace_seed_strength = None))]
+    fn pika_line_stereo<'py>(
+        py: Python<'py>,
+        left: PyArrayLike2<'py, u8, AllowTypeChange>,
+        right: PyArrayLike2<'py, u8, AllowTypeChange>,
+        min_signal: f64,
+        max_epipolar_px: f64,
+        max_gap_mm: f64,
+        track_dedup_px: f64,
+        depth_range_mm: Option<(f64, f64)>,
+        width_refine: bool,
+        adaptive_floor: Option<(f64, usize, f64, f64)>,
+        trace_seed_strength: Option<f64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let left_array = left.as_array();
+        let right_array = right.as_array();
+        let (rows, cols) = (left_array.nrows(), left_array.ncols());
+        if (right_array.nrows(), right_array.ncols()) != (rows, cols) {
+            return Err(PyValueError::new_err(format!(
+                "the two camera views are {}x{} and {}x{}; line stereo \
+                 needs the same shape",
+                rows,
+                cols,
+                right_array.nrows(),
+                right_array.ncols()
+            )));
+        }
+        let left_gray =
+            pika_tracer::Gray::new(rows, cols, left_array.iter().map(|&v| v as f64).collect());
+        let right_gray =
+            pika_tracer::Gray::new(rows, cols, right_array.iter().map(|&v| v as f64).collect());
+        let rig = crate::pika_stereo::PikaStereo::from_resource();
+        let mut config = crate::pika_line_stereo::LineStereoConfig::default();
+        config.trace_min_signal = min_signal;
+        config.max_epipolar_px = max_epipolar_px;
+        config.max_gap_mm = max_gap_mm;
+        config.track_dedup_px = track_dedup_px;
+        config.width_refine = width_refine;
+        config.adaptive_floor = adaptive_floor
+            .map(|(k, block, lo, hi)| crate::pika_tracer::AdaptiveFloor { k, block, lo, hi });
+        config.trace_seed_strength = trace_seed_strength;
+        if let Some(range) = depth_range_mm {
+            config.depth_range_mm = range;
+        }
+        let result = py.detach(move || {
+            crate::pika_line_stereo::line_stereo(&left_gray, &right_gray, &rig, &config)
+        });
+        let dict = PyDict::new(py);
+        let points = PyList::empty(py);
+        for m in &result.matches {
+            let entry = PyDict::new(py);
+            entry.set_item("x_mm", m.point[0])?;
+            entry.set_item("y_mm", m.point[1])?;
+            entry.set_item("z_mm", m.point[2])?;
+            // The gauge reads depth_mm; in the left camera's frame the
+            // triangulated z is that depth.
+            entry.set_item("depth_mm", m.point[2])?;
+            entry.set_item("column", m.left_pixel.0)?;
+            entry.set_item("row", m.left_pixel.1)?;
+            entry.set_item("track_id", m.track)?;
+            entry.set_item("gap_mm", m.gap_mm)?;
+            points.append(entry)?;
+        }
+        dict.set_item("points", points)?;
+        dict.set_item("coverage", result.coverage)?;
+        dict.set_item("tracks_left", result.tracks_left)?;
+        dict.set_item("tracks_right", result.tracks_right)?;
+        dict.set_item("short_tracks", result.short_tracks)?;
+        dict.set_item("median_depth_mm", result.median_depth_mm())?;
+        // Which track assignment produced the matches: "continuous"
+        // (the smoothness-regularized DP), "epipolar" (the fallback) or
+        // "none". Observability only, as the chosen camera is.
+        dict.set_item("track_assignment", result.track_assignment)?;
+        let per_track = PyList::empty(py);
+        for t in &result.per_track {
+            let entry = PyDict::new(py);
+            entry.set_item("track", t.track)?;
+            entry.set_item("samples", t.samples)?;
+            entry.set_item("matched", t.matched)?;
+            entry.set_item("rejected_gap", t.rejected_gap)?;
+            entry.set_item("unmatched", t.unmatched)?;
+            entry.set_item("median_depth_mm", t.median_depth_mm)?;
+            per_track.append(entry)?;
+        }
+        dict.set_item("per_track", per_track)?;
+        Ok(dict)
+    }
+
     /// "speckle-lit" is the combination measured on the bench to produce the
     /// alternation in level the depth camera's two buffers per period show; the
     /// others are the

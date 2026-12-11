@@ -42,7 +42,11 @@ pub const SEAM_SMOKE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/seam
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 
 fn cstring_name(raw: &[std::ffi::c_char]) -> String {
-    let bytes: Vec<u8> = raw.iter().take_while(|b| **b != 0).map(|b| *b as u8).collect();
+    let bytes: Vec<u8> = raw
+        .iter()
+        .take_while(|b| **b != 0)
+        .map(|b| *b as u8)
+        .collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -135,12 +139,17 @@ impl DeviceBuffer {
             .map_err(|e| format!("allocate_memory: {e:?}"))?;
         unsafe { device.bind_buffer_memory(buffer, memory, 0) }
             .map_err(|e| format!("bind_buffer_memory: {e:?}"))?;
-        let mapped = unsafe {
-            device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
-        }
-        .map_err(|e| format!("map_memory: {e:?}"))? as *mut u8;
+        let mapped =
+            unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
+                .map_err(|e| format!("map_memory: {e:?}"))? as *mut u8;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped, bytes.len()) };
-        Ok(Self { device: device.clone(), buffer, memory, mapped, size })
+        Ok(Self {
+            device: device.clone(),
+            buffer,
+            memory,
+            mapped,
+            size,
+        })
     }
 
     pub fn contents(&self) -> Vec<u8> {
@@ -187,7 +196,11 @@ impl Pipeline {
         }
         let module = unsafe {
             device.create_shader_module(
-                &vk::ShaderModuleCreateInfo { p_code: words.as_ptr(), code_size: words.len() * 4, ..Default::default() },
+                &vk::ShaderModuleCreateInfo {
+                    p_code: words.as_ptr(),
+                    code_size: words.len() * 4,
+                    ..Default::default()
+                },
                 None,
             )
         }
@@ -232,7 +245,11 @@ impl Pipeline {
         let created = unsafe {
             device.create_compute_pipelines(
                 vk::PipelineCache::null(),
-                &[vk::ComputePipelineCreateInfo { stage, layout, ..Default::default() }],
+                &[vk::ComputePipelineCreateInfo {
+                    stage,
+                    layout,
+                    ..Default::default()
+                }],
                 None,
             )
         };
@@ -260,7 +277,14 @@ impl Pipeline {
             )
         }
         .map_err(|e| format!("create_descriptor_pool: {e:?}"))?;
-        Ok(Self { device: device.clone(), pipeline, layout, set_layout, pool, bindings })
+        Ok(Self {
+            device: device.clone(),
+            pipeline,
+            layout,
+            set_layout,
+            pool,
+            bindings,
+        })
     }
 }
 
@@ -270,7 +294,8 @@ impl Drop for Pipeline {
             self.device.destroy_descriptor_pool(self.pool, None);
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline_layout(self.layout, None);
-            self.device.destroy_descriptor_set_layout(self.set_layout, None);
+            self.device
+                .destroy_descriptor_set_layout(self.set_layout, None);
         }
     }
 }
@@ -314,7 +339,10 @@ impl ComputeDevice {
         };
         let instance = unsafe {
             entry.create_instance(
-                &vk::InstanceCreateInfo { p_application_info: &app, ..Default::default() },
+                &vk::InstanceCreateInfo {
+                    p_application_info: &app,
+                    ..Default::default()
+                },
                 None,
             )
         }
@@ -329,9 +357,10 @@ impl ComputeDevice {
             }
             let families =
                 unsafe { instance.get_physical_device_queue_family_properties(physical) };
-            if let Some(family) = families.iter().position(|f| {
-                f.queue_flags.contains(vk::QueueFlags::COMPUTE) && f.queue_count > 0
-            }) {
+            if let Some(family) = families
+                .iter()
+                .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE) && f.queue_count > 0)
+            {
                 chosen = Some((physical, properties.device_type, family as u32));
                 break;
             }
@@ -371,7 +400,8 @@ impl ComputeDevice {
         .map_err(|e| format!("create_command_pool: {e:?}"))?;
         let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
             .map_err(|e| format!("create_fence: {e:?}"))?;
-        let name = cstring_name(&unsafe { instance.get_physical_device_properties(physical) }.device_name);
+        let name =
+            cstring_name(&unsafe { instance.get_physical_device_properties(physical) }.device_name);
         Ok(Self {
             entry,
             instance,
@@ -420,14 +450,13 @@ impl ComputeDevice {
             ));
         }
         let sets = unsafe {
-            self.device.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo {
+            self.device
+                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo {
                     descriptor_pool: pipeline.pool,
                     descriptor_set_count: 1,
                     p_set_layouts: std::slice::from_ref(&pipeline.set_layout).as_ptr(),
                     ..Default::default()
-                },
-            )
+                })
         }
         .map_err(|e| format!("allocate_descriptor_sets: {e:?}"))?;
         let infos: Vec<vk::DescriptorBufferInfo> = buffers
@@ -455,14 +484,12 @@ impl ComputeDevice {
             self.device.update_descriptor_sets(&writes, &[]);
             let commands = self
                 .device
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo {
-                        command_pool: self.command_pool,
-                        level: vk::CommandBufferLevel::PRIMARY,
-                        command_buffer_count: 1,
-                        ..Default::default()
-                    },
-                )
+                .allocate_command_buffers(&vk::CommandBufferAllocateInfo {
+                    command_pool: self.command_pool,
+                    level: vk::CommandBufferLevel::PRIMARY,
+                    command_buffer_count: 1,
+                    ..Default::default()
+                })
                 .map_err(|e| format!("allocate_command_buffers: {e:?}"))?;
             let command = commands[0];
             self.device
@@ -474,8 +501,11 @@ impl ComputeDevice {
                     },
                 )
                 .map_err(|e| format!("begin_command_buffer: {e:?}"))?;
-            self.device
-                .cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline.pipeline);
+            self.device.cmd_bind_pipeline(
+                command,
+                vk::PipelineBindPoint::COMPUTE,
+                pipeline.pipeline,
+            );
             self.device.cmd_bind_descriptor_sets(
                 command,
                 vk::PipelineBindPoint::COMPUTE,
@@ -528,17 +558,23 @@ impl ComputeDevice {
         };
         let a: Vec<i32> = (0..N).map(|_| next()).collect();
         let b: Vec<i32> = (0..N).map(|_| next()).collect();
-        let to_bytes = |values: &[i32]| -> Vec<u8> {
-            values.iter().flat_map(|v| v.to_le_bytes()).collect()
-        };
+        let to_bytes =
+            |values: &[i32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
         let buffer_a = self.buffer(&to_bytes(&a))?;
         let buffer_b = self.buffer(&to_bytes(&b))?;
         let buffer_out = self.buffer(&vec![0u8; N * 4])?;
         let pipeline = self.pipeline(SEAM_SMOKE_SPV, 3)?;
-        self.run(&pipeline, (N / 64) as u32, &[&buffer_a, &buffer_b, &buffer_out])?;
+        self.run(
+            &pipeline,
+            (N / 64) as u32,
+            &[&buffer_a, &buffer_b, &buffer_out],
+        )?;
         let out = buffer_out.contents();
-        for (index, expected) in
-            a.iter().zip(b.iter()).map(|(x, y)| x.wrapping_add(*y)).enumerate()
+        for (index, expected) in a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| x.wrapping_add(*y))
+            .enumerate()
         {
             let got = i32::from_le_bytes([
                 out[index * 4],
@@ -582,11 +618,14 @@ pub fn vulkan_status(py: Python<'_>) -> PyResult<Py<PyDict>> {
             status.set_item("available", true)?;
             status.set_item("device", device.device_name())?;
             status.set_item("device_type", device.device_kind())?;
-            status.set_item("selection", match selection {
-                Selection::Cpu => "cpu",
-                Selection::Any => "any",
-                Selection::Gpu => "gpu",
-            })?;
+            status.set_item(
+                "selection",
+                match selection {
+                    Selection::Cpu => "cpu",
+                    Selection::Any => "any",
+                    Selection::Gpu => "gpu",
+                },
+            )?;
             match device.smoke() {
                 Ok(exact) => status.set_item("smoke_exact", exact)?,
                 Err(error) => status.set_item("smoke_error", error)?,

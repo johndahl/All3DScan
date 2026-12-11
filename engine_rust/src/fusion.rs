@@ -643,7 +643,9 @@ mod bench {
             let mut cloud = Cloud::default();
             for (index, point) in reconstruction.points.iter().enumerate() {
                 if let Some((x, y, z)) = point.xyz {
-                    cloud.points.push(nalgebra::Point3::new(x as f32, y as f32, z as f32));
+                    cloud
+                        .points
+                        .push(nalgebra::Point3::new(x as f32, y as f32, z as f32));
                     let shade = (index % 251) as u8;
                     cloud.colors.push([shade, 255 - shade, 127]);
                     cloud.normals.push(Vector3::new(0.0, 0.0, -1.0));
@@ -687,13 +689,16 @@ mod bench {
             normals: fusion.model.normals.clone(),
         };
         probe.points.extend(grown.iter().take(1600).copied());
-        probe.colors.extend(fusion.model.colors.iter().take(1600).copied());
-        probe.normals.extend(fusion.model.normals.iter().take(1600).copied());
+        probe
+            .colors
+            .extend(fusion.model.colors.iter().take(1600).copied());
+        probe
+            .normals
+            .extend(fusion.model.normals.iter().take(1600).copied());
         let mut timings = Vec::new();
         for _ in 0..5 {
             let started = Instant::now();
-            let thinned =
-                processing::voxel_downsample_cloud(&probe, 1.0).expect("downsample");
+            let thinned = processing::voxel_downsample_cloud(&probe, 1.0).expect("downsample");
             timings.push(started.elapsed().as_secs_f64());
             std::hint::black_box(thinned.points.len());
         }

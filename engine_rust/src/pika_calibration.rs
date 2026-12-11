@@ -296,7 +296,10 @@ fn min_line_spacing(lines: &[&LineCalibration]) -> Option<f64> {
     if supports.is_empty() {
         return None;
     }
-    let low = supports.iter().map(|s| s.0).fold(f64::NEG_INFINITY, f64::max);
+    let low = supports
+        .iter()
+        .map(|s| s.0)
+        .fold(f64::NEG_INFINITY, f64::max);
     let high = supports.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
     if !(high > low) {
         return None;
@@ -476,7 +479,8 @@ fn match_tracks_to_lines(
         .and_then(as_finite_f64)
         .filter(|value| *value > 0.0)
     {
-        if let Some(matched) = assign_tracks_to_lines(summary, calibration, distance_mm, tolerance) {
+        if let Some(matched) = assign_tracks_to_lines(summary, calibration, distance_mm, tolerance)
+        {
             return Some(
                 matched
                     .into_iter()
@@ -605,15 +609,16 @@ pub fn reconstruct(summary: &Value, calibration: &PikaDepthCalibration) -> Recon
     // decoding - and never as a blanket fallback for a shifted rank.
     let tracks: Vec<&Value> = array(summary.get("tracks")).collect();
     let assignment = match_tracks_to_lines(summary, calibration);
-    let matched_by_position = assignment
-        .as_ref()
-        .map_or(false, |a| !a.is_empty() && a.iter().all(|(_, identity)| identity.is_some()));
+    let matched_by_position = assignment.as_ref().map_or(false, |a| {
+        !a.is_empty() && a.iter().all(|(_, identity)| identity.is_some())
+    });
     let traced_ranks: BTreeSet<String> = tracks
         .iter()
         .filter_map(|track| track.get("id").and_then(as_finite_f64))
         .map(|id| format!("line-{}", id as i64))
         .collect();
-    let rank_used = !matched_by_position && traced_ranks == calibration.lines.keys().cloned().collect::<BTreeSet<_>>();
+    let rank_used = !matched_by_position
+        && traced_ranks == calibration.lines.keys().cloned().collect::<BTreeSet<_>>();
     let identity_of: HashMap<i64, String> = if matched_by_position {
         assignment
             .as_ref()
@@ -640,7 +645,11 @@ pub fn reconstruct(summary: &Value, calibration: &PikaDepthCalibration) -> Recon
             .filter(|name| !calibration.lines.contains_key(name))
             .collect();
         if !unfitted.is_empty() {
-            problems.push(format!("this scene traced {}, which the calibration has no fit for (it was fitted on {})", joined(&unfitted), joined(&calibration.lines.keys().cloned().collect())));
+            problems.push(format!(
+                "this scene traced {}, which the calibration has no fit for (it was fitted on {})",
+                joined(&unfitted),
+                joined(&calibration.lines.keys().cloned().collect())
+            ));
         } else if !tracks.is_empty() && !rank_used {
             problems.push(format!("this scene traced {} laser line(s), but position matching could not place every one of them on the calibration ({} fitted), and its ranks are not the calibration's, so no line can be trusted", tracks.len(), calibration.lines.len()));
         }
@@ -743,13 +752,28 @@ pub fn reconstruct(summary: &Value, calibration: &PikaDepthCalibration) -> Recon
             .collect::<Vec<_>>()
             .join(", ");
         let detail = if matched_by_position {
-            format!("the traced lines were matched to the calibration by position, so this is not a rank that moved: every position inverted outside the supported range, and the target is outside the {:.0}-{:.0} mm the calibration was fitted for", calibration.supported_range_mm.0, calibration.supported_range_mm.1)
+            format!(
+                "the traced lines were matched to the calibration by position, so this is not a rank that moved: every position inverted outside the supported range, and the target is outside the {:.0}-{:.0} mm the calibration was fitted for",
+                calibration.supported_range_mm.0, calibration.supported_range_mm.1
+            )
         } else if rank_used {
-            format!("this scene traced the same ranks as the calibration ({} lines), so the ranks name the fitted lines; every position inverted outside the supported range, and the target is outside the {:.0}-{:.0} mm the calibration was fitted for", tracks.len(), calibration.supported_range_mm.0, calibration.supported_range_mm.1)
+            format!(
+                "this scene traced the same ranks as the calibration ({} lines), so the ranks name the fitted lines; every position inverted outside the supported range, and the target is outside the {:.0}-{:.0} mm the calibration was fitted for",
+                tracks.len(),
+                calibration.supported_range_mm.0,
+                calibration.supported_range_mm.1
+            )
         } else {
-            format!("this scene traced {} laser line(s) and the calibration was fitted on {}; a line may have dropped out and shifted the ranks, or the target is outside the range the calibration was fitted for", tracks.len(), calibration.lines.len())
+            format!(
+                "this scene traced {} laser line(s) and the calibration was fitted on {}; a line may have dropped out and shifted the ranks, or the target is outside the range the calibration was fitted for",
+                tracks.len(),
+                calibration.lines.len()
+            )
         };
-        problems.push(format!("no traced position came back inside the calibration's supported range ({}); {}", reasons, detail));
+        problems.push(format!(
+            "no traced position came back inside the calibration's supported range ({}); {}",
+            reasons, detail
+        ));
     } else if points.is_empty() && rejected.is_empty() {
         problems.push("no laser line was traced in this scene, so there was nothing to put through the calibration — is the projector on, aimed at the target, and bright enough at this exposure?".into());
     }
@@ -1196,8 +1220,11 @@ mod tests {
                 .iter()
                 .any(|problem| problem.contains("no fit for"))
         );
-        let identities: BTreeSet<String> =
-            result.points.iter().map(|point| point.identity.clone()).collect();
+        let identities: BTreeSet<String> = result
+            .points
+            .iter()
+            .map(|point| point.identity.clone())
+            .collect();
         let expected: BTreeSet<String> = (1..=6).map(|index| format!("line-{index}")).collect();
         assert_eq!(identities, expected);
     }

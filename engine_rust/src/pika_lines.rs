@@ -29,7 +29,7 @@
 //!   weighted centroid near the predicted position, with rows refused
 //!   (and the refusal counted) when the window is empty, ties with a
 //!   rival peak, or sits on clipped pixels of the lit frame.
-use crate::pika_tracer::{column_profile, line_axis, row_profile, Gray};
+use crate::pika_tracer::{Gray, column_profile, line_axis, row_profile};
 
 // The prototype's constants, carried because they are bench-tuned
 // behaviour, not implementation detail: MIN_LINE_PROMINENCE and
@@ -97,7 +97,12 @@ fn valley(profile: &[f64], peak: usize, direction: isize) -> f64 {
 }
 
 /// Rows/positions where the profile peaks - one entry per projected line.
-pub(crate) fn line_centers(profile: &[f64], min_score: f64, min_prominence: f64, min_separation: usize) -> Vec<usize> {
+pub(crate) fn line_centers(
+    profile: &[f64],
+    min_score: f64,
+    min_prominence: f64,
+    min_separation: usize,
+) -> Vec<usize> {
     let mut peaks: Vec<usize> = Vec::new();
     if profile.len() < 3 {
         return peaks;
@@ -109,8 +114,8 @@ pub(crate) fn line_centers(profile: &[f64], min_score: f64, min_prominence: f64,
         if profile[row] < profile[row - 1] || profile[row] <= profile[row + 1] {
             continue;
         }
-        let prominence = profile[row].trunc()
-            - valley(profile, row, -1).max(valley(profile, row, 1));
+        let prominence =
+            profile[row].trunc() - valley(profile, row, -1).max(valley(profile, row, 1));
         if prominence < min_prominence {
             continue;
         }
@@ -360,17 +365,18 @@ pub fn measure_pattern(
         min_prominence,
         min_separation,
     );
-    let across_extent = if along_columns { pattern.cols } else { pattern.rows };
+    let across_extent = if along_columns {
+        pattern.cols
+    } else {
+        pattern.rows
+    };
     let mut measured = Vec::new();
     for index in 0..centers.len() {
         let window = line_window(&centers, index);
         // Clamped here rather than inside the centroid: the peak signal
         // is read off the same window, and a center near 0 gives a
         // window whose lower half is off the frame.
-        let window = (
-            window.0.max(0),
-            window.1.min(across_extent as isize - 1),
-        );
+        let window = (window.0.max(0), window.1.min(across_extent as isize - 1));
         let found = if along_columns {
             centroid_columns(pattern, lit, window, min_signal, saturated_at)
         } else {
@@ -384,8 +390,7 @@ pub fn measure_pattern(
         let mut peak_signal = f64::NEG_INFINITY;
         if along_columns {
             for row in 0..pattern.rows {
-                let values =
-                    &pattern.values[row * pattern.cols..(row + 1) * pattern.cols];
+                let values = &pattern.values[row * pattern.cols..(row + 1) * pattern.cols];
                 for value in &values[first..=last] {
                     if *value > peak_signal {
                         peak_signal = *value;
@@ -580,8 +585,11 @@ fn straightness(samples: &[(f64, f64)]) -> (f64, f64) {
     if denominator == 0.0 {
         return (0.0, 0.0);
     }
-    let slope: f64 =
-        samples.iter().map(|(x, y)| (x - mean_x) * (y - mean_y)).sum::<f64>() / denominator;
+    let slope: f64 = samples
+        .iter()
+        .map(|(x, y)| (x - mean_x) * (y - mean_y))
+        .sum::<f64>()
+        / denominator;
     let intercept = mean_y - slope * mean_x;
     let residual = samples
         .iter()
@@ -743,9 +751,7 @@ pub fn trace_lines(
                 }
             }
         }
-        pairs.sort_by(|a, b| {
-            a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
-        });
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         let mut taken_tracks = vec![false; open.len()];
         let mut taken_slots = vec![false; found.len()];
         for (_, track_slot, slot) in &pairs {
@@ -787,7 +793,17 @@ pub fn trace_lines(
         start = stop;
     }
 
-    let finished = finish_tracks(&work, &tracks, min_signal, band, min_span, row_step, extent, lit_work, saturated_at);
+    let finished = finish_tracks(
+        &work,
+        &tracks,
+        min_signal,
+        band,
+        min_span,
+        row_step,
+        extent,
+        lit_work,
+        saturated_at,
+    );
     (finished, axis)
 }
 
@@ -805,7 +821,9 @@ fn finish_tracks(
 ) -> Vec<LineTrack> {
     // A track has to appear in at least min_span of the bands to be a
     // line at all: one bright streak in a single band is a smudge.
-    let needed = (min_span * (((extent + band - 1) / band) as f64)).round().max(0.0) as usize;
+    let needed = (min_span * (((extent + band - 1) / band) as f64))
+        .round()
+        .max(0.0) as usize;
     let needed = needed.max(2);
     let step = row_step.max(1);
     let mut kept: Vec<LineTrack> = Vec::new();
@@ -855,21 +873,33 @@ fn finish_tracks(
         // A track whose every row was refused is not a line that moved:
         // it is a band peak with nothing holding it up. It stays in the
         // count with its refusals named.
-        let samples: &[(f64, f64)] = if refined.is_empty() { &points } else { &refined };
-        let min_along = samples.iter().map(|(x, _)| *x).fold(f64::INFINITY, f64::min);
-        let max_along = samples.iter().map(|(x, _)| *x).fold(f64::NEG_INFINITY, f64::max);
+        let samples: &[(f64, f64)] = if refined.is_empty() {
+            &points
+        } else {
+            &refined
+        };
+        let min_along = samples
+            .iter()
+            .map(|(x, _)| *x)
+            .fold(f64::INFINITY, f64::min);
+        let max_along = samples
+            .iter()
+            .map(|(x, _)| *x)
+            .fold(f64::NEG_INFINITY, f64::max);
         let mid_along = (min_along + max_along) / 2.0;
         let levels: Vec<f64> = samples
             .iter()
             .map(|(along, across)| {
-                let column = (across.round_ties_even() as isize).clamp(0, work.cols as isize - 1) as usize;
+                let column =
+                    (across.round_ties_even() as isize).clamp(0, work.cols as isize - 1) as usize;
                 work.at(*along as usize, column)
             })
             .collect();
         let widths: Vec<f64> = samples
             .iter()
             .map(|(along, across)| {
-                let row = &work.values[*along as usize * work.cols..(*along as usize + 1) * work.cols];
+                let row =
+                    &work.values[*along as usize * work.cols..(*along as usize + 1) * work.cols];
                 thickness(row, *across, min_signal)
             })
             .collect();
@@ -931,7 +961,11 @@ mod tests {
                 if column < 0 || column >= image.cols as isize {
                     continue;
                 }
-                let value = if offset == 0 { strength } else { strength * 0.75 };
+                let value = if offset == 0 {
+                    strength
+                } else {
+                    strength * 0.75
+                };
                 image.values[row * image.cols + column as usize] = value;
             }
         }
@@ -943,13 +977,33 @@ mod tests {
         for column in [12isize, 32, 52, 72] {
             draw_vertical_line(&mut image, column, 60.0);
         }
-        let (tracks, axis) = trace_lines(&image, 1.0, None, 32.0, 0.5, Some("vertical"), 4, None, SATURATED_AT);
+        let (tracks, axis) = trace_lines(
+            &image,
+            1.0,
+            None,
+            32.0,
+            0.5,
+            Some("vertical"),
+            4,
+            None,
+            SATURATED_AT,
+        );
         assert_eq!(tracks.len(), 4, "{} tracks", tracks.len());
         assert_eq!(axis, "vertical");
         for (index, &expected) in [12.0, 32.0, 52.0, 72.0].iter().enumerate() {
             assert_eq!(tracks[index].id, index);
-            assert!((tracks[index].mid - expected).abs() < 0.5, "track {} mid {}", index, tracks[index].mid);
-            assert!(tracks[index].span > 0.9, "track {} span {}", index, tracks[index].span);
+            assert!(
+                (tracks[index].mid - expected).abs() < 0.5,
+                "track {} mid {}",
+                index,
+                tracks[index].mid
+            );
+            assert!(
+                tracks[index].span > 0.9,
+                "track {} span {}",
+                index,
+                tracks[index].span
+            );
         }
     }
 
@@ -967,11 +1021,26 @@ mod tests {
             draw_vertical_line(&mut image, column, 60.0);
         }
         draw_vertical_line(&mut image, 72, 5.0);
-        let (tracks, _axis) = trace_lines(&image, 1.0, None, 32.0, 0.5, Some("vertical"), 4, None, SATURATED_AT);
+        let (tracks, _axis) = trace_lines(
+            &image,
+            1.0,
+            None,
+            32.0,
+            0.5,
+            Some("vertical"),
+            4,
+            None,
+            SATURATED_AT,
+        );
         assert_eq!(tracks.len(), 3, "{} tracks", tracks.len());
         for (index, &expected) in [12.0, 32.0, 52.0].iter().enumerate() {
             assert_eq!(tracks[index].id, index);
-            assert!((tracks[index].mid - expected).abs() < 0.5, "track {} mid {}", index, tracks[index].mid);
+            assert!(
+                (tracks[index].mid - expected).abs() < 0.5,
+                "track {} mid {}",
+                index,
+                tracks[index].mid
+            );
         }
     }
 
@@ -996,12 +1065,35 @@ mod tests {
                 }
             }
         }
-        let (tracks, _axis) = trace_lines(&image, 1.0, None, 32.0, 0.5, Some("vertical"), 4, None, SATURATED_AT);
+        let (tracks, _axis) = trace_lines(
+            &image,
+            1.0,
+            None,
+            32.0,
+            0.5,
+            Some("vertical"),
+            4,
+            None,
+            SATURATED_AT,
+        );
         assert_eq!(tracks.len(), 1, "{} tracks", tracks.len());
-        assert_eq!(tracks[0].points.len(), 4, "joined bands {}", tracks[0].points.len());
+        assert_eq!(
+            tracks[0].points.len(),
+            4,
+            "joined bands {}",
+            tracks[0].points.len()
+        );
         assert!(tracks[0].span > 0.75, "span {}", tracks[0].span);
-        assert!((tracks[0].drift - 22.5).abs() < 6.0, "drift {}", tracks[0].drift);
-        assert!((tracks[0].slope - 0.25).abs() < 0.1, "slope {}", tracks[0].slope);
+        assert!(
+            (tracks[0].drift - 22.5).abs() < 6.0,
+            "drift {}",
+            tracks[0].drift
+        );
+        assert!(
+            (tracks[0].slope - 0.25).abs() < 0.1,
+            "slope {}",
+            tracks[0].slope
+        );
     }
 
     #[test]
@@ -1018,7 +1110,17 @@ mod tests {
                 }
             }
         }
-        let (tracks, _axis) = trace_lines(&image, 1.0, None, 32.0, 0.5, Some("vertical"), 4, None, SATURATED_AT);
+        let (tracks, _axis) = trace_lines(
+            &image,
+            1.0,
+            None,
+            32.0,
+            0.5,
+            Some("vertical"),
+            4,
+            None,
+            SATURATED_AT,
+        );
         assert_eq!(tracks.len(), 2, "{} tracks", tracks.len());
         for track in &tracks {
             assert!(track.span > 0.9, "span {}", track.span);
@@ -1049,7 +1151,11 @@ mod tests {
         let found = centroid_rows(&pattern, &lit, (0, 4), 1.0, SATURATED_AT);
         assert_eq!(found.columns, vec![0]);
         // offset = 0.5 * (4 - 6) / (4 - 18 + 6) = 0.5 * -2 / -8 = 0.125
-        assert!((found.rows[0] - 2.125).abs() < 1e-12, "row {}", found.rows[0]);
+        assert!(
+            (found.rows[0] - 2.125).abs() < 1e-12,
+            "row {}",
+            found.rows[0]
+        );
         assert_eq!(found.saturated, vec![2]);
     }
 
@@ -1069,8 +1175,28 @@ mod tests {
                 lit.values[row * lit.cols + column] = 252.0;
             }
         }
-        let clean = trace_lines(&pattern, 1.0, None, 32.0, 0.5, Some("vertical"), 4, None, SATURATED_AT);
-        let guarded = trace_lines(&pattern, 1.0, None, 32.0, 0.5, Some("vertical"), 4, Some(&lit), SATURATED_AT);
+        let clean = trace_lines(
+            &pattern,
+            1.0,
+            None,
+            32.0,
+            0.5,
+            Some("vertical"),
+            4,
+            None,
+            SATURATED_AT,
+        );
+        let guarded = trace_lines(
+            &pattern,
+            1.0,
+            None,
+            32.0,
+            0.5,
+            Some("vertical"),
+            4,
+            Some(&lit),
+            SATURATED_AT,
+        );
         assert_eq!(clean.0.len(), 1);
         assert_eq!(guarded.0.len(), 1);
         assert_eq!(clean.0[0].clipped, 0);
@@ -1101,12 +1227,26 @@ mod tests {
             .collect();
         let pattern = Gray::new(rows, cols, values);
         let lit = Gray::new(rows, cols, vec![200.0; rows * cols]);
-        let by_column = measure_pattern(&pattern, &lit, 1.0, SATURATED_AT,
-                                        MIN_LINE_PROMINENCE, MIN_LINE_SEPARATION, true);
+        let by_column = measure_pattern(
+            &pattern,
+            &lit,
+            1.0,
+            SATURATED_AT,
+            MIN_LINE_PROMINENCE,
+            MIN_LINE_SEPARATION,
+            true,
+        );
         let pt = pattern.transposed();
         let lt = lit.transposed();
-        let by_row = measure_pattern(&pt, &lt, 1.0, SATURATED_AT,
-                                     MIN_LINE_PROMINENCE, MIN_LINE_SEPARATION, false);
+        let by_row = measure_pattern(
+            &pt,
+            &lt,
+            1.0,
+            SATURATED_AT,
+            MIN_LINE_PROMINENCE,
+            MIN_LINE_SEPARATION,
+            false,
+        );
         assert!(!by_column.is_empty(), "the vertical lines must measure");
         assert_eq!(by_column, by_row);
     }
@@ -1130,7 +1270,15 @@ mod tests {
             }
             frame
         };
-        let lines = measure_pattern(&pattern, &lit, 1.0, SATURATED_AT, MIN_LINE_PROMINENCE, MIN_LINE_SEPARATION, false);
+        let lines = measure_pattern(
+            &pattern,
+            &lit,
+            1.0,
+            SATURATED_AT,
+            MIN_LINE_PROMINENCE,
+            MIN_LINE_SEPARATION,
+            false,
+        );
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].center, 20);
         assert_eq!(lines[1].center, 60);

@@ -182,7 +182,11 @@ impl PikaStereo {
         }
         let left = self.left.project(p[0] / p[2], p[1] / p[2]);
         let q = self.rotate(p);
-        let q = [q[0] + self.translation[0], q[1] + self.translation[1], q[2] + self.translation[2]];
+        let q = [
+            q[0] + self.translation[0],
+            q[1] + self.translation[1],
+            q[2] + self.translation[2],
+        ];
         if q[2] <= 0.0 {
             return None;
         }
@@ -197,7 +201,11 @@ impl PikaStereo {
     /// this the second channel the Milestone-12 gate asks for - fan-plane
     /// triangulation and stereo must agree, and the gap says whether this
     /// one is even self-consistent.
-    pub fn triangulate(&self, left: (f64, f64), right: (f64, f64)) -> Result<([f64; 3], f64), String> {
+    pub fn triangulate(
+        &self,
+        left: (f64, f64),
+        right: (f64, f64),
+    ) -> Result<([f64; 3], f64), String> {
         let (xn_l, yn_l) = self.left.ray(left.0, left.1);
         let (xn_r, yn_r) = self.right.ray(right.0, right.1);
         let mut d_left = [xn_l, yn_l, 1.0];
@@ -210,10 +218,15 @@ impl PikaStereo {
         // true depth - the scratch model showed exactly that symptom
         // before it was fixed.
         let mut d_right = self.rotate_t([xn_r, yn_r, 1.0]);
-        let norm = (d_right[0] * d_right[0] + d_right[1] * d_right[1] + d_right[2] * d_right[2]).sqrt();
+        let norm =
+            (d_right[0] * d_right[0] + d_right[1] * d_right[1] + d_right[2] * d_right[2]).sqrt();
         d_right = [d_right[0] / norm, d_right[1] / norm, d_right[2] / norm];
         // origin of the right camera, in the left frame: rotateT(-t).
-        let minus_t = [-self.translation[0], -self.translation[1], -self.translation[2]];
+        let minus_t = [
+            -self.translation[0],
+            -self.translation[1],
+            -self.translation[2],
+        ];
         let o_right = self.rotate_t(minus_t);
 
         // least squares for s_l, s_r in  s_l d_l = o_right + s_r d_r
@@ -236,7 +249,11 @@ impl PikaStereo {
             o_right[2] + s_right * d_right[2],
         ];
         let gap = {
-            let (dx, dy, dz) = (p_left[0] - p_right[0], p_left[1] - p_right[1], p_left[2] - p_right[2]);
+            let (dx, dy, dz) = (
+                p_left[0] - p_right[0],
+                p_left[1] - p_right[1],
+                p_left[2] - p_right[2],
+            );
             (dx * dx + dy * dy + dz * dz).sqrt()
         };
         Ok((
@@ -266,13 +283,48 @@ mod tests {
 
     fn golden() -> Vec<Golden> {
         vec![
-            Golden { p: [0.0, 0.0, 203.0], left: (644.6588745, 484.3614502), right: (369.2916148, 505.4726883), gap: 7.617e-05 },
-            Golden { p: [30.0, -20.0, 150.0], left: (945.3134233, 283.9257211), right: (485.1915725, 304.7468127), gap: 8.325e-05 },
-            Golden { p: [-45.0, 10.0, 400.0], left: (475.8836072, 521.8669460), right: (448.7013786, 541.4698113), gap: 1.263e-04 },
-            Golden { p: [60.0, 40.0, 250.0], left: (1005.4876560, 724.9132072), right: (821.2211723, 752.8499266), gap: 7.177e-05 },
-            Golden { p: [-60.0, -40.0, 455.0], left: (446.6714034, 352.3702221), right: (451.1173268, 375.0459746), gap: 1.860e-04 },
-            Golden { p: [0.0, 0.0, 150.0], left: (644.6588745, 484.3614502), right: (197.9487054, 505.9907820), gap: 5.628e-05 },
-            Golden { p: [0.0, 0.0, 400.0], left: (644.6588745, 484.3614502), right: (612.4352176, 504.7218725), gap: 1.501e-04 },
+            Golden {
+                p: [0.0, 0.0, 203.0],
+                left: (644.6588745, 484.3614502),
+                right: (369.2916148, 505.4726883),
+                gap: 7.617e-05,
+            },
+            Golden {
+                p: [30.0, -20.0, 150.0],
+                left: (945.3134233, 283.9257211),
+                right: (485.1915725, 304.7468127),
+                gap: 8.325e-05,
+            },
+            Golden {
+                p: [-45.0, 10.0, 400.0],
+                left: (475.8836072, 521.8669460),
+                right: (448.7013786, 541.4698113),
+                gap: 1.263e-04,
+            },
+            Golden {
+                p: [60.0, 40.0, 250.0],
+                left: (1005.4876560, 724.9132072),
+                right: (821.2211723, 752.8499266),
+                gap: 7.177e-05,
+            },
+            Golden {
+                p: [-60.0, -40.0, 455.0],
+                left: (446.6714034, 352.3702221),
+                right: (451.1173268, 375.0459746),
+                gap: 1.860e-04,
+            },
+            Golden {
+                p: [0.0, 0.0, 150.0],
+                left: (644.6588745, 484.3614502),
+                right: (197.9487054, 505.9907820),
+                gap: 5.628e-05,
+            },
+            Golden {
+                p: [0.0, 0.0, 400.0],
+                left: (644.6588745, 484.3614502),
+                right: (612.4352176, 504.7218725),
+                gap: 1.501e-04,
+            },
         ]
     }
 
@@ -282,12 +334,7 @@ mod tests {
         // values as read from the device 2026-12-05 (float32 exact)
         assert!((stereo.left.fx - 1498.555419921875).abs() < 1e-9);
         assert!((stereo.right.cx - 648.2989501953125).abs() < 1e-9);
-        let baseline = stereo
-            .translation
-            .iter()
-            .map(|x| x * x)
-            .sum::<f64>()
-            .sqrt();
+        let baseline = stereo.translation.iter().map(|x| x * x).sum::<f64>().sqrt();
         assert!((baseline - 67.836).abs() < 1e-3, "baseline {baseline}");
     }
 

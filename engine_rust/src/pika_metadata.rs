@@ -127,7 +127,8 @@ impl MetadataAssociator {
             .filter(|record| record.packet_sequence == sequence)
             .cloned()
             .collect();
-        self.pending.retain(|record| record.packet_sequence != sequence);
+        self.pending
+            .retain(|record| record.packet_sequence != sequence);
         image.records = early;
         self.images.push_back(image);
         while self.images.len() > MAX_TRACKED_IMAGES {
@@ -450,4 +451,3 @@ mod tests {
         assert_eq!(labelled[&11].slot, Some(1));
     }
 }
-
